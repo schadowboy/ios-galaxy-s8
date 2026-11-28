@@ -104,3 +104,14 @@ Evidence = observations on the phone; guesses are marked. Route and rule: see me
   (not BGRA: 1105x1160, 256x1) are "copied, not shared: not BGRA bytes"; a copy of the surface may be taken before the icon image is written, or the copy path loses the alpha/swizzle.
   Not yet proven: needs the draw that samples those textures (gltrace of one home-screen frame).
 - Next: reproduce the icon loss on softpipe in the emulator (hook installed into the emulator root) to iterate unattended, then gltrace one home-screen frame.
+
+## 2026-11-29: ROOT CAUSE of the missing icons: no IOSurfaceAccelerator (AppleM2ScalerCSC) stand-in
+- Hook diagnostic (libs8gl "upload check", run gl28 on the phone): every icon surface (192x192, pixel format 0, created by backboardd) is ALL ZERO when the hook copies it
+  (0 of 36864 pixels non-zero, seed 1), and so are 1105x1160 (fmt 0) and 1271x1823 (BGRA) surfaces and the 23x23/28x28 ones. The label surfaces (A008, 194x237 BGRA) have pixels.
+  The draw of the icon quads (program 5, framebuffer 30, trace of frames 19-22, run gl27) is fine and has no GL error: it draws transparent pixels.
+- QuartzCore imports IOSurfaceAcceleratorCreate / IOSurfaceAcceleratorTransformSurface (analysis qc.sym): CA scales / converts images into destination surfaces with the
+  scaler-CSC engine. analysis/ios-kext-inventory.md lists AppleM2ScalerCSCDriver with no stand-in. Nobody fills the destination surfaces => zeros => empty icons.
+- The CPU baseline (no GL) shows the icons: CA does the work on the CPU when it has no GL renderer, so the accelerator path is GL-mode only.
+- This is a KERNEL gap (stand-in), so the fix is part of the final product, not of the test-only hook. Next: reverse the IOSurfaceAccelerator client (matching name,
+  user client type, selectors, TransformSurface struct) from the dyld cache, write the IOKit stand-in (copy/scale/format conversion on the CPU, later by the GPU).
+- Dead end noted: the emulator cannot show this bug (hook on softpipe = black lock screen, Home key ignored).
