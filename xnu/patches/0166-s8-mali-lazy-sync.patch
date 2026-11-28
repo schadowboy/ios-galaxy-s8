@@ -35,7 +35,7 @@
  bool s8mali_syncall_requested(void);
  bool
  s8mali_syncall_requested(void)
-@@ -1126,13 +1154,53 @@
+@@ -1126,13 +1154,63 @@
  	thread_terminate_self();
  }
  
@@ -45,6 +45,7 @@
 + * Volume Down, Home), as the emulator's 'h' key and the A5XELTE keys driver number them.
 + */
 +extern void sweet_hid_key(int key, int down);
++extern int sync_internal(void);         /* bsd/vfs/vfs_syscalls.c: flushes every mounted file system (reboot path) */
 +
 +/* sleep like the DVFS thread above does (the same calls, so nothing new has to be declared) */
 +static void
@@ -62,6 +63,7 @@
 +s8_autohome_thread(void *arg, wait_result_t result)
 +{
 +	uint32_t secs = (uint32_t)(uintptr_t)arg;
++	unsigned i;
 +
 +	(void)result;
 +	s8_autohome_sleep_ms(secs * 1000);
@@ -69,6 +71,14 @@
 +	sweet_hid_key(3, 1);
 +	s8_autohome_sleep_ms(200);
 +	sweet_hid_key(3, 0);
++	/*
++	 * Test aid: the unattended runs end with a hard reset to recovery, and what iOS wrote to the root since its last sync (the hook log) is lost with it.
++	 * Flush the file systems every 10 s for the next 200 s, as the kernel's own reboot path does.
++	 */
++	for (i = 0; i < 20; i++) {
++		s8_autohome_sleep_ms(10000);
++		(void)sync_internal();
++	}
 +	thread_terminate_self();
 +}
 +
