@@ -1059,6 +1059,31 @@ surface_to_texture(struct eagl *e, struct image *image)
 		}
 		base = flipped;
 	}
+	{
+		/* diagnostic (icons missing): is there anything in a 4-byte surface when it is copied? the first 40 uploads say */
+		static unsigned said;
+
+		if (pixel == 4 && said < 40) {
+			size_t nonzero = 0, alpha = 0, first = (size_t)-1;
+
+			for (GLsizei y = 0; y < image->height; y++) {
+				const uint8_t *p = base + row * (size_t)y;
+
+				for (GLsizei x = 0; x < image->width; x++, p += 4) {
+					if (p[0] | p[1] | p[2] | p[3]) {
+						nonzero++;
+						first = first == (size_t)-1 ? (size_t)y * (size_t)image->width + (size_t)x : first;
+					}
+					alpha += p[3];
+				}
+			}
+			said++;
+			say("s8gl: upload check: surface %u '%s' %d x %d row %zu seed %u: %zu of %d pixels not zero, alpha sum %zu, first at %ld, "
+			    "first pixel %02x%02x%02x%02x\n", IOSurfaceGetID(surface), fourcc(IOSurfaceGetPixelFormat(surface)),
+			    (int)image->width, (int)image->height, row, (unsigned)seed, nonzero, (int)(image->width * image->height), alpha,
+			    first == (size_t)-1 ? -1L : (long)first, base[0], base[1], base[2], base[3]);
+		}
+	}
 	glGetIntegerv(GL_UNPACK_ROW_LENGTH, &row_length);
 	glGetIntegerv(GL_UNPACK_ALIGNMENT, &alignment);
 	glPixelStorei(GL_UNPACK_ROW_LENGTH, (GLint)(row / pixel));
