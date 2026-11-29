@@ -1,0 +1,48 @@
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -916,8 +916,43 @@
+ 	ret = sweet_surface_layout(s, props);
+ 	char creator[32];
+ 	proc_selfname(creator, sizeof(creator));
+-	uint64_t poolPA = ret == kIOReturnSuccess ? sweet_pool_take(s, creator) : 0;
+-	if (poolPA != 0) {
++	/*
++	 * Patch 0169: IOSurfaceAddress (kIOSurfaceClientAddress): the surface is the caller's own memory, as on the real kernel. CoreAnimation's
++	 * CA::Render::Image::retain_iosurface makes the surfaces of the images that have no FourCC (the app icons) this way, over the image data
++	 * it already has in backboardd, and only locks and unlocks them afterwards: allocating zeroed pages instead left every icon empty (0 of
++	 * 36864 pixels set at texImageIOSurface time, seed 1).
++	 */
++	bool aliased = false;
++	if (ret == kIOReturnSuccess && s->planeCount == 0) {
++		OSNumber *an = OSDynamicCast(OSNumber, props->getObject("IOSurfaceAddress"));
++		uint64_t clientAddr = an != NULL ? an->unsigned64BitValue() : 0;
++		uint64_t rawAlloc = sweet_dict_u32(props, "IOSurfaceAllocSize", 0);
++
++		if (clientAddr != 0 && rawAlloc != 0 && rawAlloc <= s->allocSize) {
++			IOMemoryDescriptor *shared = IOMemoryDescriptor::withAddressRange(clientAddr, rawAlloc, kIODirectionInOut, fTask);
++
++			if (shared != NULL && shared->prepare() == kIOReturnSuccess) {
++				static unsigned alias_said;
++
++				s->memory = shared;
++				s->mapCache = kIOMapCopybackCache;      /* the caller's own mapping is cacheable */
++				aliased = true;
++				if (!sweet_surface_publish(s)) {
++					ret = kIOReturnNoResources;
++				}
++				if (alias_said++ < 12) {
++					IOLog("SWEET SURF: create id %u is the caller's memory (%ux%u bpe %u bpr %u, %llu bytes at 0x%llx)\n", s->id, s->width,
++					    s->height, s->bytesPerElement, s->bytesPerRow, (unsigned long long)rawAlloc, (unsigned long long)clientAddr);
++				}
++			} else {
++				OSSafeReleaseNULL(shared);
++			}
++		}
++	}
++	uint64_t poolPA = (ret == kIOReturnSuccess && !aliased) ? sweet_pool_take(s, creator) : 0;
++	if (aliased) {
++		/* done above */
++	} else if (poolPA != 0) {
+ 		/*
+ 		 * A display surface the panel can scan out as it is. Cacheable:
+ 		 * CoreAnimation's software renderer reads back what it blends, and
