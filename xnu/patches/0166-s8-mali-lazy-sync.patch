@@ -35,10 +35,23 @@
  bool s8mali_syncall_requested(void);
  bool
  s8mali_syncall_requested(void)
-@@ -1126,13 +1154,63 @@
- 	thread_terminate_self();
- }
+@@ -1116,6 +1144,8 @@
  
+ /* ---- boot ---- */
+ 
++extern void S8ScalerStart(void);        /* iokit/Kernel/arm/S8Scaler.cpp: AppleM2ScalerCSCDriver / IOSurfaceAcceleratorClient (patch 0167) */
++
+ static void
+ s8mali_drv_thread(void *arg, wait_result_t result)
+ {
+@@ -1123,6 +1153,50 @@
+ 	(void)result;
+ 	S8MaliStart();
+ 	S8AgxStart();
++	S8ScalerStart();
++	thread_terminate_self();
++}
++
 +/*
 + * Patch 0166, boot-arg s8autohome=<seconds> (test aid): press the Home key through the HID stand-in once, that many seconds after boot, so an
 + * unattended run leaves the lock screen and shows the home screen (kernel log thumbnails, hook log). Key 3 is Home (Power, Volume Up,
@@ -79,12 +92,10 @@
 +		s8_autohome_sleep_ms(10000);
 +		(void)sync_internal();
 +	}
-+	thread_terminate_self();
-+}
-+
- void s8mali_drv_init(void);
- void
- s8mali_drv_init(void)
+ 	thread_terminate_self();
+ }
+ 
+@@ -1132,7 +1206,14 @@
  {
  	uint32_t on = 0;
  	thread_t thread;

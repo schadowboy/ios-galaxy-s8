@@ -1,0 +1,374 @@
+--- a/iokit/conf/files.arm64
++++ b/iokit/conf/files.arm64
+@@ -19,6 +19,7 @@
+ iokit/Kernel/arm/S8Mali.cpp                                      optional iokitcpp
+ iokit/Kernel/arm/S8Agx.cpp                                       optional iokitcpp
+ iokit/Kernel/arm/S8Rtc.cpp                                       optional iokitcpp
++iokit/Kernel/arm/S8Scaler.cpp                                    optional iokitcpp
+ iokit/Kernel/arm/hid/SweetHID.cpp                                optional iokitcpp
+ iokit/Kernel/arm/hid/IOHIDEvent.cpp                              optional iokitcpp
+ iokit/Kernel/arm/hid/IOHIDEventServiceQueue.cpp                  optional iokitcpp
+--- /dev/null
++++ b/iokit/Kernel/arm/S8Scaler.cpp
+@@ -0,0 +1,361 @@
++/*
++ * AppleM2ScalerCSCDriver stand-in (the S8 has no M2 scaler / colour space converter): the IOSurfaceAccelerator service.
++ *
++ * What iOS asks of it (analysis/iosurface-accelerator.md, from the 20H392 dyld cache and kernelcache):
++ *   IOSurfaceAcceleratorCreate = IOServiceGetMatchingService(IOServiceMatching("AppleM2ScalerCSCDriver")) + IOServiceOpen(type 0);
++ *   the user client class is IOSurfaceAcceleratorClient, QuartzCore uses its selector 1 (TransformSurface, struct in 0x170 bytes, no output),
++ *   4 (SetCustomFilter, struct in 0x20), 5 (GetID, one scalar out), 7 (statistics switch); async completion is an IOKit async result with
++ *   one argument.
++ *
++ * This version: the service exists (Create must succeed or the HDR path of QuartzCore aborts backboardd), every selector is logged (first
++ * calls of each), and TransformSurface is done on the CPU for 4 byte pixels: copy, nearest neighbour scaling of the rectangle, red/blue
++ * swap between RGBA and BGRA, zero fill. Other formats are logged and left alone.
++ *
++ * Started by S8MaliStart's thread through S8ScalerStart() (osfmk/kern/s8_mali_drv.c).
++ */
++#if defined(ARM64_BOARD_CONFIG_A5XELTE)
++
++#include <IOKit/IOLib.h>
++#include <IOKit/IOKitKeys.h>
++#include <IOKit/IOPlatformExpert.h>
++#include <IOKit/IOService.h>
++#include <IOKit/IOUserClient.h>
++#include <pexpert/pexpert.h>
++#include "SweetSurface.h"
++
++extern "C" int proc_selfpid(void);
++extern "C" void proc_selfname(char * buf, int size);
++
++#define S8SC "S8SCALER: "
++
++class AppleM2ScalerCSCDriver : public IOService
++{
++	OSDeclareDefaultStructors(AppleM2ScalerCSCDriver);
++
++public:
++	virtual bool start(IOService * provider) APPLE_KEXT_OVERRIDE;
++};
++
++OSDefineMetaClassAndStructors(AppleM2ScalerCSCDriver, IOService);
++
++bool
++AppleM2ScalerCSCDriver::start(IOService * provider)
++{
++	if (!IOService::start(provider)) {
++		return false;
++	}
++	/* IOServiceOpen makes the user client from this property (the real kernel has no IOUserClientClass in its personality either: the driver does it) */
++	setProperty(kIOUserClientClassKey, "IOSurfaceAcceleratorClient");
++	setProperty("IOClass", "AppleM2ScalerCSCDriver");
++	setName("AppleM2ScalerCSCDriver");
++	registerService();
++	return true;
++}
++
++class IOSurfaceAcceleratorClient : public IOUserClient
++{
++	OSDeclareDefaultStructors(IOSurfaceAcceleratorClient);
++
++	task_t fTask;
++	mach_port_t fPort;              /* the notification port (selector registerNotificationPort, type 0) */
++	uint32_t fSelCount[16];
++	uint32_t fTransforms;
++	uint32_t fLogged;
++
++	IOReturn transform(const uint8_t * in, uint32_t size);
++
++public:
++	virtual bool initWithTask(task_t owningTask, void * securityID, UInt32 type, OSDictionary * properties) APPLE_KEXT_OVERRIDE;
++	virtual IOReturn clientClose(void) APPLE_KEXT_OVERRIDE;
++	virtual IOReturn registerNotificationPort(mach_port_t port, UInt32 type, UInt32 refCon) APPLE_KEXT_OVERRIDE;
++	virtual IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments * args,
++	    IOExternalMethodDispatch * dispatch, OSObject * target, void * reference) APPLE_KEXT_OVERRIDE;
++};
++
++OSDefineMetaClassAndStructors(IOSurfaceAcceleratorClient, IOUserClient);
++
++bool
++IOSurfaceAcceleratorClient::initWithTask(task_t owningTask, void * securityID, UInt32 type, OSDictionary * properties)
++{
++	char name[32] = "?";
++
++	if (!IOUserClient::initWithTask(owningTask, securityID, type, properties)) {
++		return false;
++	}
++	fTask = owningTask;
++	fPort = MACH_PORT_NULL;
++	proc_selfname(name, sizeof(name));
++	IOLog(S8SC "user client opened, type %u by %s[%d]\n", (unsigned)type, name, proc_selfpid());
++	return type == 0;
++}
++
++IOReturn
++IOSurfaceAcceleratorClient::clientClose(void)
++{
++	terminate();
++	return kIOReturnSuccess;
++}
++
++IOReturn
++IOSurfaceAcceleratorClient::registerNotificationPort(mach_port_t port, UInt32 type, UInt32 refCon)
++{
++	(void)refCon;
++	if (type == 0) {
++		fPort = port;
++		IOLog(S8SC "notification port registered\n");
++	}
++	return kIOReturnSuccess;
++}
++
++static inline uint32_t
++rd32(const uint8_t * p, uint32_t off)
++{
++	return *(const uint32_t *)(const void *)(p + off);
++}
++
++static inline uint64_t
++rd64(const uint8_t * p, uint32_t off)
++{
++	return *(const uint64_t *)(const void *)(p + off);
++}
++
++#define FLAG_ZEROFILL   (1ULL << 30)
++#define FLAG_READONLY   (1ULL << 43)
++
++static const char *
++fourcc(uint32_t f)
++{
++	static char t[4][5];
++	static volatile uint32_t which;
++	char * s = t[OSIncrementAtomic((volatile SInt32 *)&which) & 3];
++
++	for (int i = 0; i < 4; i++) {
++		unsigned char c = (unsigned char)(f >> (24 - 8 * i));
++
++		s[i] = c >= 32 && c < 127 ? (char)c : '.';
++	}
++	s[4] = 0;
++	return s;
++}
++
++/* TransformSurface: the 0x170 byte request. Returns the IOReturn of the call (the completion message is sent by the caller). */
++IOReturn
++IOSurfaceAcceleratorClient::transform(const uint8_t * in, uint32_t size)
++{
++	uint32_t srcId, dstId;
++	uint64_t flags;
++	SweetSurface * src = NULL;
++	SweetSurface * dst = NULL;
++	IOReturn rc = kIOReturnSuccess;
++	int64_t sx, sy, sw, sh;
++	int32_t dx, dy, dw, dh;
++	bool verbose;
++
++	if (size != 0x170) {
++		return kIOReturnBadArgument;
++	}
++	srcId = rd32(in, 0);
++	dstId = rd32(in, 4);
++	flags = rd64(in, 0x20);
++	sx = (int64_t)(rd64(in, 0x28) >> 16);
++	sy = (int64_t)(rd64(in, 0x30) >> 16);
++	sw = (int64_t)(rd64(in, 0x38) >> 16);
++	sh = (int64_t)(rd64(in, 0x40) >> 16);
++	dx = (int32_t)rd32(in, 0x58);
++	dy = (int32_t)rd32(in, 0x5c);
++	dw = (int32_t)rd32(in, 0x60);
++	dh = (int32_t)rd32(in, 0x64);
++	verbose = fTransforms++ < 40;
++
++	src = sweet_surface_copy(srcId);
++	dst = sweet_surface_copy(dstId);
++	if (src == NULL || dst == NULL) {
++		IOLog(S8SC "transform %u -> %u: %s not found\n", srcId, dstId, src == NULL ? "source" : "destination");
++		rc = kIOReturnBadArgument;
++		goto out;
++	}
++	if (verbose) {
++		IOLog(S8SC "transform %u ('%s' %ux%u bpr %u bpe %u) -> %u ('%s' %ux%u bpr %u bpe %u) flags 0x%llx src %lld,%lld %lldx%lld dst %d,%d %dx%d\n",
++		    srcId, fourcc(src->pixelFormat), src->width, src->height, src->bytesPerRow, src->bytesPerElement,
++		    dstId, fourcc(dst->pixelFormat), dst->width, dst->height, dst->bytesPerRow, dst->bytesPerElement, (unsigned long long)flags,
++		    (long long)sx, (long long)sy, (long long)sw, (long long)sh, dx, dy, dw, dh);
++	}
++	if (flags & FLAG_READONLY) {
++		goto out;
++	}
++	if (dst->bytesPerElement != 4 || dst->planeCount > 1) {
++		if (verbose) {
++			IOLog(S8SC "  destination format not handled yet\n");
++		}
++		goto out;
++	}
++	{
++		uintptr_t sbase = src->kernelAddress();
++		uintptr_t dbase = dst->kernelAddress();
++
++		if (dbase == 0 || (sbase == 0 && !(flags & FLAG_ZEROFILL))) {
++			IOLog(S8SC "  surface memory is not mapped\n");
++			rc = kIOReturnNoMemory;
++			goto out;
++		}
++		/* all-zero rectangles: the whole surface */
++		if (dw <= 0 || dh <= 0) {
++			dx = 0;
++			dy = 0;
++			dw = (int32_t)dst->width;
++			dh = (int32_t)dst->height;
++		}
++		if (sw <= 0 || sh <= 0) {
++			sx = 0;
++			sy = 0;
++			sw = (int64_t)src->width;
++			sh = (int64_t)src->height;
++		}
++		for (int32_t y = 0; y < dh; y++) {
++			int32_t py = dy + y;
++			uint32_t * drow;
++
++			if (py < 0 || py >= (int32_t)dst->height) {
++				continue;
++			}
++			drow = (uint32_t *)(dbase + dst->offset + (uintptr_t)py * dst->bytesPerRow);
++			if (flags & FLAG_ZEROFILL) {
++				for (int32_t x = 0; x < dw; x++) {
++					int32_t px = dx + x;
++
++					if (px >= 0 && px < (int32_t)dst->width) {
++						drow[px] = 0;
++					}
++				}
++				continue;
++			}
++			if (src->bytesPerElement != 4 || src->planeCount > 1) {
++				continue;
++			}
++			{
++				int64_t srcy = sy + (int64_t)y * sh / dh;
++				const uint32_t * srow;
++				bool swap = (src->pixelFormat == 0x52474241u) != (dst->pixelFormat == 0x52474241u);      /* 'RGBA' against the rest */
++
++				if (srcy < 0 || srcy >= (int64_t)src->height) {
++					continue;
++				}
++				srow = (const uint32_t *)(sbase + src->offset + (uintptr_t)srcy * src->bytesPerRow);
++				for (int32_t x = 0; x < dw; x++) {
++					int32_t px = dx + x;
++					int64_t srcx = sx + (int64_t)x * sw / dw;
++					uint32_t v;
++
++					if (px < 0 || px >= (int32_t)dst->width || srcx < 0 || srcx >= (int64_t)src->width) {
++						continue;
++					}
++					v = srow[srcx];
++					if (swap) {
++						v = (v & 0xff00ff00u) | ((v & 0xffu) << 16) | ((v >> 16) & 0xffu);
++					}
++					drow[px] = v;
++				}
++			}
++		}
++	}
++out:
++	if (src != NULL) {
++		src->release();
++	}
++	if (dst != NULL) {
++		dst->release();
++	}
++	return rc;
++}
++
++IOReturn
++IOSurfaceAcceleratorClient::externalMethod(uint32_t selector, IOExternalMethodArguments * args,
++    IOExternalMethodDispatch * dispatch, OSObject * target, void * reference)
++{
++	(void)dispatch;
++	(void)target;
++	(void)reference;
++	if (args == NULL) {
++		return kIOReturnBadArgument;
++	}
++	if (selector >= 16 || fSelCount[selector]++ < 6) {
++		char name[32] = "?";
++
++		proc_selfname(name, sizeof(name));
++		IOLog(S8SC "[%s %d] sel %u scalarIn %u structIn %u scalarOut %u structOut %u async %s\n", name, proc_selfpid(), selector,
++		    args->scalarInputCount, args->structureInputSize, args->scalarOutputCount, args->structureOutputSize,
++		    args->asyncWakePort ? "yes" : "no");
++	}
++	switch (selector) {
++	case 1: {
++		const uint8_t * in = (const uint8_t *)args->structureInput;
++		uint64_t callback, refcon, arg;
++		uint64_t flags;
++		IOReturn rc;
++
++		if (in == NULL) {
++			return kIOReturnBadArgument;
++		}
++		rc = transform(in, args->structureInputSize);
++		if (rc != kIOReturnSuccess || args->structureInputSize != 0x170) {
++			return rc;
++		}
++		callback = rd64(in, 8);
++		refcon = rd64(in, 0x10);
++		arg = rd64(in, 0x18);
++		flags = rd64(in, 0x20);
++		if (callback != 0 && !(flags & 0x400) && fPort != MACH_PORT_NULL) {
++			OSAsyncReference64 ref;
++			io_user_reference_t values[1];
++
++			bzero(ref, sizeof(ref));
++			values[0] = arg;
++			setAsyncReference64(ref, fPort, (mach_vm_address_t)callback, refcon, fTask);
++			sendAsyncResult64WithOptions(ref, kIOReturnSuccess, values, 1, kIOUserNotifyOptionCanDrop);
++		}
++		return kIOReturnSuccess;
++	}
++	case 4:                         /* SetCustomFilter: the coefficients are not used by the CPU version */
++	case 7:                         /* ConfigurePerformanceStats */
++		return kIOReturnSuccess;
++	case 5:                         /* GetID */
++		if (args->scalarOutputCount >= 1) {
++			args->scalarOutput[0] = 1;
++		}
++		return kIOReturnSuccess;
++	case 0:
++	case 2:
++	case 3:
++		return kIOReturnUnsupported;
++	default:
++		return kIOReturnUnsupported;
++	}
++}
++
++extern "C" void S8ScalerStart(void);
++
++extern "C" void
++S8ScalerStart(void)
++{
++	IOService * provider = NULL;
++	AppleM2ScalerCSCDriver * drv;
++
++	for (int i = 0; i < 600 && (provider = IOService::getPlatform()) == NULL; i++) {
++		IOSleep(100);
++	}
++	drv = OSTypeAlloc(AppleM2ScalerCSCDriver);
++	if (drv == NULL || provider == NULL || !drv->init() || !drv->attach(provider)) {
++		OSSafeReleaseNULL(drv);
++		IOLog(S8SC "cannot create the service\n");
++		return;
++	}
++	if (!drv->start(provider)) {
++		drv->detach(provider);
++		IOLog(S8SC "the service did not start\n");
++	} else {
++		IOLog(S8SC "service AppleM2ScalerCSCDriver registered (IOSurfaceAccelerator)\n");
++	}
++	drv->release();
++}
++
++#endif /* ARM64_BOARD_CONFIG_A5XELTE */
