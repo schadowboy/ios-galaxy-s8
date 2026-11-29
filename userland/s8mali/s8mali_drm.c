@@ -331,6 +331,14 @@ wait_buffer(struct drm_panfrost_wait_bo *request)
 	return error;
 }
 
+static volatile unsigned long fast_calls;       /* ioctls answered here without a kernel call (see drmIoctl) */
+
+unsigned long
+s8mali_fast_calls(void)
+{
+	return fast_calls;
+}
+
 int
 drmIoctl(int fd, unsigned long request, void *arg)
 {
@@ -341,6 +349,26 @@ drmIoctl(int fd, unsigned long request, void *arg)
 	if (!opened) {
 		errno = ENODEV;
 		return -1;
+	}
+	/*
+	 * Answers the kernel gives without doing anything, given here without the round trip: each cost ~60 us through IOKit and a busy frame
+	 * makes thousands (gl37: 0x48 x2475 = 144 ms, 0x41 x1095 = 73 ms, 0x43 x764 = 37 ms in one frame). They are the same answers as S8Mali.cpp's:
+	 * MADVISE retained = 1; MMAP_BO offset = handle << 12 (the kernel also checks that the buffer exists; Mesa never asks for another); WAIT_BO
+	 * succeeds (jobs finish inside SUBMIT); SET_LABEL_BO (0x49) and SYNC_BO (0x4c) are accepted and ignored.
+	 */
+	if (number == DRM_COMMAND_BASE + DRM_PANFROST_MADVISE && arg != NULL) {
+		((struct drm_panfrost_madvise *)arg)->retained = 1;
+		fast_calls++;
+		return 0;
+	}
+	if (number == DRM_COMMAND_BASE + DRM_PANFROST_MMAP_BO && arg != NULL) {
+		((struct drm_panfrost_mmap_bo *)arg)->offset = (uint64_t)((struct drm_panfrost_mmap_bo *)arg)->handle << 12;
+		fast_calls++;
+		return 0;
+	}
+	if (number == DRM_COMMAND_BASE + DRM_PANFROST_WAIT_BO || number == 0x49 || number == 0x4c) {
+		fast_calls++;
+		return 0;
 	}
 	if (number == DRM_COMMAND_BASE + DRM_PANFROST_SUBMIT) {
 		error = submit(arg);
