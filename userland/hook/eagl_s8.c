@@ -2974,7 +2974,7 @@ s8gl_install(void)
 	}
 	trace_lines_left = (unsigned long)arg_int("gltrace_max", 20000);
 	frame_lines = arg_int("glframes", 0) == 1;
-	prof_on = arg_int("glprof", 0) != 0;
+	prof_on = (int)arg_int("glprof", 0);        /* 1: sampler, 2: per-process top (a "!= 0" here let the compiler drop mode 2 as unreachable) */
 	keep_checking = arg_int("glerrors", 0) == 2;
 	check_errors = keep_checking || arg_int("glerrors", 0) == 1;
 	/* sharing needs the Mesa patch + kernel selector 0x7e (hook_gl.h): opt-in only, glshare=1 */
