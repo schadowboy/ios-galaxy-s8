@@ -1,0 +1,60 @@
+--- /dev/null
++++ b/iokit/Kernel/arm/S8Vsync.cpp
+@@ -0,0 +1,57 @@
++/* S8Vsync: polls DECON_F INTERRUPT_PENDING (0x4c) bit 13 FRAME_DONE every 16 ms
++ * (boot-arg s8vsync=1, default off). Counts frames, no IOMFB hook yet. UNTESTED. */
++#include <IOKit/IOService.h>
++#include <IOKit/IOLib.h>
++#include <IOKit/IOMemoryDescriptor.h>
++#include <IOKit/IOTimerEventSource.h>
++#include <IOKit/IOWorkLoop.h>
++#include <pexpert/pexpert.h>
++
++#define S8_DECON 0x12860000ULL
++
++class S8Vsync : public IOService {
++	OSDeclareDefaultStructors(S8Vsync);
++	IOMemoryMap *map;
++	IOTimerEventSource *tmr;
++	volatile uint32_t *r;
++	uint64_t frames, ticks;
++	static void tick(OSObject *o, IOTimerEventSource *t);
++public:
++	bool start(IOService *provider) override;
++};
++OSDefineMetaClassAndStructors(S8Vsync, IOService);
++
++void
++S8Vsync::tick(OSObject *o, IOTimerEventSource *t)
++{
++	S8Vsync *s = (S8Vsync *)o;
++	s->ticks++;
++	if (s->r[0x4c / 4] & (1u << 13)) {
++		s->r[0x4c / 4] = 1u << 13;      /* write-1-to-clear */
++		s->frames++;
++	}
++	if ((s->ticks % 600) == 0)
++		IOLog("s8vsync: ticks %llu frame_done %llu\n", s->ticks, s->frames);
++	t->setTimeoutMS(16);
++}
++
++bool
++S8Vsync::start(IOService *provider)
++{
++	int on = 0;
++	if (!PE_parse_boot_argn("s8vsync", &on, sizeof(on)) || !on) return false;
++	if (!IOService::start(provider)) return false;
++	IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress(S8_DECON, 0x1000, kIODirectionInOut);
++	if (!md) return false;
++	map = md->map(kIOMapInhibitCache);
++	md->release();
++	if (!map) return false;
++	r = (volatile uint32_t *)map->getVirtualAddress();
++	r[0x40 / 4] |= (1u << 13) | 1u;
++	tmr = IOTimerEventSource::timerEventSource(this, tick);
++	if (!tmr || getWorkLoop()->addEventSource(tmr) != kIOReturnSuccess) return false;
++	tmr->setTimeoutMS(16);
++	registerService();
++	IOLog("s8vsync: polling DECON frame-done\n");
++	return true;
++}

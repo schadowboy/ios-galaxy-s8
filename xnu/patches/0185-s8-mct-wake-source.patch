@@ -1,0 +1,123 @@
+--- a/osfmk/conf/files
++++ b/osfmk/conf/files
+@@ -199,6 +199,7 @@
+ osfmk/kern/s8_mali.c		standard
+ osfmk/kern/s8_mali_drv.c	standard
+ osfmk/kern/s8_acpm.c		standard
++osfmk/kern/s8_mct.c		standard
+ osfmk/kern/hibernate.c		optional hibernation
+ osfmk/kern/remote_time.c        standard
+ osfmk/kern/memset_s.c		standard
+--- /dev/null
++++ b/osfmk/kern/s8_mct.c
+@@ -0,0 +1,110 @@
++/*
++ * s8_mct.c - Exynos 8895 MCT (samsung,exynos4210-mct) at 0x10040000: hardware item #4 wake source.
++ * boot-arg s8mct: 0 (default) off; 1 log-only (map + reads); 2 also exports arm/stop helpers for
++ * per-core local timers (nothing calls them yet). UNTESTED on hardware.
++ * Layout from Linux drivers/clocksource/exynos_mct.c; local timer n -> GIC SPI 459+n (exynos8895.dtsi).
++ */
++#include <kern/startup.h>
++#include <kern/clock.h>
++#include <pexpert/pexpert.h>
++#include <stdint.h>
++
++extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
++
++#define MCT_PHYS		0x10040000UL
++#define MCT_SIZE		0x800UL
++#define MCT_G_CNT_L		0x100
++#define MCT_G_CNT_U		0x104
++#define MCT_G_TCON		0x240
++#define MCT_G_INT_ENB		0x248
++#define MCT_G_WSTAT		0x24c
++#define MCT_L(n)		(0x300 + 0x100 * (n))
++#define MCT_L_TCNTB		0x00
++#define MCT_L_ICNTB		0x08
++#define MCT_L_TCON		0x20
++#define MCT_L_INT_CSTAT		0x30
++#define MCT_L_INT_ENB		0x34
++#define MCT_L_WSTAT		0x40
++#define L_TCON_TIMER_START	(1u << 0)
++#define L_TCON_INT_START	(1u << 1)
++#define L_TCON_INTERVAL		(1u << 2)
++
++static vm_offset_t s8_mct_base;
++static uint32_t s8_mct_mode;
++
++static inline uint32_t mct_rd(uint32_t off) { return *(volatile uint32_t *)(s8_mct_base + off); }
++static inline void mct_wr(uint32_t off, uint32_t v) { *(volatile uint32_t *)(s8_mct_base + off) = v; }
++
++/* wait for the write-status bit of a local-timer register, then clear it (bounded) */
++static void
++mct_l_wait(unsigned n, uint32_t mask)
++{
++	for (int i = 0; i < 100000; i++) {
++		if (mct_rd(MCT_L(n) + MCT_L_WSTAT) & mask) {
++			mct_wr(MCT_L(n) + MCT_L_WSTAT, mask);
++			return;
++		}
++	}
++	kprintf("S8MCT: L%u wstat timeout mask 0x%x\n", n, mask);
++}
++
++/* mode 2 helpers (no caller yet): one-shot interrupt after 'cycles' local ticks on timer n */
++void s8_mct_arm(unsigned n, uint32_t cycles);
++void
++s8_mct_arm(unsigned n, uint32_t cycles)
++{
++	if (s8_mct_mode < 2 || !s8_mct_base || n > 7) {
++		return;
++	}
++	uint32_t t = mct_rd(MCT_L(n) + MCT_L_TCON);
++	mct_wr(MCT_L(n) + MCT_L_TCON, t & ~(L_TCON_TIMER_START | L_TCON_INT_START | L_TCON_INTERVAL));
++	mct_l_wait(n, 1u << 3);
++	mct_wr(MCT_L(n) + MCT_L_ICNTB, cycles | (1u << 31));
++	mct_l_wait(n, 1u << 1);
++	mct_wr(MCT_L(n) + MCT_L_INT_ENB, 1);
++	t = mct_rd(MCT_L(n) + MCT_L_TCON);
++	mct_wr(MCT_L(n) + MCT_L_TCON, t | L_TCON_INT_START | L_TCON_TIMER_START);
++	mct_l_wait(n, 1u << 3);
++}
++
++void s8_mct_stop(unsigned n);
++void
++s8_mct_stop(unsigned n)
++{
++	if (s8_mct_mode < 2 || !s8_mct_base || n > 7) {
++		return;
++	}
++	mct_wr(MCT_L(n) + MCT_L_INT_CSTAT, 1);
++	uint32_t t = mct_rd(MCT_L(n) + MCT_L_TCON);
++	mct_wr(MCT_L(n) + MCT_L_TCON, t & ~(L_TCON_TIMER_START | L_TCON_INT_START | L_TCON_INTERVAL));
++	mct_l_wait(n, 1u << 3);
++}
++
++static void
++s8_mct_init(void)
++{
++	if (!PE_parse_boot_argn("s8mct", &s8_mct_mode, sizeof(s8_mct_mode)) || !s8_mct_mode) {
++		return;
++	}
++	s8_mct_base = ml_io_map(MCT_PHYS, MCT_SIZE);
++	if (!s8_mct_base) {
++		kprintf("S8MCT: map failed\n");
++		return;
++	}
++	/* reads only: global counter twice to derive its rate against mach_absolute_time */
++	uint64_t a0 = mach_absolute_time();
++	uint32_t c0 = mct_rd(MCT_G_CNT_L);
++	uint64_t a1;
++	do {
++		a1 = mach_absolute_time();
++	} while (a1 - a0 < 240000);	/* ~10 ms at 24 MHz timebase */
++	uint32_t c1 = mct_rd(MCT_G_CNT_L);
++	kprintf("S8MCT: mode %u G_CNT_U 0x%x G_CNT_L 0x%x->0x%x (d %u in %llu abs) G_TCON 0x%x G_INT_ENB 0x%x\n",
++	    s8_mct_mode, mct_rd(MCT_G_CNT_U), c0, c1, c1 - c0, a1 - a0, mct_rd(MCT_G_TCON), mct_rd(MCT_G_INT_ENB));
++	for (unsigned n = 0; n < 8; n++) {
++		kprintf("S8MCT: L%u TCNTB 0x%x ICNTB 0x%x TCON 0x%x INT_ENB 0x%x CSTAT 0x%x\n", n,
++		    mct_rd(MCT_L(n) + MCT_L_TCNTB), mct_rd(MCT_L(n) + MCT_L_ICNTB), mct_rd(MCT_L(n) + MCT_L_TCON),
++		    mct_rd(MCT_L(n) + MCT_L_INT_ENB), mct_rd(MCT_L(n) + MCT_L_INT_CSTAT));
++	}
++}
++STARTUP(EARLY_BOOT, STARTUP_RANK_LAST, s8_mct_init);

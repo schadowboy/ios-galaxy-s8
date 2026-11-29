@@ -1,0 +1,68 @@
+--- a/bsd/dev/a5xelte_touch.c
++++ b/bsd/dev/a5xelte_touch.c
+@@ -644,6 +644,8 @@
+ static vm_offset_t s8ts_i2c, s8ts_alive, s8bat_i2c;
+ static int s8ts_sleep;
+ static int s8ts_native;         /* sweetfb_native: iOS sees the whole panel */
++static int s8ts_v2;             /* boot-arg s8touch2=1: 10 slots, palm reject, adaptive poll */
++static unsigned s8ts_busy;      /* polls left at the fast interval after an event */
+ static bool s8ts_down[S8TS_FINGERS];
+ static uint16_t s8ts_x[S8TS_FINGERS], s8ts_y[S8TS_FINGERS];
+ 
+@@ -749,6 +751,15 @@
+ 	}
+ 	unsigned x = ((unsigned)ev[1] << 4) | (ev[3] >> 4);
+ 	unsigned y = ((unsigned)ev[2] << 4) | (ev[3] & 0xf);
++	if (s8ts_v2) {
++		/* sec_ts_event_coordinate: ttype = ev[6]>>6 (bits 3:2), ev[7]>>6 (bits 1:0).
++		 * Only normal/glove/wet are contacts (sec_ts.c); palm, hover,
++		 * stylus, proximity and the rest end the slot instead. */
++		unsigned ttype = ((unsigned)(ev[6] >> 6) << 2) | (ev[7] >> 6);
++		if (ttype != 0 && ttype != 3 && ttype != 6 && state != 3) {
++			state = 3;
++		}
++	}
+ 	if (s8ts_native) {
+ 		x = x * 1080 / 4096;
+ 		y = y * 1920 / 4096;
+@@ -768,12 +779,12 @@
+ 		s8ts_down[tid] = true;
+ 		s8ts_x[tid] = (uint16_t)x;
+ 		s8ts_y[tid] = (uint16_t)y;
+-		if (tid < 5) {
++		if (tid < (s8ts_v2 ? S8TS_FINGERS : 5)) {
+ 			sweet_hid_touch((int)tid, 1, (int)x, (int)y);
+ 		}
+ 	} else if (state == 3 && s8ts_down[tid]) { /* release */
+ 		s8ts_down[tid] = false;
+-		if (tid < 5) {
++		if (tid < (s8ts_v2 ? S8TS_FINGERS : 5)) {
+ 			sweet_hid_touch((int)tid, 0, s8ts_x[tid], s8ts_y[tid]);
+ 		}
+ 	}
+@@ -799,7 +810,8 @@
+ 	for (;;) {
+ 		/* INT is level low while events are queued. */
+ 		if (a5touch_read(s8ts_alive, S8TS_GPA1_DAT) & 1u) {
+-			s8ts_wait(8);
++			/* v2: 2 ms while a touch was recent, 10 ms when idle. */
++			s8ts_wait(!s8ts_v2 ? 8 : (s8ts_busy ? (s8ts_busy--, 2) : 10));
+ 			continue;
+ 		}
+ 		if (!s8ts_cmd_read(0x60, buf, 8)) {         /* READ_ONE_EVENT */
+@@ -823,6 +835,7 @@
+ 				s8ts_report(buf + i * 8);
+ 			}
+ 		}
++		s8ts_busy = 100;
+ 		errors = 0;
+ 	}
+ }
+@@ -887,6 +900,7 @@
+ 	int enabled = 1;
+ 	(void)PE_parse_boot_argn("s8touch", &enabled, sizeof(enabled));
+ 	(void)PE_parse_boot_argn("sweetfb_native", &s8ts_native, sizeof(s8ts_native));
++	(void)PE_parse_boot_argn("s8touch2", &s8ts_v2, sizeof(s8ts_v2));
+ 	if (!enabled) {
+ 		printf("S8 TOUCH: disabled\n");
+ 		return;

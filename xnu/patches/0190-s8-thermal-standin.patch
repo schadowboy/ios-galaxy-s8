@@ -1,0 +1,215 @@
+Subject: [PATCH] 0190 AppleDieTempController / AppleVTempDispatcher stand-in (boot-arg s8thermd=1, default off, UNTESTED)
+
+Registry-visible die temperature for thermalmonitord: CPU from the TMU block (read only), GPU from s8_gpu_temp_c (s8gputmu=1).
+Does not edit osfmk/kern/s8_acpm.c. See tools/gpu-isa/analysis/hw-05-thermal.md.
+
+diff --git a/iokit/Kernel/arm/S8Thermal.cpp b/iokit/Kernel/arm/S8Thermal.cpp
+new file mode 100644
+index 0000000..2222222
+--- /dev/null
++++ b/iokit/Kernel/arm/S8Thermal.cpp
+@@ -0,0 +1,178 @@
++/*
++ * S8Thermal: registry-visible die temperature for iOS thermalmonitord (boot-arg s8thermd=1, default off).
++ * Publishes class AppleDieTempController (and the subclass AppleVTempDispatcher so IOServiceMatching of either name finds
++ * it) with the CPU die temperature from the TMU block 0x10080000 (same decoding as the governor in osfmk/kern/s8_acpm.c)
++ * and, with s8gputmu=1, the GPU temperature the governor already keeps in s8_gpu_temp_c. Read-only; it never throttles.
++ * The property names/units are INFERRED (see tools/gpu-isa/analysis/hw-05-thermal.md), not taken from a running iPhone.
++ */
++#if defined(ARM64_BOARD_CONFIG_A5XELTE)
++#include <device/device_types.h>
++#include <IOKit/IOLib.h>
++#include <IOKit/IOService.h>
++#include <IOKit/IOWorkLoop.h>
++#include <IOKit/IOTimerEventSource.h>
++#include <libkern/c++/OSNumber.h>
++#include <pexpert/pexpert.h>
++
++extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
++extern "C" volatile int s8_gpu_temp_c;  /* osfmk/kern/s8_acpm.c, -1000 = unknown; written only with s8gputmu=1 */
++
++#define S8TH_CPU_PA     0x10080000UL
++#define S8TH_NSENS      6
++
++class AppleDieTempController : public IOService
++{
++	OSDeclareDefaultStructors(AppleDieTempController);
++public:
++	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++	void stop(IOService *provider) APPLE_KEXT_OVERRIDE;
++	void free(void) APPLE_KEXT_OVERRIDE;
++private:
++	IOWorkLoop *fLoop;
++	IOTimerEventSource *fTimer;
++	volatile uint8_t *fCpu;
++	bool fGpu, fLogged;
++	int fLastCpu;
++	int readCpu(void);
++	void poll(void);
++	void putTemp(const char *key, int celsius);
++	static void timerFired(OSObject *owner, IOTimerEventSource *sender);
++};
++OSDefineMetaClassAndStructors(AppleDieTempController, IOService);
++
++class AppleVTempDispatcher : public AppleDieTempController
++{
++	OSDeclareDefaultStructors(AppleVTempDispatcher);
++};
++OSDefineMetaClassAndStructors(AppleVTempDispatcher, AppleDieTempController);
++
++/* Max CPU sensor temperature in C, -1000 if no sensor has a plausible code (copy of s8t_read_max, read only). */
++int
++AppleDieTempController::readCpu(void)
++{
++	uint32_t tri0 = *(volatile uint32_t *)(fCpu + 0x0), two = (tri0 >> 23) & 1;
++	int best = -1000;
++
++	for (uint32_t s = 0; s < S8TH_NSENS; s++) {
++		uint32_t tri = *(volatile uint32_t *)(fCpu + 4 * s), e1 = tri & 0x1ff, e2 = (tri >> 9) & 0x1ff, reg, bit, code;
++		int temp;
++
++		if (!e1) {
++			e1 = 0x37;
++		}
++		if (s < 2) {
++			reg = 0x40;
++			bit = 9 * s;
++		} else {
++			reg = 0x40 + ((s - 2) / 3 + 1) * 4;
++			bit = 9 * ((s - 2) % 3);
++		}
++		code = (*(volatile uint32_t *)(fCpu + reg) >> bit) & 0x1ff;
++		if (code == 0 || code == 0x1ff) {
++			continue;
++		}
++		if (two && e2 > e1) {
++			temp = ((int)code - (int)e1) * (85 - 25) / ((int)e2 - (int)e1) + 25;
++		} else {
++			temp = (int)code - (int)e1 + 25;
++		}
++		temp = temp > 125 ? 125 : (temp < -40 ? -40 : temp);
++		if (temp > best) {
++			best = temp;
++		}
++	}
++	return best;
++}
++
++void
++AppleDieTempController::putTemp(const char *key, int celsius)
++{
++	/* "temperature" style keys of Apple's temp sensors are centi-degrees (inferred); the *-c keys are plain Celsius. */
++	OSNumber *n = OSNumber::withNumber((long long)celsius, 32);
++	if (n != NULL) {
++		setProperty(key, n);
++		n->release();
++	}
++}
++
++void
++AppleDieTempController::poll(void)
++{
++	int c = fCpu != NULL ? readCpu() : -1000;
++	int g = fGpu ? s8_gpu_temp_c : -1000;
++
++	if (c > -1000) {
++		putTemp("cpu-temperature-c", c);
++		putTemp("temperature", c * 100);
++		if (!fLogged || c / 5 != fLastCpu / 5) {
++			IOLog("S8THERM: cpu die %d C%s", c, g > -1000 ? "" : "\n");
++			if (g > -1000) {
++				IOLog(" gpu %d C\n", g);
++			}
++			fLogged = true;
++			fLastCpu = c;
++		}
++	}
++	if (g > -1000) {
++		putTemp("gpu-temperature-c", g);
++		putTemp("gpu-temperature", g * 100);
++	}
++}
++
++void
++AppleDieTempController::timerFired(OSObject *owner, IOTimerEventSource *sender)
++{
++	AppleDieTempController *self = OSDynamicCast(AppleDieTempController, owner);
++	if (self != NULL) {
++		self->poll();
++		sender->setTimeoutMS(2000);
++	}
++}
++
++bool
++AppleDieTempController::start(IOService *provider)
++{
++	uint32_t v = 0;
++
++	if (!PE_parse_boot_argn("s8thermd", &v, sizeof(v)) || v == 0) {
++		return false;   /* default: the personality does not match */
++	}
++	if (!IOService::start(provider)) {
++		return false;
++	}
++	fCpu = (volatile uint8_t *)ml_io_map(S8TH_CPU_PA, 0x1000);
++	fGpu = PE_parse_boot_argn("s8gputmu", &v, sizeof(v)) && v != 0;
++	fLastCpu = -1000;
++	setProperty("IONameMatched", "dietempctl,t8015");
++	setProperty("sensor-count", (unsigned long long)(fGpu ? 2 : 1), 32);
++	poll();
++	fLoop = IOWorkLoop::workLoop();
++	fTimer = IOTimerEventSource::timerEventSource(this, &AppleDieTempController::timerFired);
++	if (fLoop != NULL && fTimer != NULL && fLoop->addEventSource(fTimer) == kIOReturnSuccess) {
++		fTimer->setTimeoutMS(2000);
++	} else {
++		OSSafeReleaseNULL(fTimer);      /* static values only */
++	}
++	registerService();      /* after the first poll(): thermalmonitord sees a complete object */
++	IOLog("S8THERM: AppleDieTempController registered (cpu=%s gpu=%s)\n", fCpu ? "TMU" : "none", fGpu ? "s8_gpu_temp_c" : "off");
++	return true;
++}
++
++void
++AppleDieTempController::stop(IOService *provider)
++{
++	if (fLoop != NULL && fTimer != NULL) {
++		fTimer->cancelTimeout();
++		fLoop->removeEventSource(fTimer);
++	}
++	OSSafeReleaseNULL(fTimer);
++	IOService::stop(provider);
++}
++
++void
++AppleDieTempController::free(void)
++{
++	OSSafeReleaseNULL(fLoop);
++	IOService::free();
++}
++#endif
+diff --git a/iokit/conf/files.arm64 b/iokit/conf/files.arm64
+--- a/iokit/conf/files.arm64
++++ b/iokit/conf/files.arm64
+@@ -19,5 +19,6 @@
+ iokit/Kernel/arm/S8Mali.cpp                                      optional iokitcpp
+ iokit/Kernel/arm/S8Agx.cpp                                       optional iokitcpp
+ iokit/Kernel/arm/S8Rtc.cpp                                       optional iokitcpp
++iokit/Kernel/arm/S8Thermal.cpp                                   optional iokitcpp
+ iokit/Kernel/arm/hid/SweetHID.cpp                                optional iokitcpp
+ iokit/Kernel/arm/hid/IOHIDEvent.cpp                              optional iokitcpp
+diff --git a/iokit/KernelConfigTables.cpp b/iokit/KernelConfigTables.cpp
+--- a/iokit/KernelConfigTables.cpp
++++ b/iokit/KernelConfigTables.cpp
+@@ -95,7 +95,12 @@
+     "     'IOClass'         = SweetBattery;"
+     "     'IOProviderClass' = IOResources;"
+     "     'IOMatchCategory' = SweetBattery;"
+     "   },"
++    "   {"
++    "     'IOClass'         = AppleDieTempController;"
++    "     'IOProviderClass' = IOResources;"
++    "     'IOMatchCategory' = AppleDieTempController;"
++    "   },"
+ #endif
+     "   {"
+     "     'IOClass'         = IOPanicPlatform;"

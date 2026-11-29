@@ -1,0 +1,80 @@
+--- a/iokit/conf/files.arm64
++++ b/iokit/conf/files.arm64
+@@ -22,3 +22,5 @@
+ iokit/Kernel/arm/hid/IOHIDEvent.cpp                              optional iokitcpp
+ iokit/Kernel/arm/hid/IOHIDEventServiceQueue.cpp                  optional iokitcpp
+ iokit/Kernel/arm/hid/IOHIDEventServiceUserClient.cpp             optional iokitcpp
++iokit/Kernel/arm/S8Backlight.cpp                                 optional iokitcpp
++iokit/Kernel/arm/S8Vsync.cpp                                     optional iokitcpp
+--- /dev/null
++++ b/iokit/Kernel/arm/S8Backlight.cpp
+@@ -0,0 +1,69 @@
++/* S8Backlight: log-only brightness stand-in (boot-arg s8bl=1, default off). UNTESTED. */
++#include <IOKit/IOService.h>
++#include <IOKit/IOLib.h>
++#include <pexpert/pexpert.h>
++
++class S8Backlight : public IOService {
++	OSDeclareDefaultStructors(S8Backlight);
++	UInt32 level;
++	void publish(void);
++public:
++	bool start(IOService *provider) override;
++	IOReturn setProperties(OSObject *props) override;
++};
++OSDefineMetaClassAndStructors(S8Backlight, IOService);
++
++static void
++s8bl_put(OSDictionary *d, const char *k, UInt32 v)
++{
++	OSNumber *n = OSNumber::withNumber(v, 32);
++	if (n) {
++		d->setObject(k, n);
++		n->release();
++	}
++}
++
++void
++S8Backlight::publish(void)
++{
++	OSDictionary *b = OSDictionary::withCapacity(3);
++	OSDictionary *p = OSDictionary::withCapacity(1);
++	if (b && p) {
++		s8bl_put(b, "min", 0);
++		s8bl_put(b, "max", 1023);
++		s8bl_put(b, "value", level);
++		p->setObject("brightness", b);
++		setProperty("IODisplayParameters", p);
++	}
++	if (b) b->release();
++	if (p) p->release();
++}
++
++bool
++S8Backlight::start(IOService *provider)
++{
++	int on = 0;
++	if (!PE_parse_boot_argn("s8bl", &on, sizeof(on)) || !on) return false;
++	if (!IOService::start(provider)) return false;
++	level = 512;
++	setProperty("backlight-control", kOSBooleanTrue);
++	publish();
++	registerService();
++	IOLog("s8bl: started (log-only, no DSIM write)\n");
++	return true;
++}
++
++IOReturn
++S8Backlight::setProperties(OSObject *props)
++{
++	OSDictionary *d = OSDynamicCast(OSDictionary, props);
++	OSDictionary *p = d ? OSDynamicCast(OSDictionary, d->getObject("IODisplayParameters")) : NULL;
++	OSDictionary *b = p ? OSDynamicCast(OSDictionary, p->getObject("brightness")) : NULL;
++	OSNumber *v = b ? OSDynamicCast(OSNumber, b->getObject("value")) : NULL;
++	if (!v) return kIOReturnUnsupported;
++	level = v->unsigned32BitValue();
++	if (level > 1023) level = 1023;
++	IOLog("s8bl: level %u (not sent to panel: DSIM writer missing)\n", level);
++	publish();
++	return kIOReturnSuccess;
++}
