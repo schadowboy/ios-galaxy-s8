@@ -1235,6 +1235,95 @@ prof_top(void)
 	}
 }
 
+/*
+ * glprof=3: the same sampler for EVERY thread of the process that is running when looked at (thread_info run_state): which thread, which
+ * function. gl37 showed backboardd at ~100% of one core while its render thread was 82% idle in mach_msg: this finds the thread that is not.
+ * Lines carry the thread's number in the task's thread list ("t3 libOSMesa.8.dylib panfrost_draw_vbo") and are paced so the kernel log keeps them.
+ */
+static void
+prof_all_threads(void)
+{
+	unsigned window = 0;
+	mach_port_t me = mach_thread_self();
+
+	for (;;) {
+		thread_act_array_t threads = NULL;
+		mach_msg_type_number_t n = 0;
+
+		usleep(3000);
+		if (task_threads(mach_task_self(), &threads, &n) != KERN_SUCCESS) {
+			continue;
+		}
+		window++;
+		for (mach_msg_type_number_t t = 0; t < n; t++) {
+			thread_basic_info_data_t bi;
+			mach_msg_type_number_t bcount = THREAD_BASIC_INFO_COUNT;
+			arm_thread_state64_t st;
+			mach_msg_type_number_t count = ARM_THREAD_STATE64_COUNT;
+
+			if (threads[t] != me && thread_info(threads[t], THREAD_BASIC_INFO, (thread_info_t)&bi, &bcount) == KERN_SUCCESS &&
+			    bi.run_state == TH_STATE_RUNNING &&
+			    thread_get_state(threads[t], ARM_THREAD_STATE64, (thread_state_t)&st, &count) == KERN_SUCCESS) {
+				Dl_info di;
+				uintptr_t pc = (uintptr_t)st.__pc, key;
+				unsigned slot;
+
+				memset(&di, 0, sizeof(di));
+				if (dladdr((const void *)pc, &di) && di.dli_fname != NULL) {
+					key = di.dli_saddr != NULL ? (uintptr_t)di.dli_saddr : (pc & ~(uintptr_t)0xff);
+				} else {
+					key = pc & ~(uintptr_t)0xfff;
+				}
+				key = key * 64 + t;
+				slot = (unsigned)((key >> 2) * 2654435761u) % PROF_BINS;
+				for (unsigned probe = 0; probe < PROF_BINS; probe++, slot = (slot + 1) % PROF_BINS) {
+					if (prof_bins[slot].n == 0) {
+						const char *img = di.dli_fname != NULL ? strrchr(di.dli_fname, '/') : NULL;
+
+						prof_bins[slot].key = key;
+						if (di.dli_fname != NULL) {
+							snprintf(prof_bins[slot].what, sizeof(prof_bins[slot].what), "t%u %s %s", (unsigned)t,
+							    img != NULL ? img + 1 : di.dli_fname, di.dli_sname != NULL ? di.dli_sname : "(no symbol)");
+						} else {
+							snprintf(prof_bins[slot].what, sizeof(prof_bins[slot].what), "t%u ? %#lx", (unsigned)t, (unsigned long)pc);
+						}
+						prof_bins[slot].n = 1;
+						break;
+					}
+					if (prof_bins[slot].key == key) {
+						prof_bins[slot].n++;
+						break;
+					}
+				}
+			}
+			mach_port_deallocate(mach_task_self(), threads[t]);
+		}
+		vm_deallocate(mach_task_self(), (vm_address_t)threads, n * sizeof(threads[0]));
+		if (window >= 2700) {           /* ~8 s: the share is of the looks taken, one thread running all the time = 100% */
+			say("s8gl: profile of the running threads, %u looks:\n", window);
+			for (int rank = 0; rank < 24; rank++) {
+				unsigned best = 0, at = 0;
+
+				for (unsigned i = 0; i < PROF_BINS; i++) {
+					if (prof_bins[i].n > best) {
+						best = prof_bins[i].n;
+						at = i;
+					}
+				}
+				if (best == 0) {
+					break;
+				}
+				say("s8gl:   %5.1f%% %s\n", 100.0 * best / window, prof_bins[at].what);
+				prof_bins[at].n = 0;
+				prof_bins[at].key = 0;
+				usleep(25000);          /* the kernel log drops bursts */
+			}
+			memset(prof_bins, 0, sizeof(prof_bins));
+			window = 0;
+		}
+	}
+}
+
 static void *
 prof_thread(void *arg)
 {
@@ -1246,6 +1335,9 @@ prof_thread(void *arg)
 			usleep(2000000);
 			prof_top();
 		}
+	}
+	if (prof_on == 3) {
+		prof_all_threads();
 	}
 	for (;;) {
 		arm_thread_state64_t st;
