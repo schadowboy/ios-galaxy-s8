@@ -1,0 +1,218 @@
+#!/usr/bin/env python3
+"""Generate tools/gpu-isa/analysis/ios-iokit-map.md from the index (run in WSL after build_index + kext_tables).
+
+For every IOKit service / class / user-client name that userland references (strings of binaries that import the IOKit
+lookup API, restricted to the class-name universe of the kernelcache) list: the kext class that implements it (personalities,
+kernel C++ classes, kext strings), its user-client / external-method tables, whether OUR kernel already provides it
+(class names scraped from xnu/patches), and which userland binaries reference it.
+"""
+import sqlite3, json, re, os, sys, glob, collections
+
+R = '/root/work/re'
+REPO = '/mnt/c/github/ios-s8/upstream/.claude/worktrees/gpu-stress'
+OUT = REPO + '/tools/gpu-isa/analysis/ios-iokit-map.md'
+con = sqlite3.connect(R + '/index.sqlite')
+
+ours = set()
+for p in glob.glob(REPO + '/xnu/patches/*.patch'):
+    for line in open(p, errors='replace'):
+        if line.startswith('+'):
+            for m in re.finditer(r'OSDefineMetaClass(?:AndStructors|AndAbstractStructors)?(?:WithInit)?\(\s*([A-Za-z0-9_]+)', line):
+                ours.add(m.group(1))
+            m = re.search(r'setName\("([A-Za-z0-9_,\-]+)"\)', line)
+            if m:
+                ours.add(m.group(1))
+ours_note = {}
+for p in sorted(glob.glob(REPO + '/xnu/patches/*.patch')):
+    t = open(p, errors='replace').read()
+    for c in ours:
+        if re.search(r'OSDefineMetaClass\w*\(\s*' + c + r'\b', t) and c not in ours_note:
+            ours_note[c] = os.path.basename(p)[:4]
+
+kern = {}
+try:
+    for c in json.load(open(R + '/reports_cpp.json')):
+        kern[c['Name']] = c['Bundle']
+except Exception:
+    pass
+
+pers = collections.defaultdict(list)       # class -> [(bundle, pname, provider, namematch, uc)]
+prov = collections.defaultdict(list)
+nm = collections.defaultdict(list)
+ucs = collections.defaultdict(list)
+for b, pn, ic, pr, n, uc in con.execute('SELECT bundle_id,pname,ioclass,provider,namematch,userclient FROM personalities'):
+    if ic:
+        pers[ic].append((b, pn, pr, n, uc))
+    if pr:
+        prov[pr].append((b, pn, ic))
+    if n:
+        try:
+            lst = json.loads(n) if n.startswith('[') else [n]
+        except Exception:
+            lst = [n]
+        for x in lst:
+            if isinstance(x, str) and x:
+                nm[x].append((b, pn, ic))
+    if uc:
+        ucs[uc].append((b, pn, ic))
+
+# class strings inside kexts (class implemented there)
+kstr = collections.defaultdict(set)
+for b, s in con.execute("SELECT b.path, s.s FROM strs s JOIN binaries b ON b.id=s.bin WHERE s.cat='str' AND b.source='kext'"):
+    if re.match(r'^[A-Za-z][A-Za-z0-9_]{3,64}$', s):
+        kstr[s].add(b)
+
+kcls = collections.defaultdict(set)
+for b, c in con.execute('SELECT bundle_id, class FROM kext_classes'):
+    kcls[c].add(b)
+
+tables = json.load(open(R + '/reports/kext-tables.json'))
+
+# userland references
+refs = collections.defaultdict(lambda: collections.defaultdict(set))   # name -> cat -> {path}
+for path, cat, s in con.execute("SELECT path,cat,s FROM v_strs WHERE cat IN ('iokit-class','iokit-name?','userclient')"):
+    refs[s][cat].add(path)
+
+NOISE = ('/Applications/DiagnosticsService.app', '/System/Library/Filesystems/', '/Applications/MTLReplayer', '/Applications/Setup.app',
+         '/System/Library/Audio/MIDI Drivers', '/Library/Audio/Plug-Ins', '/private/var/staged_system_apps')
+
+
+def short(p):
+    return p.rsplit('/', 1)[-1]
+
+
+def impl(name):
+    out = []
+    if name in pers:
+        for b, pn, pr, n, uc in pers[name]:
+            out.append('personality %s/%s (provider %s, match %s%s)' % (b.replace('com.apple.', ''), pn, pr, n, ', UC ' + uc if uc else ''))
+    if name in nm:
+        out.append('IONameMatch of ' + ', '.join(sorted({'%s/%s' % (x[0].replace('com.apple.', ''), x[2]) for x in nm[name]})[:4]))
+    if name in kern:
+        out.append('kernel class (%s)' % kern[name])
+    if name in prov and name not in pers:
+        out.append('provider class of ' + ', '.join(sorted({x[2] or x[1] for x in prov[name]})[:4]))
+    if name in ucs:
+        out.append('user client of ' + ', '.join(sorted({x[2] for x in ucs[name] if x[2]})[:3]))
+    if name in kcls and name not in pers:
+        out.append('class implemented in ' + ', '.join(sorted(b.replace('com.apple.', '') for b in kcls[name])[:3]))
+    elif name in kstr and name not in pers:
+        out.append('string in ' + ', '.join(sorted(b.replace('com.apple.', '') for b in kstr[name])[:3]))
+    return out
+
+
+rows = []
+for name, d in refs.items():
+    users = set()
+    for c in d.values():
+        users |= c
+    rows.append((name, users, d))
+
+# classification
+def classify(name):
+    imp = impl(name)
+    if imp:
+        return 'kext' if not any(i.startswith('kernel class') for i in imp) else 'kernel'
+    return 'nokext'
+
+
+stats = collections.Counter()
+lines = []
+w = lines.append
+w('# iOS 16.7.16 (20H392) IOKit service / class map: what userland asks for vs. what the kernelcache provides')
+w('')
+w('Generated by `tools/ios-re/gen_iokit_map.py` from `/root/work/re/index.sqlite` (outside git) on 2026-11-29. Everything here is derived from the')
+w('user\'s own IPSW (kernelcache of iPhone10,3/10,6, 228 prelinked kexts + kernel) and from the 2817 Mach-O files of the installed root plus the')
+w('dyld shared cache (2710 images).')
+w('')
+w('How "userland asks for it" was computed: the strings of every Mach-O that imports an IOKit lookup function (IOServiceMatching,')
+w('IOServiceNameMatching, IOServiceGetMatchingService(s), IORegistryEntryFromPath, IOServiceAddMatchingNotification, IOBSDNameMatching, ...)')
+w('that are class-like names present in the kernelcache universe (personality IOClass/IOProviderClass/IONameMatch/IOUserClientClass, kernel C++')
+w('classes, vendor-prefixed class strings of the kexts). This is a string-level heuristic: a binary that imports the lookup API AND contains the')
+w('string is listed; it does not prove the call executes. "no kext" = the name is not implemented by any prelinked kext string: either it is')
+w('provided by the XNU kernel itself (IOKit core classes), by a user-space driver, is a pure registry/property key, or is dead/obsolete code.')
+w('')
+w('Legend for "ours": class defined by one of our kernel patches (xnu/patches/NNNN-*.patch). A user-client class listed as `ours` only means a')
+w('class with that name exists; selector coverage is documented elsewhere (analysis/agx-kernel-interface.md, iosurface-accelerator.md).')
+w('')
+w('## 1. Service / class names referenced by system userland (excluding diagnostics/fs tools/test apps)')
+w('')
+w('| name | implemented by (kernelcache) | ours | userland binaries (n) |')
+w('|---|---|---|---|')
+def isclass(n):
+    return n in pers or n in prov or n in ucs or n in kern or n in nm or n in kcls
+
+core = [r for r in rows if isclass(r[0]) and any(not u.startswith(NOISE) for u in r[1])]
+keys = [r for r in rows if not isclass(r[0]) and r[0] in kstr and re.match(r'^[A-Za-z]', r[0]) and any(not u.startswith(NOISE) for u in r[1])]
+other = [r for r in rows if r not in core and r not in keys]
+core.sort(key=lambda r: (-len({u for u in r[1] if not u.startswith(NOISE)}), r[0]))
+for name, users, d in core:
+    u2 = sorted({short(u) for u in users if not u.startswith(NOISE)})
+    imp = impl(name)
+    cls = classify(name)
+    stats[cls] += 1
+    o = ('yes (%s)' % ours_note.get(name, '?')) if name in ours else ''
+    w('| `%s` | %s | %s | %d: %s |' % (name, '; '.join(imp) if imp else '**no kext**', o, len(u2), ', '.join(u2[:8]) + (' ...' if len(u2) > 8 else '')))
+w('')
+w('Counts: %d names; with kext class %d, kernel class %d, no kext %d.' % (len(core), stats['kext'], stats['kernel'], stats['nokext']))
+w('')
+w('## 1b. User-client classes that sandbox entitlements explicitly allow (the authoritative "who opens what")')
+w('')
+w('Source: entitlement keys `com.apple.security.iokit-user-client-class`, `com.apple.security.exception.iokit-user-client-class`,')
+w('`com.apple.security.temporary-exception.iokit-user-client-class` of every signed Mach-O (194 / 151 / 10 binaries). A class listed here can be')
+w('opened (IOServiceOpen) by the binary; classes with many binaries are the hot ones.')
+w('')
+uc_allow = collections.defaultdict(set)
+for path, key, val in con.execute("SELECT path,key,value FROM v_ents WHERE key LIKE '%iokit-user-client-class'"):
+    try:
+        lst = json.loads(val)
+    except Exception:
+        continue
+    if isinstance(lst, list):
+        for c in lst:
+            uc_allow[c].add(path.rsplit('/', 1)[-1])
+w('| user-client class | implemented by | ours | allowed binaries (n) |')
+w('|---|---|---|---|')
+for c, bs in sorted(uc_allow.items(), key=lambda kv: (-len(kv[1]), kv[0])):
+    imp = impl(c)
+    o = ('yes (%s)' % ours_note.get(c, '?')) if c in ours else ''
+    w('| `%s` | %s | %s | %d: %s |' % (c, '; '.join(imp[:2]) if imp else '**no kext**', o, len(bs), ', '.join(sorted(bs)[:8]) + (' ...' if len(bs) > 8 else '')))
+w('')
+w('## 2. Everything else the heuristic found')
+w('')
+w('### 2a. Property / key / helper strings that exist in kexts but are not class or service names (what userland reads or matches on)')
+w('')
+for name, users, d in sorted(keys, key=lambda r: -len(r[1]))[:600]:
+    w('- `%s` -> kexts: %s; userland: %s' % (name, ', '.join(sorted(b.replace('com.apple.', '') for b in kstr[name])[:3]), ', '.join(sorted({short(u) for u in users if not u.startswith(NOISE)})[:6])))
+w('')
+w('### 2b. Other class-like strings (no kernelcache implementation found, diagnostics/fs tools or noise)')
+w('')
+w(', '.join('`%s`' % r[0] for r in sorted(other)[:1500]))
+w('')
+w('## 3. User-client external-method tables found in the kexts (heuristic scan, `tools/ios-re/kext_tables.py`)')
+w('')
+w('Two layouts are recognised: modern `IOExternalMethodDispatch` (24 bytes: function, scalar-in count, struct-in size, scalar-out count, struct-out size;')
+w('0xFFFFFFFF = variable) and legacy `IOExternalMethod` (48 bytes: object, member function, flags, count0, count1). A run of >= 2 plausible entries whose')
+w('function pointer lies in the kext text is reported with its data address, the ADRP+ADD code addresses that load it (xrefs: the externalMethod /')
+w('getTargetAndMethodForIndex implementation), and the entries. False positives are possible; the selector numbering is the array index. User-client class')
+w('names of the kext are given as context (class attribution to a particular table needs the decompiled externalMethod, see decomp.sh).')
+w('')
+uc_by_kext = collections.defaultdict(set)
+for b, s in con.execute("SELECT b.path, s.s FROM strs s JOIN binaries b ON b.id=s.bin WHERE s.cat='str' AND b.source='kext'"):
+    if re.search(r'(UserClient|Client)$', s) and re.match(r'^[A-Za-z][A-Za-z0-9_]{3,64}$', s):
+        uc_by_kext[b].add(s)
+for b, ts in sorted(tables.items()):
+    w('### %s' % b)
+    if uc_by_kext.get(b):
+        w('user-client-like classes in this kext: ' + ', '.join('`%s`' % x for x in sorted(uc_by_kext[b])[:12]))
+    for t in ts:
+        ents = t['entries']
+        if t['kind'] == 'dispatch':
+            es = ' '.join('%d:%s(%s,%s,%s,%s)' % (e['sel'], e['fn'][-7:], *[('V' if x == 0xFFFFFFFF else x) for x in (e['sIn'], e['stIn'], e['sOut'], e['stOut'])]) for e in ents[:40])
+        else:
+            es = ' '.join('%d:%s(f%s,%d,%d)' % (e['sel'], e['fn'][-7:], e['flags'], e['count0'], e['count1']) for e in ents[:40])
+        w('- %s table @%s, %d entries, code xrefs %s' % (t['kind'], t['addr'], t['n'], ', '.join(t.get('xrefs', [])[:3]) or 'none'))
+        w('  `%s`%s' % (es, ' ...' if len(ents) > 40 else ''))
+    w('')
+open(OUT, 'w').write('\n'.join(lines) + '\n')
+print('wrote', OUT, len(lines), 'lines;', dict(stats))
