@@ -1,0 +1,124 @@
+--- a/osfmk/kern/s8_mali_drv.c
++++ b/osfmk/kern/s8_mali_drv.c
+@@ -1130,6 +1130,71 @@
+ 	return mach_absolute_time();
+ }
+ 
++/*
++ * Patch 0174: time spent in the externalMethod of the two non-Mali user clients (class 0 = IOSurfaceRootUserClient (SweetSurface.cpp),
++ * 1 = IOMobileFramebufferUserClient (SweetFramebuffer.cpp)) per selector. Every 5 s the 12 selectors with the largest total are printed
++ * as "S8CALLS: <class> sel 0x<n> x<count> <total us> us (<mean> us each)" and the counters restart. Plain increments from several threads
++ * can lose an update: diagnostic only. Always on (a few ns per call); it prints nothing for a client that was not called.
++ */
++#define S8CS_SEL 256
++static uint64_t s8cs_n[2][S8CS_SEL], s8cs_t[2][S8CS_SEL];
++static uint64_t s8cs_last;
++
++void s8_callstat(uint32_t cls, uint32_t sel, uint64_t ticks);
++void
++s8_callstat(uint32_t cls, uint32_t sel, uint64_t ticks)
++{
++	uint64_t now, gap;
++
++	if (cls > 1) {
++		return;
++	}
++	if (sel >= S8CS_SEL) {
++		sel = S8CS_SEL - 1;
++	}
++	s8cs_n[cls][sel]++;
++	s8cs_t[cls][sel] += ticks;
++	now = mach_absolute_time();
++	if (s8cs_last == 0) {
++		s8cs_last = now;
++		return;
++	}
++	nanoseconds_to_absolutetime(5 * NSEC_PER_SEC, &gap);
++	if (now - s8cs_last < gap) {
++		return;
++	}
++	s8cs_last = now;
++	for (int rank = 0; rank < 12; rank++) {
++		uint64_t best = 0, ns = 0, n;
++		uint32_t bc = 0, bs = 0;
++
++		for (uint32_t c = 0; c < 2; c++) {
++			for (uint32_t s = 0; s < S8CS_SEL; s++) {
++				if (s8cs_t[c][s] > best) {
++					best = s8cs_t[c][s];
++					bc = c;
++					bs = s;
++				}
++			}
++		}
++		if (best == 0) {
++			break;
++		}
++		n = s8cs_n[bc][bs];
++		absolutetime_to_nanoseconds(best, &ns);
++		printf("S8CALLS: %s sel 0x%x x%llu %llu us (%llu us each)\n", bc == 0 ? "IOSurface" : "IOMFB", bs, n, ns / 1000,
++		    n != 0 ? ns / 1000 / n : 0);
++		s8cs_t[bc][bs] = 0;
++		s8cs_n[bc][bs] = 0;
++	}
++	for (uint32_t c = 0; c < 2; c++) {
++		for (uint32_t s = 0; s < S8CS_SEL; s++) {
++			s8cs_t[c][s] = 0;
++			s8cs_n[c][s] = 0;
++		}
++	}
++}
++
+ /* Patch 0171: what the cache sweeps of S8MaliUserClient::syncAll cost, per submit, in the same 16 submits as the line below */
+ static uint64_t sync_ticks, sync_bytes, sync_unmapped_bytes;
+ static uint32_t sync_buffers, sync_calls;
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -1025,11 +1025,22 @@
+ 	return ret;
+ }
+ 
++/* patch 0174: time every externalMethod call (s8_mali_drv.c s8_callstat, class 0 = IOSurface) */
++extern "C" void s8_callstat(uint32_t cls, uint32_t sel, uint64_t ticks);
++extern "C" uint64_t mach_absolute_time(void);
++struct S8CallScope {
++	uint32_t cls, sel;
++	uint64_t t0;
++	S8CallScope(uint32_t c, uint32_t s) : cls(c), sel(s), t0(mach_absolute_time()) {}
++	~S8CallScope() { s8_callstat(cls, sel, mach_absolute_time() - t0); }
++};
++
+ IOReturn
+ IOSurfaceRootUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *args,
+     __unused IOExternalMethodDispatch *dispatch, __unused OSObject *target,
+     __unused void *reference)
+ {
++	S8CallScope s8_scope(0, selector);
+ 	uint64_t arg0 = args->scalarInputCount > 0 ? args->scalarInput[0] : 0;
+ 
+ 	switch (selector) {
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -1044,11 +1044,22 @@
+ 
+ static uint64_t sweet_fb_logged;        /* selectors already logged (< 64) */
+ 
++/* patch 0174: time every externalMethod call (s8_mali_drv.c s8_callstat, class 1 = IOMFB) */
++extern "C" void s8_callstat(uint32_t cls, uint32_t sel, uint64_t ticks);
++extern "C" uint64_t mach_absolute_time(void);
++struct S8FbCallScope {
++	uint32_t cls, sel;
++	uint64_t t0;
++	S8FbCallScope(uint32_t c, uint32_t s) : cls(c), sel(s), t0(mach_absolute_time()) {}
++	~S8FbCallScope() { s8_callstat(cls, sel, mach_absolute_time() - t0); }
++};
++
+ IOReturn
+ IOMobileFramebufferUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *args,
+     __unused IOExternalMethodDispatch *dispatch, __unused OSObject *target,
+     __unused void *reference)
+ {
++	S8FbCallScope s8_scope(1, selector);
+ 	IOReturn ret = kIOReturnSuccess;
+ 	uint64_t out[2] = { 0, 0 };
+ 	uint32_t outCount = 0;
