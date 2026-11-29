@@ -1155,12 +1155,98 @@ static struct prof_bin {
 	char what[80];
 } prof_bins[PROF_BINS];
 
+/*
+ * glprof=2: a "top" instead of the sampler: every 2 s the CPU time every process used since the last look (libproc's PROC_PIDTASKINFO,
+ * user + system, as a share of one core's wall time: 100% = one core busy), the busiest ones with their names. Shows which process the
+ * CPU load of a swipe is in (the load figure of the DVFS log hit 100% while swiping).
+ */
+extern int proc_listpids(uint32_t type, uint32_t typeinfo, void *buffer, int buffersize);
+extern int proc_pidinfo(int pid, int flavor, uint64_t arg, void *buffer, int buffersize);
+extern int proc_name(int pid, void *buffer, uint32_t buffersize);
+
+struct prof_taskinfo {
+	uint64_t virtual_size, resident_size, total_user, total_system, threads_user, threads_system;
+	int32_t policy, faults, pageins, cow_faults, messages_sent, messages_received, syscalls_mach, syscalls_unix, csw, threadnum, numrunning,
+	    priority;
+};
+
+#define PROF_PIDS 512
+static void
+prof_top(void)
+{
+	static int pids[PROF_PIDS];
+	static uint64_t last_cpu[PROF_PIDS], last_pid[PROF_PIDS];
+	static uint64_t last_wall;
+	mach_timebase_info_data_t tb;
+	uint64_t wall = mach_absolute_time();
+	int count;
+	struct {
+		int pid;
+		double pct;
+		char name[24];
+	} top[PROF_PIDS];
+	int ntop = 0;
+
+	mach_timebase_info(&tb);
+	count = proc_listpids(1 /* PROC_ALL_PIDS */, 0, pids, (int)sizeof(pids)) / (int)sizeof(int);
+	for (int i = 0; i < count && i < PROF_PIDS; i++) {
+		struct prof_taskinfo ti;
+		uint64_t cpu;
+
+		if (pids[i] == 0 || proc_pidinfo(pids[i], 4 /* PROC_PIDTASKINFO */, 0, &ti, (int)sizeof(ti)) < (int)sizeof(ti)) {
+			continue;
+		}
+		cpu = (ti.total_user + ti.total_system) * tb.numer / tb.denom;       /* ns */
+		if (last_wall != 0 && last_pid[i] == (uint64_t)pids[i] && cpu >= last_cpu[i]) {
+			double dt = (double)((wall - last_wall) * tb.numer / tb.denom);
+			double pct = 100.0 * (double)(cpu - last_cpu[i]) / dt;
+
+			if (pct >= 2.0 && ntop < PROF_PIDS) {
+				top[ntop].pid = pids[i];
+				top[ntop].pct = pct;
+				top[ntop].name[0] = 0;
+				proc_name(pids[i], top[ntop].name, sizeof(top[ntop].name));
+				ntop++;
+			}
+		}
+		last_cpu[i] = cpu;
+		last_pid[i] = (uint64_t)pids[i];
+	}
+	last_wall = wall;
+	if (ntop > 0) {
+		char line[400];
+		int n = snprintf(line, sizeof(line), "s8gl: top (100%% = one core):");
+
+		for (int rank = 0; rank < 6; rank++) {
+			int best = -1;
+
+			for (int i = 0; i < ntop; i++) {
+				if (top[i].pct > 0 && (best < 0 || top[i].pct > top[best].pct)) {
+					best = i;
+				}
+			}
+			if (best < 0) {
+				break;
+			}
+			n += snprintf(line + n, sizeof(line) - (size_t)n, " %s[%d] %.0f%%", top[best].name, top[best].pid, top[best].pct);
+			top[best].pct = 0;
+		}
+		say("%s\n", line);
+	}
+}
+
 static void *
 prof_thread(void *arg)
 {
 	unsigned total = 0, window = 0;
 
 	(void)arg;
+	if (prof_on == 2) {
+		for (;;) {
+			usleep(2000000);
+			prof_top();
+		}
+	}
 	for (;;) {
 		arm_thread_state64_t st;
 		mach_msg_type_number_t count = ARM_THREAD_STATE64_COUNT;
