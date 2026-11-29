@@ -71,3 +71,9 @@ What thermalmonitord needs that this does NOT provide (from ios-hw-map.md and io
 - Not verified: compilation (never built; uses only APIs seen in SweetBattery/S8Mali), any runtime behaviour, the levels 2/3 and release paths, TMU block clocks at the time of read, the unit of `temperature`, whether thermalmonitord is satisfied.
 - Payload: about 6 KB of C++, negligible for the 16 MiB limit.
 - Open from the task: ISP sensors (GPU block 0x10084040 bits 17:9 and 0x10084044 bits 8:0) are not read by 0141 and not by the stand-in (adding them needs s8_acpm.c, off limits here; they could be read in S8Thermal.cpp behind `s8gputmu=1` once the GPU block is proven alive).
+
+## Lead's note, 2026-11-30 00:25: patch 0190 does NOT apply on the real stack (CI run 46320731474 skipped it)
+Both hunks failed ("patch failed: iokit/conf/files.arm64:19" and "iokit/KernelConfigTables.cpp:95"). The agent built them against /root/work/xnu-gpu, which is older than the series. Fixes needed before it can be built:
+- files.arm64: after patch 0167 the S8 block reads S8Mali.cpp, S8Rtc.cpp, S8Scaler.cpp (S8Agx.cpp was removed), then SweetHID.cpp, IOHIDEvent.cpp, IOHIDEventServiceQueue.cpp; the S8Thermal.cpp line goes after S8Scaler.cpp with 3 lines of context each side. (0200/0201 add their S8Backlight/S8Vsync lines in the same block: apply order is by number, so 0190 comes first.)
+- KernelConfigTables.cpp: the true text around the SweetBattery personality is unknown here (patches 0016..0155 edit it, base file not available offline). Either regenerate the hunk from the Mac's tree (read dxb/xnu/iokit/KernelConfigTables.cpp on the runner) or avoid the personality: create the service from an existing stand-in's start() (as S8Scaler is created by its provider) so no table edit is needed.
+Value is low for now (thermalmonitord only reads a die temperature); parked behind the performance work.
