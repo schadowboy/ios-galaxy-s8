@@ -1,0 +1,36 @@
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -596,6 +596,33 @@
+ 	s->planeCount = 0;
+ 	s->parentID = 0;
+ 	s->allocSize = (uint32_t)round_page((uint64_t)rq.size);
++	/*
++	 * Patch 0168: the surface IS the caller's memory, as on the S9+ kernel (the copy below stays as the fallback). A copy made now is
++	 * stale as soon as the caller fills the picture after the wrap: the app icons (192 x 192, pixel format 0, made by backboardd) were
++	 * all zeros when the GL path copied them, with 0 of 36864 pixels set, whatever happened later.
++	 */
++	{
++		IOMemoryDescriptor *shared = IOMemoryDescriptor::withAddressRange(rq.address, rq.size, kIODirectionInOut, task);
++
++		if (shared != NULL && shared->prepare() == kIOReturnSuccess) {
++			static unsigned shared_said;
++
++			s->memory = shared;
++			s->mapCache = kIOMapCopybackCache;      /* the caller's own mapping is cacheable: the same attributes for the same pages */
++			if (!sweet_surface_publish(s)) {
++				s->release();
++				*ret = kIOReturnNoResources;
++				return NULL;
++			}
++			if (shared_said++ < 12) {
++				IOLog("SWEET SURF: wrap image %u shares the caller's memory (%ux%u fmt 0x%x, %u bytes at 0x%llx)\n", s->id, rq.width,
++				    rq.height, rq.format, rq.size, (unsigned long long)rq.address);
++			}
++			*ret = kIOReturnSuccess;
++			return s;
++		}
++		OSSafeReleaseNULL(shared);
++	}
+ 	IOBufferMemoryDescriptor *mem = NULL;
+ 	if ((uint64_t)OSAddAtomic64(s->allocSize, (volatile SInt64 *)&sweet_surface_wired) + s->allocSize <= SWEET_SURFACE_WIRED_MAX) {
+ 		mem = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
