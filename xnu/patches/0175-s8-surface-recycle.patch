@@ -1,0 +1,196 @@
+--- a/iokit/Kernel/arm/SweetSurface.h
++++ b/iokit/Kernel/arm/SweetSurface.h
+@@ -41,8 +41,9 @@
+ 	IOMemoryMap              *kernelMap;    /* lazily created for kernel copies */
+ 	uint64_t                  scanoutPhys;  /* != 0: a slot of the scan-out pool (contiguous, < 4 GB) */
+ 	int32_t                   poolSlot;     /* that slot's index, -1 otherwise */
++	bool                      recyclable;   /* patch 0175: made at the main create site: its memory may be parked and reused */
+ 
+-	bool init() APPLE_KEXT_OVERRIDE { poolSlot = -1; return OSObject::init(); }
++	bool init() APPLE_KEXT_OVERRIDE { poolSlot = -1; recyclable = false; return OSObject::init(); }
+ 	void free() APPLE_KEXT_OVERRIDE;
+ 
+ 	/* Kernel address of the pixels (mapped on first use, with mapCache), or 0. */
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -39,6 +39,8 @@
+ #include <libkern/c++/OSNumber.h>
+ #include <libkern/c++/OSUnserialize.h>
+ #include <sys/proc.h>
++#include <kern/thread.h>
++#include <pexpert/pexpert.h>
+ 
+ enum {
+ 	kSweetSurfaceCreate             = 0,
+@@ -91,11 +93,133 @@
+ 
+ extern "C" void clean_dcache(vm_offset_t addr, unsigned length, boolean_t phys);
+ 
++/*
++ * Patch 0175: recycled full-screen surface memory. backboardd creates a 1440x2960 BGRA surface (21,413,888 bytes) about once per frame
++ * and a create cost 8.4 ms (gl48, S8CALLS: IOSurface sel 0 x1851, 15.6 s in 95 s) of allocation + a 21 MB bzero on the render thread.
++ * When such a surface is freed its memory descriptor is parked here instead (only if nothing else maps it: retain count 1), a low
++ * priority thread zeroes it, and the next create of the same size takes it already clean. At most SWEET_RECYCLE_SLOTS parked buffers
++ * (their bytes stay counted in sweet_surface_wired). Boot-arg s8surf_norecycle=1 switches it off. Only memory made at the main create
++ * site is recycled (SweetSurface::recyclable), so the options always match.
++ */
++#define SWEET_RECYCLE_MIN       (4u << 20)
++#define SWEET_RECYCLE_SLOTS     4
++static IOLock *sweet_recycle_lock;
++static struct {
++	IOBufferMemoryDescriptor *mem;
++	uint32_t size;
++	bool clean, busy;
++} sweet_recycle[SWEET_RECYCLE_SLOTS];
++static bool sweet_recycle_thread_started, sweet_recycle_off;
++static uint32_t sweet_recycle_hits, sweet_recycle_misses, sweet_recycle_pooled;
++
++static void
++sweet_recycle_zero_thread(__unused void *arg, __unused wait_result_t wr)
++{
++	IOLockLock(sweet_recycle_lock);
++	for (;;) {
++		int idx = -1;
++
++		for (int i = 0; i < SWEET_RECYCLE_SLOTS; i++) {
++			if (sweet_recycle[i].mem != NULL && !sweet_recycle[i].clean && !sweet_recycle[i].busy) {
++				idx = i;
++				break;
++			}
++		}
++		if (idx < 0) {
++			IOLockSleep(sweet_recycle_lock, &sweet_recycle, THREAD_UNINT);
++			continue;
++		}
++		IOBufferMemoryDescriptor *m = sweet_recycle[idx].mem;
++		uint32_t sz = sweet_recycle[idx].size;
++
++		sweet_recycle[idx].busy = true;
++		IOLockUnlock(sweet_recycle_lock);
++		bzero(m->getBytesNoCopy(), sz);
++		IOLockLock(sweet_recycle_lock);
++		sweet_recycle[idx].clean = true;
++		sweet_recycle[idx].busy = false;
++	}
++}
++
++/* Park 'buf' (the caller's reference moves to the pool). false = pool full or off: the caller frees it as before. */
++static bool
++sweet_recycle_stash(IOBufferMemoryDescriptor *buf, uint32_t size)
++{
++	bool ok = false;
++
++	if (sweet_recycle_lock == NULL || sweet_recycle_off) {
++		return false;
++	}
++	IOLockLock(sweet_recycle_lock);
++	for (int i = 0; i < SWEET_RECYCLE_SLOTS && !ok; i++) {
++		if (sweet_recycle[i].mem == NULL) {
++			sweet_recycle[i].mem = buf;
++			sweet_recycle[i].size = size;
++			sweet_recycle[i].clean = false;
++			sweet_recycle[i].busy = false;
++			ok = true;
++			if (!sweet_recycle_thread_started) {
++				thread_t th;
++
++				if (kernel_thread_start(sweet_recycle_zero_thread, NULL, &th) == KERN_SUCCESS) {
++					thread_deallocate(th);
++					sweet_recycle_thread_started = true;
++				} else {
++					sweet_recycle[i].mem = NULL;
++					ok = false;
++				}
++			}
++		}
++	}
++	if (ok) {
++		sweet_recycle_pooled++;
++		IOLockWakeup(sweet_recycle_lock, &sweet_recycle, false);
++	}
++	IOLockUnlock(sweet_recycle_lock);
++	return ok;
++}
++
++/* A clean parked buffer of exactly this size, or NULL. Its wired bytes are already counted. */
++static IOBufferMemoryDescriptor *
++sweet_recycle_take(uint32_t size)
++{
++	IOBufferMemoryDescriptor *m = NULL;
++
++	if (sweet_recycle_lock == NULL || sweet_recycle_off || size < SWEET_RECYCLE_MIN) {
++		return NULL;
++	}
++	IOLockLock(sweet_recycle_lock);
++	for (int i = 0; i < SWEET_RECYCLE_SLOTS; i++) {
++		if (sweet_recycle[i].mem != NULL && sweet_recycle[i].clean && !sweet_recycle[i].busy && sweet_recycle[i].size == size) {
++			m = sweet_recycle[i].mem;
++			sweet_recycle[i].mem = NULL;
++			sweet_recycle[i].clean = false;
++			break;
++		}
++	}
++	if (m != NULL) {
++		sweet_recycle_hits++;
++	} else {
++		sweet_recycle_misses++;
++	}
++	if (((sweet_recycle_hits + sweet_recycle_misses) % 64) == 0) {
++		IOLog("SWEET SURF: recycle: %u hits, %u misses, %u parked so far\n", sweet_recycle_hits, sweet_recycle_misses, sweet_recycle_pooled);
++	}
++	IOLockUnlock(sweet_recycle_lock);
++	return m;
++}
++
+ OSDefineMetaClassAndStructors(SweetSurface, OSObject);
+ 
+ void
+ SweetSurface::free()
+ {
++	IOBufferMemoryDescriptor *recycle = OSDynamicCast(IOBufferMemoryDescriptor, memory);
++
++	if (recycle != NULL && recyclable && poolSlot < 0 && allocSize >= SWEET_RECYCLE_MIN && recycle->getRetainCount() == 1 &&
++	    sweet_recycle_stash(recycle, allocSize)) {
++		memory = NULL;  /* owned by the recycle pool now; its wired bytes stay counted */
++	}
+ 	if (OSDynamicCast(IOBufferMemoryDescriptor, memory) != NULL) {
+ 		OSAddAtomic64(-(SInt64)allocSize, (volatile SInt64 *)&sweet_surface_wired);
+ 	}
+@@ -267,6 +391,12 @@
+ 		IOLock *lock = IOLockAlloc();
+ 		if (!OSCompareAndSwapPtr(NULL, lock, &sweet_surface_lock)) {
+ 			IOLockFree(lock);
++		} else {
++			uint32_t off = 0;
++
++			(void)PE_parse_boot_argn("s8surf_norecycle", &off, sizeof(off));
++			sweet_recycle_off = off != 0;
++			sweet_recycle_lock = IOLockAlloc();     /* published last: the recycle functions test it */
+ 		}
+ 	}
+ }
+@@ -988,8 +1118,10 @@
+ 			}
+ 		}
+ 	} else if (ret == kIOReturnSuccess) {
+-		IOBufferMemoryDescriptor *mem = NULL;
+-		if ((uint64_t)OSAddAtomic64(s->allocSize, (volatile SInt64 *)&sweet_surface_wired) +
++		IOBufferMemoryDescriptor *mem = sweet_recycle_take(s->allocSize);       /* patch 0175: already zeroed and counted in sweet_surface_wired */
++		bool recycled = mem != NULL;
++
++		if (!recycled && (uint64_t)OSAddAtomic64(s->allocSize, (volatile SInt64 *)&sweet_surface_wired) +
+ 		    s->allocSize <= SWEET_SURFACE_WIRED_MAX) {
+ 			mem = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,
+ 			    kIODirectionInOut | kIOMemoryKernelUserShared, s->allocSize, page_size);
+@@ -998,7 +1130,10 @@
+ 			OSAddAtomic64(-(SInt64)s->allocSize, (volatile SInt64 *)&sweet_surface_wired);
+ 			ret = kIOReturnNoMemory;
+ 		} else {
+-			bzero(mem->getBytesNoCopy(), s->allocSize);
++			if (!recycled) {
++				bzero(mem->getBytesNoCopy(), s->allocSize);
++			}
++			s->recyclable = true;   /* this site's options: its memory may be parked for the next create */
+ 			s->memory = mem;
+ 			s->mapCache = kIOMapDefaultCache;
+ 			if (!sweet_surface_publish(s)) {
