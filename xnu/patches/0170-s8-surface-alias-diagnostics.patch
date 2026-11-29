@@ -1,0 +1,38 @@
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -928,10 +928,19 @@
+ 		uint64_t clientAddr = an != NULL ? an->unsigned64BitValue() : 0;
+ 		uint64_t rawAlloc = sweet_dict_u32(props, "IOSurfaceAllocSize", 0);
+ 
++		static unsigned noalias_said;
++
+ 		if (clientAddr != 0 && rawAlloc != 0 && rawAlloc <= s->allocSize) {
+ 			IOMemoryDescriptor *shared = IOMemoryDescriptor::withAddressRange(clientAddr, rawAlloc, kIODirectionInOut, fTask);
++			IOReturn wrc = shared != NULL ? shared->prepare() : kIOReturnNoMemory;
+ 
+-			if (shared != NULL && shared->prepare() == kIOReturnSuccess) {
++			if (shared != NULL && wrc != kIOReturnSuccess) {
++				/* read-only memory (an asset mapped from a file) cannot be wired for writing: the surface is only read from */
++				shared->release();
++				shared = IOMemoryDescriptor::withAddressRange(clientAddr, rawAlloc, kIODirectionOut, fTask);
++				wrc = shared != NULL ? shared->prepare() : kIOReturnNoMemory;
++			}
++			if (shared != NULL && wrc == kIOReturnSuccess) {
+ 				static unsigned alias_said;
+ 
+ 				s->memory = shared;
+@@ -946,7 +955,14 @@
+ 				}
+ 			} else {
+ 				OSSafeReleaseNULL(shared);
++				if (noalias_said++ < 24) {
++					IOLog("SWEET SURF: create id %u (%ux%u bpe %u fmt 0x%x): the caller's memory 0x%llx (%llu bytes) could not be wired: 0x%x\n", s->id,
++					    s->width, s->height, s->bytesPerElement, s->pixelFormat, (unsigned long long)clientAddr, (unsigned long long)rawAlloc, wrc);
++				}
+ 			}
++		} else if (s->pixelFormat == 0 && noalias_said++ < 24) {
++			IOLog("SWEET SURF: create id %u (%ux%u bpe %u fmt 0): no usable IOSurfaceAddress (0x%llx, alloc %llu of %u)\n", s->id, s->width, s->height,
++			    s->bytesPerElement, (unsigned long long)clientAddr, (unsigned long long)rawAlloc, s->allocSize);
+ 		}
+ 	}
+ 	uint64_t poolPA = (ret == kIOReturnSuccess && !aliased) ? sweet_pool_take(s, creator) : 0;
