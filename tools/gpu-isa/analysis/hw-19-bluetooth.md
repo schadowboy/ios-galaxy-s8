@@ -1,0 +1,92 @@
+# Hardware item #19: Bluetooth (BCM4361, HCI H4 over UART1)
+
+Status 2026-11-29: stage-0 loader probe WRITTEN, compile-checked only (loader flags, -Werror, 0 ABS64 relocations, with and
+without -DBT_HAVE_HCD). NOT run on hardware, NOT reviewed by a second person. Nothing in loader.c / build.sh was edited.
+
+## 1. Facts (all [E] from Samsung ref/s8kernel-tgp-p unless marked)
+- UART1 `uart@10830000`, SPI 389, FIFO 256, `samsung,separate-uart-clk`, clocks GATE_UART_BT + UART_BT, pins gpa4-1..4
+  function 2 (RXD, TXD, CTS, RTS; order [I] from Linux uart pin convention), pinctrl bank gpa4 is in the ALIVE controller
+  0x164B0000 + 0xA0 (pinctrl-exynos.c banks0).
+- BT_EN (BT_REG_ON) gpj1-7, BT_WAKE gpj1-4 (both outputs, function 1), BT_HOST_WAKE gpa2-3 (input, 0xF = EINT).
+  gpj1 is in the FSYS1 controller 0x11430000 +0 - the same bank Wi-Fi uses for WLAN_EN gpj1-3 / PERST gpj1-2. BT and Wi-Fi are
+  two separate enable pins of one chip; the shared rails (VBAT/VDDIO) and the 32.768 kHz LPO clock are NOT enabled by the probe
+  and are assumed to be what wifi_bringup already leaves on (the Wi-Fi firmware boots there, so they are). [I]
+- Clocks (cmucal-sfr.c): PERIC1 CMU 0x10800000: UART_BT user mux PLL_CON0 +0x180 (SEL bit4, BUSY bit7), GOUT EXT_UCLK +0x207c,
+  GOUT PCLK +0x2080 (CG_VAL bit21, MANUAL bit20, auto-gating bit28). With SEL = 0 the UART input is OSC 26 MHz, so the maximum
+  usable baud rate is 1.625 M and 115200 / 460800 are reachable with UBRDIV/UFRACVAL; Linux runs 3 Mbaud from a faster CMU
+  clock (CLKCMU_PERIC1_UART_BT mux 0x10c8 / div 0x18d0 in the top CMU, not touched by the probe).
+- HCD files (local only, C:\github\ios-s8\firmware\samsung\bt\bcm4361B0_murata.hcd 134535 B, _semco.hcd 134635 B): records are
+  `op_lo op_hi len data...` with no H4 byte; the first record is 0xfc4c Write_RAM (`4c fc 46 00 ...`). Which of the two files is
+  right depends on the module (murata vs semco; the Wi-Fi nvram/CIS of the phone says which) - try murata first, a wrong one
+  still boots usually but is a guess [G].
+
+## 2. What the probe does (tools/bt-probe/bt_probe.c, entry `int bt_probe(kv, out, flush, stage)`)
+btprobe=1: open clock gates, mux pins, BT_EN low 50 ms then high + BT_WAKE high, 150 ms settle, UART 115200 8N1 polled, FIFOs
+off, no flow control; HCI_Reset (`01 03 0c 00`), expects `04 0e 04 01 03 0c 00`; one retry after 500 ms.
+btprobe=2: + Read_Local_Version (prints manufacturer, expect 15 = Broadcom, lmp subversion), Read_BD_ADDR (printed raw: do not
+commit the log line), then repeats HCI_Reset with RTS/CTS auto flow control on (falls back to none if no answer).
+btprobe=3 (needs -DBT_HAVE_HCD): Download_Minidriver 0xfc2e, all records of the .hcd up to 0xfc4e Launch_RAM (each must give
+Command Complete status 0), 250 ms restart wait, HCI_Reset, Read_Local_Version again.
+btprobe=4: + Update_UART_Baud_Rate 0xfc18 to 460800, host baud changed after the Command Complete, HCI_Reset at the new baud.
+All paths end by driving BT_EN/BT_WAKE low again (XNU powers it itself later).
+Safety: every wait is bounded by cntpct (tx 50 ms, rx per-byte timeout, 64-packet cap, FIFO flush cap 4096); the only MMIO
+touched are CMU PERIC1 (always readable), the two always-powered pin controllers, and the UART AFTER its two gates were opened.
+It never touches PMU, PCIe, or any PHY.
+Main unverified points (any can make step 1 time out; the log prints enough to bisect): (a) UCON clock select bits [11:10]
+(`BT_UCON_CLKSEL`, default 3 = separate UART clock; try 0x400/0x800/0 via -D), (b) whether SEL=0 really means OSC for this
+UART mux (the touch probe comment says so for USI13), (c) gpa4 pin order, (d) the BT_REG_ON low pulse length, (e) LPO clock.
+If `BT: GPJ1CON` shows bits 19:16 / 31:28 = 1 but HOST_WAKE/rx never reacts, suspect (e) first.
+
+## 3. Hook-in for the loader (NOT applied; loader.c is untouched)
+Placement: directly after the `wifiprobe=` block (loader.c ~line 573), because Wi-Fi bring-up leaves rails on. Do not run
+btprobe together with wifiprobe>=3 in the first test (both use gpj1; the probe does read-modify-write so it is safe, but one
+variable at a time).
+```c
+	/* btprobe=N: BCM4361 Bluetooth stage-0 probe (tools/bt-probe/bt_probe.c; default off) */
+	{
+		extern int bt_probe(void (*)(const char *, uint64_t), void (*)(const char *), void (*)(void), unsigned);
+		for (int i = 0; i + 8 < BOOT_LINE_LENGTH && p->cmdline[i]; i++) {
+			const char *k = "btprobe=";
+			int m = 0;
+			while (k[m] && p->cmdline[i + m] == k[m])
+				m++;
+			if (k[m] || (i && p->cmdline[i - 1] != ' '))
+				continue;
+			char d = p->cmdline[i + 8];
+			if (d >= '1' && d <= '4')
+				bt_probe(kv, out, gpu0_flush, (unsigned)(d - '0'));
+			break;
+		}
+	}
+```
+Build (shim/dreamlte/build.sh, same pattern as the other probes; copy or reference the file):
+`$CC $CFLAGS -I. -c ../../tools/bt-probe/bt_probe.c -o out/bt_probe.o` and add `out/bt_probe.o` to `objs=`. Stage 3/4 additionally
+`-DBT_HAVE_HCD` and a blob file like wifi_fw.S, e.g. `bt_fw.S` (never commit the .hcd):
+```
+	.section .rodata
+	.balign 4
+	.global bt_hcd
+	.global bt_hcd_end
+bt_hcd:
+	.incbin "fw/bt.hcd"
+bt_hcd_end:
+```
+with `fw/bt.hcd` = a local copy of bcm4361B0_murata.hcd (fw/ is the loader's git-ignored blob dir used for wifi_fw.bin), assembled by
+`$CC $CFLAGS -I. -c bt_fw.S -o out/bt_fw.o` and added to `objs=`. Mind the 16 MiB payload limit (+134 KB).
+Test order: btprobe=1 alone; read the `BT:` lines in the log. Expected good result: `HCI_Reset status = 0`.
+
+## 4. Kernel / XNU plan (short; [I] unless noted, from connectivity-plan.md section 2 and ios-hw-map.md)
+bluetoothd/BlueTool talk to a tty `/dev/uart.bluetooth` + `/dev/cu.bluetooth` [E], published by the iOS serial stack from ADT
+`/arm-io/uart1` + child `bluetooth` (compatible `bluetooth,n88`) matched by `AppleBluetooth` (BTReset). No IOBluetooth user
+client is needed. Our ADT has no uart1/bluetooth node and AppleSamsungSerial needs closed IOSerialFamily, so:
+1. Patch 0225: add ADT nodes `uart1` (reg 0x10830000, interrupt 389, clocks) and `uart1/bluetooth` with the GPIO props (BT_EN, BT_WAKE,
+   HOST_WAKE) in the loader's ADT builder (or the KernelConfigTables stand-in path).
+2. Patch 0226: built-in Exynos UART tty driver in the kernel (IOSerialFamily-free: a small IOService publishing a BSD tty via
+   `devfs`/`IOSerialBSDClient`-equivalent, polled/IRQ, baud via termios incl. 460800/3 Mbaud once the CMU divider is set,
+   RTS/CTS AFC), plus the `bluetooth` provider that powers BT_EN and asserts BT_WAKE.
+3. Firmware: BlueTool has no BCM4361 entry [E] and only downloads known chips. Cheapest route: our own early-init in the kernel (or
+   the loader, stage 3 above) loads the Samsung .hcd so the chip is already running patched firmware, then BlueTool is left to
+   deal with an unknown chip (needs a binary patch of its chip table or a tiny shim daemon answering the init) - decide only
+   after btprobe=3 works. No Apple userland modification before the logo; test scaffolding only, removable (memory rule).
+4. Patches 0227-0229 reserved (host-wake interrupt, LPM/sleep, baud-rate upgrade).
+Verified so far: only that bt_probe.c compiles with the loader flags. Nothing about the hardware behaviour is verified.

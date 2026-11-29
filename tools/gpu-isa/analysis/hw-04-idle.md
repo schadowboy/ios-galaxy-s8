@@ -1,0 +1,110 @@
+# Hardware item #4: idle power (deep idle / C2), status 2026-11-29
+
+Today the cores only run WFI. Plan source: C:\github\ios-s8\analysis\deep-idle-plan.md.
+
+## What exists
+
+1. `shim/dreamlte/s8x_04_idleprobe.c` (NEW, loader side). Checked: compiles with `aarch64-linux-gnu-gcc -c -O2 -ffreestanding -Wall` and gives no warnings. NOT linked into the loader, NOT run on hardware.
+   - `idle_probe(kv, out, flush, mode, mpidr)`. Mode 1 runs CPU_SUSPEND(power_state 0, standby). Mode 2 runs that, then CPU_SUSPEND(0x00010000, core power-down) with entry = `idle_resume`.
+   - The boot core starts the target with PSCI CPU_ON at `idle_entry`. The target core issues the suspend itself. Each rc and stage goes into one cache line (`idle_blk`); the boot core invalidates that line and polls it, with timeouts of 200/500 ms.
+   - `idle_resume` is the physical, position-independent warm-boot stub. It stores marker 0x52 and the x0 context id, then parks in WFE.
+   - Safety:
+     - It refuses if the target is the boot core.
+     - It does no PMU access, so it never touches INFORM0-15 / PMU+0x800..0x83c.
+     - An error rc is stored and the core parks.
+     - A secondary that never returns stays parked, and the boot core continues.
+   - Known limit: standby (mode 1) has no wake source routed. A 500 ms timeout ("standby did not return") is therefore an expected, valid result: it shows EL3 accepted the call and the core is sitting in WFI. If that happens, mode 2 is not reached. To test power-down anyway, a future variant should skip the standby step or send an SGI.
+   - Do not combine it with `s8bigboot=1`/`mngsexp` in the same boot, because those use secondaries.
+
+2. Hook-in for loader.c (not applied; place it after the mngsexp block, e.g. after `mngs_exp_restore`). Also add `s8x_04_idleprobe.c` to the loader's source list in the Makefile.
+```c
+void idle_probe(void (*kv)(const char *, uint64_t), void (*out)(const char *), void (*flush)(void),
+		unsigned mode, uint64_t mpidr);
+...
+	{
+		unsigned ip = 0;
+		for (int i = 0; i + 11 < BOOT_LINE_LENGTH && p->cmdline[i]; i++) {
+			const char *k = "idleprobe=";
+			int m = 0;
+			while (k[m] && p->cmdline[i + m] == k[m])
+				m++;
+			if (k[m] || (i && p->cmdline[i - 1] != ' '))
+				continue;
+			char c = p->cmdline[i + 10];
+			ip = (c == '1') ? 1 : (c == '2') ? 2 : 0;
+			break;
+		}
+		if (ip) {
+			idle_probe(kv, out, gpu0_flush, ip, 0x101);	/* A53 core 1, never the boot core */
+			gpu0_flush();
+		}
+	}
+```
+   Check before the first run: is MPIDR 0x101 actually a free A53 secondary in this boot? The big-cores work shows the boot core is in the A53 cluster (Aff1=1). The probe logs `IDLE: boot mpidr` and refuses if the target is the boot core.
+
+## MCT wake source: design (no patch written, deadline)
+
+Evidence comes from ref/s8kernel-tgp-p:
+- drivers/clocksource/exynos_mct.c
+- exynos8895.dtsi:603-631
+
+Hardware facts:
+- MCT is at 0x10040000 (size 0x800), with clocks OSCCLK + GATE_MCT. The DT marks it `use-clockevent-only`.
+- The global counter G_CNT_L is at +0x100, G_TCON at +0x240 and G_INT_ENB at +0x248.
+- The local timer n block is at +0x300 + 0x100*n. Its registers are:
+  - TCNTB +0x00
+  - ICNTB +0x08
+  - ICNTO +0x0C
+  - TCON +0x20 (bit0 TIMER_START, bit1 INT_START, bit2 INTERVAL_MODE)
+  - INT_CSTAT +0x30 (write 1 to clear)
+  - INT_ENB +0x34
+  - WSTAT +0x40 (bit0 TCNTB, bit1 ICNTB, bit3 TCON write done; write 1 to clear)
+- Interrupt map: MCT irq 0-3 are the global comparators (GIC SPI 455-458). Local timer n uses irq 4+n = **GIC SPI 459+n** (cpu 0..7).
+
+Programming, per exynos_mct.c set_next_event/stop:
+1. Stop: clear TCON bits 0-2.
+2. Write ICNTB = cycles | (1<<31) (manual update).
+3. Write INT_ENB = 1.
+4. Write TCON |= INT_START | TIMER_START.
+5. Wait for WSTAT after each write, then clear it.
+
+The ISR writes INT_CSTAT = 1. The OSCCLK is 26 MHz, but the local tick divider (TCNTB) must be confirmed from exynos_mct.c before computing cycles.
+
+XNU patch plan (0185-0189, all default off behind `s8mct=1`):
+- 0185 `s8_mct.c`:
+  - map 0x10040000;
+  - start the global timer (G_TCON bit8) only if it is not already running;
+  - for each cpu (cpu_number -> local timer index), provide arm/stop helpers;
+  - route SPI 459+n to that core in the GIC (GICD_IROUTER / ITARGETSR) and enable it;
+  - give the handler a clear-only body.
+- 0186: hook into the platform idle path. Before a deep idle, arm the MCT local timer with the deadline of the next CNTP event. On wake, stop it and re-arm CNTP. Plain WFI is unchanged.
+- 0187+: only after the loader probe shows a working resume. Add the CPU_SUSPEND path with a per-core context save and an XNU resume stub, as listed in deep-idle-plan.md section 3.
+
+## Verified / not verified
+- Verified: the probe C file compiles for aarch64 (freestanding, -Wall clean); I reviewed it by hand.
+- NOT verified:
+  - the loader link/build with the hook;
+  - any hardware behaviour;
+  - the PSCI power_state encoding 0x10000 on this EL3;
+  - whether MPIDR 0x101 is free;
+  - the MCT tick divider;
+  - the MCT patch, which is not written (no 0185-0189 files exist).
+
+## Update 22:42: what was added after the design
+
+- **`xnu/patches/0185-s8-mct-wake-source.patch`** (new) adds two things:
+  - `osfmk/kern/s8_mct.c`, plus its line in `osfmk/conf/files`.
+  - Boot-arg `s8mct`:
+    - 0/absent (default): nothing happens.
+    - 1: log-only. It maps 0x10040000 and reads G_CNT_L twice, about 10 ms of mach_absolute_time apart, to derive the MCT counter rate. The MCT has no version register. It also reads G_CNT_U, G_TCON and G_INT_ENB, and the local timer 0-7 TCNTB/ICNTB/TCON/INT_ENB/CSTAT. It writes nothing.
+    - 2: additionally enables `s8_mct_arm(n, cycles)` / `s8_mct_stop(n)`. Nothing calls these yet.
+  - It runs via `STARTUP(EARLY_BOOT, STARTUP_RANK_LAST)`, so no existing XNU file needs a call site.
+  - How it was checked: `osfmk/conf/files` is a base-tree file. I copied it read-only from /root/work/xnu-gpu (as root) into tmp\hw04\a, edited the copy, generated the diff with `diff -u` using labels, and ran `patch -p1 --dry-run` on a second copy: it applies cleanly.
+  - NOT compiled: there are no XNU headers in my sandbox. Things to check at the first build: `STARTUP` usage and `<kern/startup.h>`; `kprintf` and `mach_absolute_time` declarations; and that `ml_io_map` is available at EARLY_BOOT.
+- **0186/0187 are not written.** That is the idle-path hook (arm the MCT before a deep idle, stop it on wake, route SPI 459+n per core in the GIC) and CPU_SUSPEND. Both need existing files and the probe result first.
+- **`shim/dreamlte/s8x_04_loader_hook.diff`** (new, not applied) adds the prototype after the first `#include`, and the `idleprobe=` parser plus call after `mngs_exp_restore`. Checked: `patch -p1 --dry-run` against a copy of the current loader.c applies cleanly. The Makefile still needs `s8x_04_idleprobe.c` added; that change is not in this diff.
+
+## How to continue
+1. Apply the hook plus the Makefile entry and build the loader.
+2. Boot once with `idleprobe=1`, then with `idleprobe=2`, and read the `IDLE:` lines.
+3. Then write 0185 from the design above, using mk-base.sh / chk-patch3.sh.

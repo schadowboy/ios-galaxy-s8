@@ -1,0 +1,56 @@
+# HW item #6: RAM (second 2 GiB) - analysis and design (2026-11-29)
+
+Status: ANALYSIS + inert range table only. Nothing built, nothing run, no XNU patch
+written (deadline). New file: `shim/dreamlte/s8x_06_ram2.c` (not included anywhere).
+
+## Facts (from Samsung tree s8kernel-tgp-p, exynos8895-dreamlte_common.dtsi / -rmem.dtsi)
+- DRAM nodes: 0x80000000+0x3C800000 (to 0xBC800000; 0xBC800000-0xC0000000 is a hole, secure world),
+  0xC0000000+0x40000000, 0x880000000+0x80000000 (today's XNU bank, loader.c XNU_RAM_BASE).
+- reserved-memory in the low bank: 0x80002000+8K, TIMA 0xB1000000+2M, 0xC0000000+64K,
+  0xC0400000+228M, 0xD0000000+20M, ION 0xE3C00000+56M / 0xE7400000+52M, abox 0xEA800000+4M,
+  0xF3400000+24M, 0xF4C00000+144M, 0xFDC00000+32M, 0xFFC00000+4M.
+- Hole-free usable low ranges (16K aligned, first 1 MiB skipped): 0x80100000-0xB1000000 (783 MiB),
+  0xB1200000-0xBC800000 (182 MiB), 0xD1400000-0xE3C00000 (296 MiB), 0xEAC00000-0xF3400000 (136 MiB).
+  Total ~1.36 GiB; the rest of the low 2 GiB is firmware-owned.
+
+## How XNU consumes DRAM today
+loader.c fills boot_args physBase/memSize (= 0x880000000 / 0x80000000). XNU arm64:
+`arm_vm_init` sets gPhysBase/gPhysSize, builds the physmap (ptov_table) for one range;
+`pmap_bootstrap` sets avail_start/avail_end and vm_first_phys/vm_last_phys; `pa_valid()`,
+pv_head_table and pp_attr_table are indexed by `pa - vm_first_phys`; `pmap_next_page` hands
+pages from one linear range. A PA outside [vm_first_phys, vm_last_phys) is treated as
+unmanaged (I/O) -> using it as normal RAM breaks pmap. So one contiguous range is hard-wired.
+
+## Options
+1. Extend physBase down to 0x80000000 with memSize covering both banks: 34 GiB span, pv tables
+   and physmap sized for the 32 GiB hole -> REJECTED (memory waste, maps firmware/secure holes).
+2. Second managed region: patch pmap (pa_valid, pa_index, pv/pp tables per region),
+   arm_vm_init physmap (extra ptov_table entry), pmap_next_page (continue into region 2),
+   ml_static/kernel-managed checks. Correct but touches the hottest code; 4+ patches.
+3. RECOMMENDED first step: region 2 = only 0x80100000-0xB1000000 (783 MiB, one range, no
+   carve-out inside), still requires option 2's machinery but with exactly one extra range,
+   boot-arg `s8ram2` default OFF, ranges handed through ADT /chosen property `s8ram2-ranges`
+   (s8x_ram2_serialize()).
+
+## Planned patches (not written): 0195 arm_vm_init extra physmap range; 0196 pmap pa_valid/
+pa_index two-range + table sizing; 0197 pmap_next_page/pmap_free_pages second range;
+0198 loader+ADT property and boot-arg gate.
+
+## Risks / verify first (wrong map = panic in arm_init, no self-recovery)
+- Where S-Boot, our shim (shim/dreamlte), the ramdisk and the bootloader data area physically
+  live: if any is in 0x80000000-0xB1000000 it must be excluded. Check the shim link address first.
+- The stock ramoops/sec_debug location also comes from bootargs (ess_setup=0x86000000!):
+  0x86000000 is inside range 1 -> must be carved out (size from sec_debug driver) before use.
+- DMA-capable firmware (modem, abox, DECON framebuffer) must not be in region 2.
+- Payload limit 16 MiB unaffected; larger pv tables grow kernel bootstrap memory slightly.
+- Test order: first boot with s8ram2 only logging the parsed ranges (no use), then use region 2.
+
+## Stage 1 (log-only) follow-up, 22:41 - NOT DONE
+- loader.c does not edit the ADT (the ADT comes prebuilt in the SWEETXNU payload from
+  mkadt_dreamlte.py), so a /chosen `s8ram2-ranges` property needs either an ADT editor in the loader
+  or a builder change. Neither was written; patch 0195 and s8x_06_loader_hook.diff were NOT created.
+- Physical placement found: S-Boot hands the initrd (payload) in the LOW bank (loader.c LOW_RAM_BASE
+  0x80000000, "initrd must be in the low bank"); the boot framebuffer is at 0xCC000000 (inside the
+  0xC0400000+228M carve-out). The exact initrd address and the shim/S-Boot location were NOT verified.
+  Range 1 (0x80100000-0xB1000000) very likely overlaps the initrd copy, so it is unusable until
+  the initrd and ess_setup 0x86000000 are carved out.
