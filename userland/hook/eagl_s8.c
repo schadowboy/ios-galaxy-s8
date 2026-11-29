@@ -1137,6 +1137,112 @@ target_to_surface(struct eagl *e, struct image *image)
 	glBindFramebuffer(GL_FRAMEBUFFER, e->framebuffer);
 }
 
+#if defined(__APPLE__) && defined(__arm64__)
+/*
+ * glprof=1: a sampling profiler of the render thread (the one that draws the frames). Every 3 ms the program counter of that thread is
+ * read; every 8 s the 24 busiest functions (by image and symbol, as dladdr names them; a symbol-less address is shown as image+offset
+ * rounded to 256 bytes) are written to the log with their share. Shows where the CPU part of a frame goes: CoreAnimation, Mesa, the kernel
+ * wait (mach_msg / our submit) or somewhere else. Test aid only.
+ */
+static int prof_on;
+static volatile int prof_started;
+static mach_port_t prof_target;
+
+#define PROF_BINS 2048
+static struct prof_bin {
+	uintptr_t key;
+	unsigned n;
+	char what[80];
+} prof_bins[PROF_BINS];
+
+static void *
+prof_thread(void *arg)
+{
+	unsigned total = 0, window = 0;
+
+	(void)arg;
+	for (;;) {
+		arm_thread_state64_t st;
+		mach_msg_type_number_t count = ARM_THREAD_STATE64_COUNT;
+		Dl_info di;
+		uintptr_t pc, key;
+		unsigned slot;
+
+		usleep(3000);
+		if (thread_get_state(prof_target, ARM_THREAD_STATE64, (thread_state_t)&st, &count) != KERN_SUCCESS) {
+			continue;
+		}
+		pc = (uintptr_t)st.__pc;
+		memset(&di, 0, sizeof(di));
+		if (dladdr((const void *)pc, &di) && di.dli_fname != NULL) {
+			key = di.dli_saddr != NULL ? (uintptr_t)di.dli_saddr : (pc & ~(uintptr_t)0xff);
+		} else {
+			key = pc & ~(uintptr_t)0xfff;
+		}
+		slot = (unsigned)((key >> 2) * 2654435761u) % PROF_BINS;
+		for (unsigned probe = 0; probe < PROF_BINS; probe++, slot = (slot + 1) % PROF_BINS) {
+			if (prof_bins[slot].n == 0) {
+				const char *img = di.dli_fname != NULL ? strrchr(di.dli_fname, '/') : NULL;
+
+				prof_bins[slot].key = key;
+				if (di.dli_fname != NULL) {
+					snprintf(prof_bins[slot].what, sizeof(prof_bins[slot].what), "%s %s", img != NULL ? img + 1 : di.dli_fname,
+					    di.dli_sname != NULL ? di.dli_sname : "(no symbol)");
+				} else {
+					snprintf(prof_bins[slot].what, sizeof(prof_bins[slot].what), "? %#lx", (unsigned long)key);
+				}
+				prof_bins[slot].n = 1;
+				break;
+			}
+			if (prof_bins[slot].key == key) {
+				prof_bins[slot].n++;
+				break;
+			}
+		}
+		total++;
+		window++;
+		if (window >= 2700) {           /* ~8 s */
+			say("s8gl: profile of the render thread, %u samples:\n", window);
+			for (int rank = 0; rank < 24; rank++) {
+				unsigned best = 0, at = 0;
+
+				for (unsigned i = 0; i < PROF_BINS; i++) {
+					if (prof_bins[i].n > best) {
+						best = prof_bins[i].n;
+						at = i;
+					}
+				}
+				if (best == 0) {
+					break;
+				}
+				say("s8gl:   %5.1f%% %s\n", 100.0 * best / window, prof_bins[at].what);
+				prof_bins[at].n = 0;
+				prof_bins[at].key = 0;
+			}
+			memset(prof_bins, 0, sizeof(prof_bins));
+			window = 0;
+		}
+	}
+	return NULL;
+}
+
+static void
+prof_start(void)
+{
+	pthread_t t;
+
+	if (prof_on && !prof_started) {
+		prof_started = 1;
+		prof_target = mach_thread_self();
+		pthread_create(&t, NULL, prof_thread, NULL);
+		pthread_detach(t);
+	}
+}
+#else
+#define prof_start() ((void)0)
+static int prof_on;
+#endif
+
 /* Before the first drawing of a frame: the textures whose IOSurfaces somebody has written to since. */
 static void
 frame_begin(struct eagl *e)
@@ -1148,6 +1254,7 @@ frame_begin(struct eagl *e)
 		return;
 	}
 	e->in_frame = true;
+	prof_start();
 	e->began = now_us();
 	eagl_tracing = e->frames + 1 >= trace_first && e->frames + 1 <= trace_last;
 	if (eagl_tracing) {
@@ -2781,6 +2888,7 @@ s8gl_install(void)
 	}
 	trace_lines_left = (unsigned long)arg_int("gltrace_max", 20000);
 	frame_lines = arg_int("glframes", 0) == 1;
+	prof_on = arg_int("glprof", 0) != 0;
 	keep_checking = arg_int("glerrors", 0) == 2;
 	check_errors = keep_checking || arg_int("glerrors", 0) == 1;
 	/* sharing needs the Mesa patch + kernel selector 0x7e (hook_gl.h): opt-in only, glshare=1 */
