@@ -115,3 +115,13 @@ Evidence = observations on the phone; guesses are marked. Route and rule: see me
 - This is a KERNEL gap (stand-in), so the fix is part of the final product, not of the test-only hook. Next: reverse the IOSurfaceAccelerator client (matching name,
   user client type, selectors, TransformSurface struct) from the dyld cache, write the IOKit stand-in (copy/scale/format conversion on the CPU, later by the GPU).
 - Dead end noted: the emulator cannot show this bug (hook on softpipe = black lock screen, Home key ignored).
+
+## 2026-11-29: icons FIXED (patches 0168-0170), root cause was in our IOSurface stand-in
+- Real cause: CA::Render::Image::retain_iosurface (QuartzCore 0x1883c460c, report ca-image-surfaces.md) makes the surfaces of the images with no FourCC (app icons) with a plain
+  IOSurfaceCreate carrying IOSurfaceAddress (= the image data already in backboardd's memory) and only locks/unlocks them afterwards. The real kernel makes the surface THAT memory;
+  our create allocated zeroed pages (and the FourCC images, IOSurfaceWrapClientImage selector 6, were copied at wrap time).
+- 0168: wrap shares the caller's memory. 0169: create honours IOSurfaceAddress. 0170: retries the wire read-only (the image data is read-only mapped) + logs why a surface is not aliased.
+- gl33 phone run: the six 192x192 icon surfaces hold 35352 of 36864 non-zero pixels (were 0); 12 aliased creates, 0 wiring failures; the user sees most icons.
+- The IOSurfaceAccelerator stand-in (0167, AppleM2ScalerCSCDriver) was NOT the icon fix but SpringBoard uses it for real (screen-size -> 360x740 -> 120x247 transforms), so it stays.
+- Hard limit found on the way: the boot image ramdisk (kernel payload) must stay < 16 MiB (see memory s8-boot-payload-limit); S8Agx.cpp is no longer built.
+- Still wrong (user, 2026-11-29): the UI is not fully rendered: window borders and similar are buggy. Next: find which CA effect / draw state is wrong (shaders without programs, blends, clip/scissor, shadows).
