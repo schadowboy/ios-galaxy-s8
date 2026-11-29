@@ -1,0 +1,138 @@
+--- a/osfmk/kern/s8_mali_drv.c
++++ b/osfmk/kern/s8_mali_drv.c
+@@ -1093,6 +1093,26 @@
+ 	}
+ }
+ 
++/*
++ * Patch 0172, boot-arg s8mali_skipunmapped=1: a buffer that no program ever mapped (clientMemoryForType) and that is not an IOSurface can hold
++ * no dirty CPU cache lines (the kernel flushed it when it made it): the sweeps around a job skip it. gl40: a submit swept 20 buffers / 23 MB
++ * for 5.0 ms of its 6.2 ms.
++ */
++bool s8mali_skip_unmapped(void);
++bool
++s8mali_skip_unmapped(void)
++{
++	static int on = -1;
++
++	if (on < 0) {
++		uint32_t v = 0;
++
++		on = PE_parse_boot_argn("s8mali_skipunmapped", &v, sizeof(v)) && v != 0;
++		P("s8mali_skipunmapped=%d: %s", on, on ? "buffers no program mapped are not swept" : "every listed buffer is swept");
++	}
++	return on != 0;
++}
++
+ bool s8mali_syncall_requested(void);
+ bool
+ s8mali_syncall_requested(void)
+@@ -1111,16 +1131,17 @@
+ }
+ 
+ /* Patch 0171: what the cache sweeps of S8MaliUserClient::syncAll cost, per submit, in the same 16 submits as the line below */
+-static uint64_t sync_ticks, sync_bytes;
++static uint64_t sync_ticks, sync_bytes, sync_unmapped_bytes;
+ static uint32_t sync_buffers, sync_calls;
+ 
+-void s8mali_sync_account(uint64_t ticks, uint32_t buffers, uint64_t bytes);
++void s8mali_sync_account(uint64_t ticks, uint32_t buffers, uint64_t bytes, uint64_t unmapped_bytes);
+ void
+-s8mali_sync_account(uint64_t ticks, uint32_t buffers, uint64_t bytes)
++s8mali_sync_account(uint64_t ticks, uint32_t buffers, uint64_t bytes, uint64_t unmapped_bytes)
+ {
+ 	sync_ticks += ticks;
+ 	sync_buffers += buffers;
+ 	sync_bytes += bytes;
++	sync_unmapped_bytes += unmapped_bytes;
+ 	sync_calls++;
+ }
+ 
+@@ -1137,11 +1158,11 @@
+ 
+ 		absolutetime_to_nanoseconds(total, &ns);
+ 		absolutetime_to_nanoseconds(sync_ticks, &sync_ns);
+-		P("SUBMIT16: %llu us each from the kernel entry to the end of the submit case; of it cache sweeps %llu us in %u calls, %u buffers, %llu KB",
+-		    ns / 16000, sync_ns / 16000, sync_calls / 16, sync_buffers / 16, (sync_bytes >> 10) / 16);
++		P("SUBMIT16: %llu us each from the kernel entry to the end of the submit case; of it cache sweeps %llu us in %u calls, %u buffers, %llu KB (of which %llu KB of buffers no program mapped)",
++		    ns / 16000, sync_ns / 16000, sync_calls / 16, sync_buffers / 16, (sync_bytes >> 10) / 16, (sync_unmapped_bytes >> 10) / 16);
+ 		total = 0;
+ 		n = 0;
+-		sync_ticks = sync_bytes = 0;
++		sync_ticks = sync_bytes = sync_unmapped_bytes = 0;
+ 		sync_buffers = sync_calls = 0;
+ 	}
+ }
+--- a/iokit/Kernel/arm/S8Mali.cpp
++++ b/iokit/Kernel/arm/S8Mali.cpp
+@@ -67,7 +67,8 @@
+ uint32_t s8mali_gpu_submit(uint64_t chain, bool fragment, uint64_t * seq);
+ uint64_t s8mali_now(void);                      /* s8_mali_drv.c: mach_absolute_time, for the phase timing of a submit */
+ void s8mali_submit_done(uint64_t entered);
+-void s8mali_sync_account(uint64_t ticks, uint32_t buffers, uint64_t bytes);      /* patch 0171: what syncAll cost, printed with SUBMIT16 */
++void s8mali_sync_account(uint64_t ticks, uint32_t buffers, uint64_t bytes, uint64_t unmapped_bytes);      /* patch 0171/0172: what syncAll cost, printed with SUBMIT16 */
++bool s8mali_skip_unmapped(void);                /* s8_mali_drv.c: boot-arg s8mali_skipunmapped=1 (patch 0172) */
+ bool s8mali_lazy(void);                         /* s8_mali_drv.c: boot-arg s8mali_lazy=1 (patch 0166): IOSurface buffers are swept before a job only when their seed moved */
+ bool s8mali_coherent(void);                    /* s8_mali_drv.c: ACE-Lite is on (boot-arg s8mali_coh=1), so no cache sweeps around jobs (patch 0164) */
+ bool s8mali_syncall_requested(void);            /* boot-arg s8mali_syncall=1: every buffer, heap included, around every job (the way before patch 0161) */
+@@ -180,6 +181,7 @@
+ 	                                         * surface; GEM_CLOSE unmaps it from the GPU and drops both, it never frees the memory. */
+ 	uint32_t seed_seen;                     /* patch 0166 (boot-arg s8mali_lazy=1): the IOSurface seed at this buffer's last sweep before a job */
+ 	bool seed_valid;
++	bool user_mapped;                       /* patch 0172: a program has asked to map this buffer (clientMemoryForType): only then can the CPU have dirty lines in it */
+ };
+ 
+ static IOLock * gLock;
+@@ -659,9 +661,10 @@
+ {
+ 	static int everything = -1, lazy = -1;
+ 	uint32_t synced = 0;
+-	uint64_t bytes = 0;
++	uint64_t bytes = 0, unmapped_bytes = 0;
+ 	bool listed = list != 0 && count != 0;
+ 	uint64_t sync_entered = s8mali_now();
++	bool skip_unmapped = s8mali_skip_unmapped();
+ 
+ 	if (s8mali_coherent()) {
+ 		return;                 /* the GPU snoops the CPU caches (ACE-Lite): nothing to clean or invalidate (patch 0164) */
+@@ -686,6 +689,13 @@
+ 				struct mali_buffer * b = buffer(handles[k]);
+ 
+ 				if (b != NULL && !(b->flags & PANFROST_BO_HEAP)) {
++					if (b->surface == NULL && !b->user_mapped) {
++						/* patch 0172: no program ever mapped it: the CPU cannot have dirty lines in it (counted for the SUBMIT16 line) */
++						unmapped_bytes += b->backed;
++						if (skip_unmapped) {
++							continue;
++						}
++					}
+ 					if (lazy && b->surface != NULL) {
+ 						/*
+ 						 * Patch 0166, experiment: an imported IOSurface is swept before a job only when its seed moved since the
+@@ -713,6 +723,9 @@
+ 		bytes = 0;
+ 		for (uint32_t i = 0; i < MALI_BUFFERS; i++) {
+ 			if (fBuffers[i].memory != NULL && (everything || !(fBuffers[i].flags & PANFROST_BO_HEAP))) {
++				if (skip_unmapped && !everything && fBuffers[i].surface == NULL && !fBuffers[i].user_mapped) {
++					continue;
++				}
+ 				s8mali_bo_sync(fBuffers[i].kva, fBuffers[i].backed);
+ 				synced++;
+ 				bytes += fBuffers[i].backed;
+@@ -720,7 +733,7 @@
+ 		}
+ 	}
+ 	STEP_Q("SUBMIT sync %s: %u buffers, %llu KB%s", when, synced, bytes >> 10, listed ? "" : " (all)");
+-	s8mali_sync_account(s8mali_now() - sync_entered, synced, bytes);
++	s8mali_sync_account(s8mali_now() - sync_entered, synced, bytes, unmapped_bytes);
+ }
+ 
+ void
+@@ -776,6 +789,7 @@
+ 	if (b != NULL) {
+ 		b->memory->retain();
+ 		*memory = b->memory;
++		b->user_mapped = true;
+ 		*options = 0;   /* the default (cacheable) mapping; SUBMIT cleans and invalidates the buffers around a job */
+ 		ret = kIOReturnSuccess;
+ 	}
