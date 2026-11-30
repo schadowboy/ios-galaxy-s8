@@ -1,0 +1,82 @@
+--- a/bsd/dev/a5xelte_touch.c
++++ b/bsd/dev/a5xelte_touch.c
+@@ -739,6 +739,36 @@
+ 	return s8i2c_xfer(s8ts_i2c, S8TS_ADDR, &cmd, 1, r, rlen);
+ }
+ 
++/*
++ * Patch 0188: boot-arg s8touch2=2 = the v2 driver plus a TRACE in the kernel log (every line "S8 TOUCH: t=<ms> ..."): each finger down and up
++ * with how many are down at once, and every contact the driver REJECTS (palm, hover, stylus, ...) with the controller's type code, so touch
++ * can be judged from the log without any UI to look at. A contact at exactly (0,0) that is not already down (the controller's ghost at
++ * power-up, seen as id 7 once at the start of gl64) is dropped in every v2 mode.
++ */
++static bool s8ts_ign[S8TS_FINGERS];
++
++static uint64_t
++s8ts_ms(void)
++{
++	uint64_t ns = 0;
++
++	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
++	return ns / 1000000;
++}
++
++static unsigned
++s8ts_nactive(void)
++{
++	unsigned n = 0;
++
++	for (unsigned i = 0; i < S8TS_FINGERS; i++) {
++		if (s8ts_down[i]) {
++			n++;
++		}
++	}
++	return n;
++}
++
+ static void
+ s8ts_report(const uint8_t *ev)
+ {
+@@ -752,6 +782,9 @@
+ 	}
+ 	unsigned x = ((unsigned)ev[1] << 4) | (ev[3] >> 4);
+ 	unsigned y = ((unsigned)ev[2] << 4) | (ev[3] & 0xf);
++	if (s8ts_v2 && x == 0 && y == 0 && !s8ts_down[tid]) {
++		return;         /* patch 0188: the power-up ghost contact at the origin */
++	}
+ 	if (s8ts_v2) {
+ 		/* sec_ts_event_coordinate: ttype = ev[6]>>6 (bits 3:2), ev[7]>>6 (bits 1:0).
+ 		 * Only normal/glove/wet are contacts (sec_ts.c); palm, hover,
+@@ -759,6 +792,12 @@
+ 		unsigned ttype = ((unsigned)(ev[6] >> 6) << 2) | (ev[7] >> 6);
+ 		if (ttype != 0 && ttype != 3 && ttype != 6 && state != 3) {
+ 			state = 3;
++			if (s8ts_v2 == 2 && !s8ts_ign[tid]) {
++				s8ts_ign[tid] = true;
++				printf("S8 TOUCH: t=%llu ignored id=%u type=%u x=%u y=%u\n", s8ts_ms(), tid, ttype, x, y);
++			}
++		} else if (state == 3) {
++			s8ts_ign[tid] = false;
+ 		}
+ 	}
+ 	if (s8ts_native) {
+@@ -776,6 +815,9 @@
+ 	if (state == 1 || state == 2) {             /* press, move */
+ 		if (!s8ts_down[tid]) {
+ 			printf("S8 TOUCH: down id=%u x=%u y=%u\n", tid, x, y);
++			if (s8ts_v2 == 2) {
++				printf("S8 TOUCH: t=%llu down id=%u active=%u\n", s8ts_ms(), tid, s8ts_nactive() + 1);
++			}
+ 		}
+ 		s8ts_down[tid] = true;
+ 		s8ts_x[tid] = (uint16_t)x;
+@@ -785,6 +827,9 @@
+ 		}
+ 	} else if (state == 3 && s8ts_down[tid]) { /* release */
+ 		s8ts_down[tid] = false;
++		if (s8ts_v2 == 2) {
++			printf("S8 TOUCH: t=%llu up id=%u active=%u\n", s8ts_ms(), tid, s8ts_nactive());
++		}
+ 		if (tid < (s8ts_v2 ? S8TS_FINGERS : 5)) {
+ 			sweet_hid_touch((int)tid, 0, s8ts_x[tid], s8ts_y[tid]);
+ 		}
