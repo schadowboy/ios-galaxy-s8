@@ -1,0 +1,36 @@
+--- a/iokit/Kernel/arm/SweetSurface.h
++++ b/iokit/Kernel/arm/SweetSurface.h
+@@ -42,8 +42,10 @@
+ 	uint64_t                  scanoutPhys;  /* != 0: a slot of the scan-out pool (contiguous, < 4 GB) */
+ 	int32_t                   poolSlot;     /* that slot's index, -1 otherwise */
+ 	bool                      recyclable;   /* patch 0175: made at the main create site: its memory may be parked and reused */
++	uint32_t                  sweptSeed;    /* patch 0179: the seed at this surface's last cache sweep before a GPU job (s8mali_lazy=1) */
++	bool                      sweptValid;   /* ... kept HERE and not on the GPU buffer object: the object is made again at every import */
+ 
+-	bool init() APPLE_KEXT_OVERRIDE { poolSlot = -1; recyclable = false; return OSObject::init(); }
++	bool init() APPLE_KEXT_OVERRIDE { poolSlot = -1; recyclable = false; sweptSeed = 0; sweptValid = false; return OSObject::init(); }
+ 	void free() APPLE_KEXT_OVERRIDE;
+ 
+ 	/* Kernel address of the pixels (mapped on first use, with mapCache), or 0. */
+--- a/iokit/Kernel/arm/S8Mali.cpp
++++ b/iokit/Kernel/arm/S8Mali.cpp
+@@ -705,11 +705,16 @@
+ 						 */
+ 						uint32_t seed = *(volatile uint32_t *)((uint8_t *)b->surface->state->getBytesNoCopy() + 0x0c);
+ 
+-						if (when[0] != 'b' || (b->seed_valid && b->seed_seen == seed)) {
++						/*
++						 * Patch 0179: "swept at this seed" is remembered on the SURFACE. It was on the buffer object (b->seed_seen), which is
++						 * made again whenever the surface is imported: gl52 saw one write lock/unlock (one seed bump) per frame on the
++						 * 21 MB screen surface, yet ~24.6 MB were swept per GPU submit, i.e. every submit.
++						 */
++						if (when[0] != 'b' || (b->surface->sweptValid && b->surface->sweptSeed == seed)) {
+ 							continue;
+ 						}
+-						b->seed_seen = seed;
+-						b->seed_valid = true;
++						b->surface->sweptSeed = seed;
++						b->surface->sweptValid = true;
+ 					}
+ 					s8mali_bo_sync(b->kva, b->backed);
+ 					synced++;
