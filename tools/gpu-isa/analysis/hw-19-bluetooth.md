@@ -103,3 +103,14 @@ Verified so far: only that bt_probe.c compiles with the loader flags. Nothing ab
 - NEXT (kernel side, section 4 above): ADT nodes uart1 + uart1/bluetooth (BT_EN/BT_WAKE/HOST_WAKE), a built-in Exynos UART tty driver
   publishing /dev/uart.bluetooth, the BT_EN/BT_WAKE provider, and firmware load before BlueTool sees the chip (the loader can leave the chip
   patched). The iOS side has not been looked at on the phone yet (BlueTool/bluetoothd chip table for an unknown chip).
+
+## 2026-11-30 later: the kernel tty works (gl79, gl80; patches 0216, 0217; loader btprobe=5)
+- 0216: bsd/dev/a5xelte_touch.c now also contains a BSD tty driver for UART1 (0x10830000, polled RX thread every 2 ms): /dev/uart.bluetooth (minor 0)
+  and /dev/cu.bluetooth (minor 1), cdevsw major assigned dynamically (19 in the runs), created 6 s after boot with boot-arg s8bt=1; s8bt=2 logs the
+  first 64 bytes each way; s8bt=3 (0217) runs a self-test. Loader btprobe=5 downloads the patch RAM and leaves the chip powered, UART 115200, RTS asserted.
+- gl80 self-test PASS: the kernel (as its own client) open()ed the device, write()ed 01 03 0c 00 (HCI_Reset), read() 04 0e 04 01 03 0c 00, close()d.
+  Param (termios) path ran too: 115200, cflag CS8|CREAD|CLOCAL.
+- iOS side: NO Bluetooth job (bluetoothd, BlueTool, BTServer.*) is in launchd's cache (/System/Library/xpc/launchd.plist, 243 jobs), although the
+  plists exist in /System/Library/LaunchDaemons (bluetoothd RunAtLoad). So no iOS process has opened the device yet. Adding them to the cache is a
+  root edit (tools/job-add.py is the pattern) - waiting for the user's decision (it enables Apple's own daemons, no binary change).
+- Limits: polled RX; 460800 baud and up (BlueTool upgrades to 3 Mbaud on real devices) need the UART interrupt (SPI 389) and a faster UART clock.
