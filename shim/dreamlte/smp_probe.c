@@ -1924,18 +1924,27 @@ static void w2_tw16(uint32_t o, uint16_t v) { w2_wr16(W2_TCM + o, v); }
 
 static uint64_t w2_ticks(void)
 {
+#ifdef W2_KERNEL_TIME
+	/* kernel build: gl82 stalled in the first w2_us() with the direct counter read below; use the kernel's own timebase */
+	return mach_absolute_time();
+#else
 	uint64_t v;
 
 	__asm__ volatile("isb; mrs %0, cntpct_el0" : "=r"(v));
 	return v;
+#endif
 }
 
 static void w2_us(uint32_t us)
 {
+#ifdef W2_KERNEL_TIME
+	delay((int)us);
+#else
 	uint64_t end = w2_ticks() + (W2_TIMER_HZ / 1000000) * (uint64_t)us;
 
 	while (w2_ticks() < end)
 		;
+#endif
 }
 
 static uint32_t w2_ms_since(uint64_t t0)

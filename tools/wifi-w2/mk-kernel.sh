@@ -20,6 +20,9 @@ cat <<'EOF'
 
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern int s8wifi_run(void);
+extern uint64_t mach_absolute_time(void);
+extern void delay(int usec);
+#define W2_KERNEL_TIME 1
 
 static uintptr_t s8wk_va(uintptr_t pa);
 #define W2_VA(a) s8wk_va(a)
