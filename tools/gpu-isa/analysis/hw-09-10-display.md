@@ -67,3 +67,8 @@ Status: nothing built, run or flashed.
 - Haptics: kernel pulse buzzes (user confirmed, gl69); AppleHapticsSupport registers (gl71, s8haptic_svc=1) but no iOS process opened it with no input; needs a run with touch/long-press.
 - Touch: 0212 (TOUCH_FUNCTION 0x61) did not change the max (2 fingers, no palm); 0213 raw dump (s8touch2=2) built but not yet exercised by the user; gl73 uses s8touch2=1 (no trace).
 - Clean image on the phone: gl73 (kernel v213, s8touch2=1, s8haptic_svc=1, copy path, no boot buzz).
+
+## 2026-11-30 later: vsync measured (0214, gl74, sweetfb_vsync=1)
+- The DECON frame-done (INTERRUPT_PENDING 0x4c bit 13) is NOT a free-running 60 Hz refresh: the panel is DSI command mode, frame-done only fires for frames that are pushed. Idle: 0 of 600 ticks saw one; while the screen was updating: 227..360 of 600. The counts and the mean offset (0.4..1.2 ms after the tick) therefore follow our own copies, not the panel.
+- Consequence: phase-locking the vsync tick to frame-done (sweetfb_vsync=2) would lock to our own presents (circular), so it is NOT used. The real panel timing source is the TE line (GPIO to the panel, Samsung decon_dsi.c decon_vsync_thread), which needs an EINT/GIC handler; the 60 Hz tick stays the vsync source for CoreAnimation. 0214 stays in the tree, default off.
+- Clean image on the phone again: gl73.
