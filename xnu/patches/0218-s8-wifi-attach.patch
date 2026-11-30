@@ -1,0 +1,102 @@
+--- a/bsd/dev/a5xelte_touch.c
++++ b/bsd/dev/a5xelte_touch.c
+@@ -1518,10 +1518,99 @@
+ 	}
+ }
+ 
++/*
++ * ---- Patch 0218: Wi-Fi, kernel stage 1 (item #18): attach to the running BCM4361 and READ its state, boot-arg s8wifi=1 (default off) ----
++ *
++ * The loader (wifiprobe=9, tools/wifi-w2) brings the PCIe link up, downloads the firmware and runs the MSGBUF host side; this attaches to that
++ * running dongle from the kernel without touching anything but the BAR0 window register (config 0x80 := ChipCommon). Safety: nothing is read
++ * through the BARs unless the ELBI link state says the link is up (0x74 & 0x1f == 0x11); a dead link would hang the bus.
++ * Addresses as in tools/wifi-w2/wifi_w2.c: ELBI 0x116A0000, CFG0 window 0x11BFF000, BAR0 0x11800000, TCM (BAR2) 0x11808000 + backplane offset,
++ * RAM 0x170000..0x2C0000 with pcie_shared's address in the last RAM word.
++ * Log lines start with "S8WIFI:".
++ */
++#define S8W_ELBI        0x116A0000UL
++#define S8W_CFG         0x11BFF000UL
++#define S8W_BAR0        0x11800000UL
++#define S8W_TCM         0x11808000UL
++#define S8W_RAMB        0x170000u
++#define S8W_RAME        0x2C0000u
++
++static vm_offset_t s8w_tcm;
++
++static uint32_t
++s8w_tcm_rd(uint32_t off)
++{
++	return *(volatile uint32_t *)(s8w_tcm + off);
++}
++
++static void
++s8wifi_thread(void *arg, wait_result_t wr)
++{
++	vm_offset_t elbi, cfg, bar0;
++	uint32_t link, sp;
++
++	(void)arg;
++	(void)wr;
++	s8bt_wait_ms(12000);    /* the loader is long done; iOS is up */
++	elbi = ml_io_map(S8W_ELBI, 0x1000);
++	cfg = ml_io_map(S8W_CFG, 0x1000);
++	bar0 = ml_io_map(S8W_BAR0, 0x1000);
++	s8w_tcm = ml_io_map(S8W_TCM, S8W_RAME + 0x1000);
++	if (elbi == 0 || cfg == 0 || bar0 == 0 || s8w_tcm == 0) {
++		printf("S8WIFI: mapping failed (elbi %lx cfg %lx bar0 %lx tcm %lx)\n", (unsigned long)elbi, (unsigned long)cfg,
++		    (unsigned long)bar0, (unsigned long)s8w_tcm);
++		return;
++	}
++	link = *(volatile uint32_t *)(elbi + 0x74);
++	printf("S8WIFI: ELBI link state %#x (%s)\n", link, (link & 0x1f) == 0x11 ? "up" : "NOT up: nothing read");
++	if ((link & 0x1f) != 0x11) {
++		return;
++	}
++	*(volatile uint32_t *)(cfg + 0x80) = 0x18000000;        /* BAR0 window -> ChipCommon */
++	__asm__ volatile ("dsb sy" ::: "memory");
++	printf("S8WIFI: BAR0 window %#x, chip id register %#x (expect 0x...4361)\n", *(volatile uint32_t *)(cfg + 0x80),
++	    *(volatile uint32_t *)bar0);
++	sp = s8w_tcm_rd(S8W_RAME - 4);
++	printf("S8WIFI: pcie_shared pointer %#x\n", sp);
++	if (sp >= S8W_RAMB && sp < S8W_RAME - 0x80) {
++		uint32_t ri = s8w_tcm_rd(sp + 48);
++
++		printf("S8WIFI: shared: flags %#x console %#x fwid %#x rings_info %#x host_cap %#x\n", s8w_tcm_rd(sp), s8w_tcm_rd(sp + 20),
++		    s8w_tcm_rd(sp + 28), ri, s8w_tcm_rd(sp + 84));
++		if (ri >= S8W_RAMB && ri < S8W_RAME - 0x40) {
++			uint32_t h2dw = s8w_tcm_rd(ri + 4), h2dr = s8w_tcm_rd(ri + 8), d2hw = s8w_tcm_rd(ri + 12), d2hr = s8w_tcm_rd(ri + 16);
++
++			printf("S8WIFI: rings: ringmem %#x, idx cells h2d w %#x r %#x d2h w %#x r %#x\n", s8w_tcm_rd(ri), h2dw, h2dr, d2hw, d2hr);
++			if (h2dw >= S8W_RAMB && h2dr >= S8W_RAMB && d2hw >= S8W_RAMB && d2hr >= S8W_RAMB && d2hr < S8W_RAME - 16) {
++				printf("S8WIFI: ring indices h2d ctrl w %u r %u, rx w %u r %u; d2h ctrl w %u r %u, tx w %u r %u, rx w %u r %u\n",
++				    s8w_tcm_rd(h2dw) & 0xffff, s8w_tcm_rd(h2dr) & 0xffff, s8w_tcm_rd(h2dw + 4) & 0xffff,
++				    s8w_tcm_rd(h2dr + 4) & 0xffff, s8w_tcm_rd(d2hw) & 0xffff, s8w_tcm_rd(d2hr) & 0xffff,
++				    s8w_tcm_rd(d2hw + 4) & 0xffff, s8w_tcm_rd(d2hr + 4) & 0xffff, s8w_tcm_rd(d2hw + 8) & 0xffff,
++				    s8w_tcm_rd(d2hr + 8) & 0xffff);
++			}
++		}
++	} else {
++		printf("S8WIFI: no firmware answer in the last RAM word (the loader did not leave it running?)\n");
++	}
++}
++
++static void
++s8wifi_start(void)
++{
++	int arg = 0;
++	thread_t th;
++
++	(void)PE_parse_boot_argn("s8wifi", &arg, sizeof(arg));
++	if (arg != 0 && kernel_thread_start(s8wifi_thread, NULL, &th) == KERN_SUCCESS) {
++		thread_deallocate(th);
++	}
++}
++
+ /* Called from dreamlte_touch_start() (a5xelte_touch.c). */
+ void
+ s8bt_start(void)
+ {
++	s8wifi_start();
+ 	int arg = 0;
+ 	thread_t th;
+ 
