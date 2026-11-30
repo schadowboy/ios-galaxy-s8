@@ -1,0 +1,224 @@
+--- a/osfmk/kern/s8_mali_drv.c
++++ b/osfmk/kern/s8_mali_drv.c
+@@ -258,6 +258,155 @@
+ 	}
+ }
+ 
++/*
++ * Patch 0184: the cache sweeps around a GPU job (S8MaliUserClient::syncAll) on several cores. gl54/gl56: ~20 buffers, 17-24 MB, swept by ONE
++ * thread = 2.2-2.8 ms of every 3-4 ms submit. FlushPoC_DcacheRegion is a clean+invalidate by virtual address to the point of coherency
++ * (DC CIVAC), effective for every core, so the work is cut into pieces of at most 1 MB that the calling thread and S8SP_WORKERS helper
++ * threads take in turn (a generation number in the high half of s8sp_next keeps a late helper from taking a piece of the next job).
++ * The caller waits until every piece is done; after 50 ms (a helper stalled) it sweeps everything itself once more (harmless: the
++ * sweep is idempotent) and parallel sweeping is switched off for good. Boot-arg s8mali_nopsweep=1 switches it off from the start.
++ */
++#define S8SP_MAXPIECES  256
++#define S8SP_PIECE      (1u << 20)
++#define S8SP_MIN_BYTES  (2u << 20)
++#define S8SP_WORKERS    3
++
++static struct {
++	vm_offset_t kva;
++	uint32_t len;
++} s8sp_piece[S8SP_MAXPIECES];
++static uint32_t s8sp_n, s8sp_done, s8sp_gen;
++static uint64_t s8sp_next;      /* (generation << 32) | index of the next piece */
++static bool s8sp_started, s8sp_off;
++static LCK_GRP_DECLARE(s8sp_grp, "s8mali_psweep");
++static LCK_MTX_DECLARE(s8sp_mtx, &s8sp_grp);            /* the generation and the helpers' sleep */
++static LCK_MTX_DECLARE(s8sp_call, &s8sp_grp);           /* one dispatch at a time */
++
++static void
++s8sp_run(uint32_t gen)
++{
++	for (;;) {
++		uint64_t v = __atomic_load_n(&s8sp_next, __ATOMIC_ACQUIRE);
++		uint32_t i = (uint32_t)v;
++
++		if ((uint32_t)(v >> 32) != gen || i >= __atomic_load_n(&s8sp_n, __ATOMIC_ACQUIRE)) {
++			break;
++		}
++		if (!__atomic_compare_exchange_n(&s8sp_next, &v, v + 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
++			continue;
++		}
++		FlushPoC_DcacheRegion(s8sp_piece[i].kva, (size_t)s8sp_piece[i].len);
++		__atomic_fetch_add(&s8sp_done, 1, __ATOMIC_ACQ_REL);
++	}
++}
++
++static void
++s8sp_worker(__unused void *arg, __unused wait_result_t wr)
++{
++	uint32_t seen = 0;
++
++	for (;;) {
++		lck_mtx_lock(&s8sp_mtx);
++		while (s8sp_gen == seen) {
++			lck_mtx_sleep(&s8sp_mtx, LCK_SLEEP_DEFAULT, (event_t)&s8sp_gen, THREAD_UNINT);
++		}
++		seen = s8sp_gen;
++		lck_mtx_unlock(&s8sp_mtx);
++		s8sp_run(seen);
++	}
++}
++
++void s8mali_sync_many(const vm_offset_t *kva, const uint64_t *len, uint32_t n);
++void
++s8mali_sync_many(const vm_offset_t *kva, const uint64_t *len, uint32_t n)
++{
++	uint64_t total = 0;
++	uint32_t count = 0, gen;
++	uint64_t deadline;
++	bool timed_out = false;
++
++	for (uint32_t i = 0; i < n; i++) {
++		if (kva[i] != 0) {
++			total += len[i];
++		}
++	}
++	if (s8sp_off || total < S8SP_MIN_BYTES) {
++		for (uint32_t i = 0; i < n; i++) {
++			s8mali_bo_sync(kva[i], len[i]);
++		}
++		return;
++	}
++	lck_mtx_lock(&s8sp_call);
++	if (!s8sp_started) {
++		uint32_t off = 0, started = 0;
++
++		(void)PE_parse_boot_argn("s8mali_nopsweep", &off, sizeof(off));
++		s8sp_started = true;
++		if (off != 0) {
++			s8sp_off = true;
++		} else {
++			for (uint32_t w = 0; w < S8SP_WORKERS; w++) {
++				thread_t th;
++
++				if (kernel_thread_start_priority(s8sp_worker, NULL, BASEPRI_PREEMPT, &th) == KERN_SUCCESS) {
++					thread_deallocate(th);
++					started++;
++				}
++			}
++			s8sp_off = started == 0;
++			P("psweep: %u helper threads, cache sweeps of 2 MB or more are shared out in pieces of 1 MB", started);
++		}
++	}
++	if (s8sp_off) {
++		lck_mtx_unlock(&s8sp_call);
++		for (uint32_t i = 0; i < n; i++) {
++			s8mali_bo_sync(kva[i], len[i]);
++		}
++		return;
++	}
++	for (uint32_t i = 0; i < n; i++) {
++		uint64_t done = 0;
++
++		while (kva[i] != 0 && done < len[i]) {
++			uint64_t piece = len[i] - done < S8SP_PIECE ? len[i] - done : S8SP_PIECE;
++
++			if (count == S8SP_MAXPIECES) {
++				FlushPoC_DcacheRegion(kva[i] + (vm_offset_t)done, (size_t)(len[i] - done));     /* no more room: the rest is done here */
++				break;
++			}
++			s8sp_piece[count].kva = kva[i] + (vm_offset_t)done;
++			s8sp_piece[count].len = (uint32_t)piece;
++			count++;
++			done += piece;
++		}
++	}
++	__atomic_store_n(&s8sp_done, 0, __ATOMIC_RELEASE);
++	__atomic_store_n(&s8sp_n, count, __ATOMIC_RELEASE);
++	lck_mtx_lock(&s8sp_mtx);
++	gen = s8sp_gen + 1;
++	__atomic_store_n(&s8sp_next, (uint64_t)gen << 32, __ATOMIC_RELEASE);
++	s8sp_gen = gen;
++	lck_mtx_unlock(&s8sp_mtx);
++	thread_wakeup((event_t)&s8sp_gen);
++	s8sp_run(gen);
++	nanoseconds_to_absolutetime(50 * NSEC_PER_MSEC, &deadline);
++	deadline += mach_absolute_time();
++	while (__atomic_load_n(&s8sp_done, __ATOMIC_ACQUIRE) < count) {
++		if (mach_absolute_time() >= deadline) {
++			timed_out = true;
++			break;
++		}
++	}
++	if (timed_out) {
++		P("psweep: a helper did not finish its piece in 50 ms: sweeping everything here and switching parallel sweeps off");
++		s8sp_off = true;
++		for (uint32_t i = 0; i < count; i++) {
++			FlushPoC_DcacheRegion(s8sp_piece[i].kva, (size_t)s8sp_piece[i].len);
++		}
++	}
++	lck_mtx_unlock(&s8sp_call);
++}
++
+ void s8mali_log_bad_pa(uint64_t pa, uint32_t bo, uint64_t off, const char *step);
+ void
+ s8mali_log_bad_pa(uint64_t pa, uint32_t bo, uint64_t off, const char *step)
+--- a/iokit/Kernel/arm/S8Mali.cpp
++++ b/iokit/Kernel/arm/S8Mali.cpp
+@@ -80,6 +80,7 @@
+ bool s8mali_bo_alloc(uint64_t size, vm_offset_t * kva);
+ void s8mali_bo_free(vm_offset_t kva, uint64_t size);
+ void s8mali_bo_sync(vm_offset_t kva, uint64_t size);
++void s8mali_sync_many(const vm_offset_t *kva, const uint64_t *len, uint32_t n);     /* s8_mali_drv.c (patch 0184): the same sweeps, shared out over several cores */
+ void s8mali_log_bad_pa(uint64_t pa, uint32_t bo, uint64_t off, const char * step);
+ /* osfmk/arm64/caches_asm.s: FlushPoC_DcacheRegion(VIRTUAL address, byte count): dc civac per line; it takes a VA, never a PA */
+ void FlushPoC_DcacheRegion(vm_offset_t va, size_t length);
+@@ -667,6 +668,9 @@
+ 	bool listed = list != 0 && count != 0;
+ 	uint64_t sync_entered = s8mali_now();
+ 	bool skip_unmapped = s8mali_skip_unmapped();
++	vm_offset_t sweep_kva[64];      /* patch 0184: the ranges to sweep, collected and then shared out over several cores */
++	uint64_t sweep_len[64];
++	uint32_t sweep_n = 0;
+ 
+ 	if (s8mali_coherent()) {
+ 		return;                 /* the GPU snoops the CPU caches (ACE-Lite): nothing to clean or invalidate (patch 0164) */
+@@ -721,7 +725,13 @@
+ 						b->surface->sweptSeed = seed;
+ 						b->surface->sweptValid = true;
+ 					}
+-					s8mali_bo_sync(b->kva, b->backed);
++					if (sweep_n == 64) {
++						s8mali_sync_many(sweep_kva, sweep_len, sweep_n);
++						sweep_n = 0;
++					}
++					sweep_kva[sweep_n] = b->kva;
++					sweep_len[sweep_n] = b->backed;
++					sweep_n++;
+ 					synced++;
+ 					bytes += b->backed;
+ 					if (b->backed >= (4u << 20)) {
+@@ -746,6 +756,7 @@
+ 		}
+ 		synced = 0;
+ 		bytes = 0;
++		sweep_n = 0;    /* patch 0184: anything collected from a half-read list is dropped: every buffer is swept below */
+ 		for (uint32_t i = 0; i < MALI_BUFFERS; i++) {
+ 			if (fBuffers[i].memory != NULL && (everything || !(fBuffers[i].flags & PANFROST_BO_HEAP))) {
+ 				if (skip_unmapped && !everything && fBuffers[i].surface == NULL && !fBuffers[i].user_mapped) {
+@@ -754,12 +765,21 @@
+ 				if (fBuffers[i].wc && !everything) {
+ 					continue;
+ 				}
+-				s8mali_bo_sync(fBuffers[i].kva, fBuffers[i].backed);
++				if (sweep_n == 64) {
++					s8mali_sync_many(sweep_kva, sweep_len, sweep_n);
++					sweep_n = 0;
++				}
++				sweep_kva[sweep_n] = fBuffers[i].kva;
++				sweep_len[sweep_n] = fBuffers[i].backed;
++				sweep_n++;
+ 				synced++;
+ 				bytes += fBuffers[i].backed;
+ 			}
+ 		}
+ 	}
++	if (sweep_n != 0) {
++		s8mali_sync_many(sweep_kva, sweep_len, sweep_n);        /* patch 0184 */
++	}
+ 	if (s8mali_wc()) {
+ 		__asm__ volatile ("dsb sy" ::: "memory");       /* patch 0181: drain the write buffers of the write-combined buffers before the job reads them */
+ 	}
