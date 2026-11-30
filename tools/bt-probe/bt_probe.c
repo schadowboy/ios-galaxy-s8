@@ -223,8 +223,23 @@ static void bt_power_and_uart(bt_kv_t kv, bt_out_t out, int flow)
 	bt_wr(BT_UART + UFCON, 0x0);
 	bt_wr(BT_UART + ULCON, 0x3);
 	bt_wr(BT_UART + UCON, BT_UCON);
-	bt_wr(BT_UART + UMCON, flow ? (1u << 4) | 1u : 0);	/* AFC on, RTS asserted; or off */
+	/*
+	 * RTS asserted in every case (bit0 = 1 drives the pin low = "ready"): a BCM chip powers up with its own flow control on and stays
+	 * silent while our RTS is inactive. gl76 (RTS inactive, 0) got no byte at all: 0xffff... on both HCI_Resets. AFC (bit4) only with flow.
+	 */
+	bt_wr(BT_UART + UMCON, flow ? (1u << 4) | 1u : 1u);
 	kv("BT: baud", bt_set_baud(115200));
+	{
+		uint32_t pre = 0;	/* bytes the chip sent on its own at power-up (a bootloader banner or a stray event) */
+		while ((bt_rd(BT_UART + UTRSTAT) & 1) && pre < 4096) {
+			(void)bt_rd(BT_UART + URXH);
+			pre++;
+		}
+		kv("BT: bytes received before the first command", pre);
+		kv("BT: UTRSTAT", bt_rd(BT_UART + UTRSTAT));
+		kv("BT: UERSTAT", bt_rd(BT_UART + UERSTAT));
+		kv("BT: UMCON", bt_rd(BT_UART + UMCON));
+	}
 	bt_flush_rx();
 	out("BT: uart up\n");
 }
@@ -294,6 +309,11 @@ int bt_probe(bt_kv_t kv, bt_out_t out, void (*flush)(void), unsigned stage)
 		rc = bt_xfer(kv, "BT: HCI_Reset retry status", 0x0c03, 0, 0, rsp, sizeof rsp, &rl, 1000);
 	}
 	ok = rc;
+	if (rc != 0) {
+		kv("BT: UTRSTAT after the failed resets", bt_rd(BT_UART + UTRSTAT));
+		kv("BT: UERSTAT after the failed resets", bt_rd(BT_UART + UERSTAT));
+		kv("BT: HOST_WAKE gpa2-3 level now", (bt_rd(BT_GPA2 + 4) >> 3) & 1);
+	}
 	if (flush)
 		flush();
 	if (rc != 0)
