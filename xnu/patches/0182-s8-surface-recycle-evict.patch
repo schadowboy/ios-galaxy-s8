@@ -1,0 +1,70 @@
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -108,7 +108,9 @@
+ 	IOBufferMemoryDescriptor *mem;
+ 	uint32_t size;
+ 	bool clean, busy;
++	uint64_t stamp;         /* patch 0182: order of parking, the oldest entry of another size is evicted when the pool is full */
+ } sweet_recycle[SWEET_RECYCLE_SLOTS];
++static uint64_t sweet_recycle_clock;
+ static bool sweet_recycle_thread_started, sweet_recycle_off;
+ /*
+  * Patch 0176: after a miss the thread makes one more clean buffer of the size last parked (sweet_recycle_fill != 0 asks for it), so the
+@@ -187,14 +189,46 @@
+ sweet_recycle_stash(IOBufferMemoryDescriptor *buf, uint32_t size)
+ {
+ 	bool ok = false;
++	IOBufferMemoryDescriptor *evicted = NULL;
++	uint32_t evicted_size = 0;
+ 
+ 	if (sweet_recycle_lock == NULL || sweet_recycle_off) {
+ 		return false;
+ 	}
+ 	IOLockLock(sweet_recycle_lock);
++	/*
++	 * Patch 0182: gl54 under real use: the pool parked ~455 buffers, then none for the rest of the run (0 hits, 0 parks, creates 5.3 ms each):
++	 * its four slots had filled with other large surfaces (9.4 MB and 3.1 MB ones from apps) that no later create asks for, so the full-screen
++	 * 21 MB buffers could not be parked any more. When there is no room, the oldest parked buffer of a DIFFERENT size makes way.
++	 */
++	{
++		bool room = false;
++		int victim = -1;
++
++		for (int i = 0; i < SWEET_RECYCLE_SLOTS; i++) {
++			if (sweet_recycle[i].mem == NULL && !sweet_recycle[i].busy) {
++				room = true;
++			}
++		}
++		if (!room) {
++			for (int i = 0; i < SWEET_RECYCLE_SLOTS; i++) {
++				if (sweet_recycle[i].mem != NULL && !sweet_recycle[i].busy && sweet_recycle[i].size != size &&
++				    (victim < 0 || sweet_recycle[i].stamp < sweet_recycle[victim].stamp)) {
++					victim = i;
++				}
++			}
++			if (victim >= 0) {
++				evicted = sweet_recycle[victim].mem;
++				evicted_size = sweet_recycle[victim].size;
++				sweet_recycle[victim].mem = NULL;
++				sweet_recycle[victim].clean = false;
++			}
++		}
++	}
+ 	for (int i = 0; i < SWEET_RECYCLE_SLOTS && !ok; i++) {
+ 		if (sweet_recycle[i].mem == NULL && !sweet_recycle[i].busy) {
+ 			sweet_recycle_last_size = size;
++			sweet_recycle[i].stamp = ++sweet_recycle_clock;
+ 			sweet_recycle[i].mem = buf;
+ 			sweet_recycle[i].size = size;
+ 			sweet_recycle[i].clean = false;
+@@ -218,6 +252,10 @@
+ 		IOLockWakeup(sweet_recycle_lock, &sweet_recycle, false);
+ 	}
+ 	IOLockUnlock(sweet_recycle_lock);
++	if (evicted != NULL) {
++		evicted->release();     /* patch 0182: freed outside the lock; its wired bytes are no longer counted */
++		OSAddAtomic64(-(SInt64)evicted_size, (volatile SInt64 *)&sweet_surface_wired);
++	}
+ 	return ok;
+ }
+ 
