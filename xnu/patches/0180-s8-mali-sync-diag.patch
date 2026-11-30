@@ -1,0 +1,29 @@
+--- a/iokit/Kernel/arm/S8Mali.cpp
++++ b/iokit/Kernel/arm/S8Mali.cpp
+@@ -719,11 +719,26 @@
+ 					s8mali_bo_sync(b->kva, b->backed);
+ 					synced++;
+ 					bytes += b->backed;
++					if (b->backed >= (4u << 20)) {
++						static uint32_t bigsaid;
++
++						/* patch 0180: which big buffers are swept (gl53: ~24 MB per submit although the surface sweep is lazy) */
++						if (gSubmits > 300 && bigsaid < 60) {
++							bigsaid++;
++							IOLog("S8MALI: SYNCBIG %s handle %u %llu KB surface=%d mapped=%d flags=0x%x\n", when, handles[k],
++							    (unsigned long long)(b->backed >> 10), b->surface != NULL ? 1 : 0, b->user_mapped ? 1 : 0, b->flags);
++						}
++					}
+ 				}
+ 			}
+ 		}
+ 	}
+ 	if (!listed) {
++		static uint32_t unlistedsaid;
++
++		if (unlistedsaid++ < 8) {
++			IOLog("S8MALI: SYNC list not used (%s): list=0x%llx count=%u, sweeping every buffer\n", when, (unsigned long long)list, count);
++		}
+ 		synced = 0;
+ 		bytes = 0;
+ 		for (uint32_t i = 0; i < MALI_BUFFERS; i++) {
