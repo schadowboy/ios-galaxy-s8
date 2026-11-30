@@ -23,6 +23,7 @@ extern int s8wifi_run(void);
 
 static uintptr_t s8wk_va(uintptr_t pa);
 #define W2_VA(a) s8wk_va(a)
+#define W2_BC(s) printf("S8WIFI: [bc] %s\n", s)
 
 EOF
 sed -e '/^#include <stdint.h>$/d' "$W/tools/wifi-w2/wifi_w2.c"

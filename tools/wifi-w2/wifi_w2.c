@@ -23,6 +23,10 @@
 #ifndef W2_VA
 #define W2_VA(a) (a)
 #endif
+/* W2_BC(text): breadcrumb log line around the accesses that could stall; off in the loader, on in the kernel build (mk-kernel.sh). */
+#ifndef W2_BC
+#define W2_BC(s) ((void)0)
+#endif
 
 /* ---- CPU-side addresses fixed by wifi_link (analysis/wifi-w0-sequence.md) ---- */
 #define W2_ELBI		0x116A0000UL	/* ELBI: +0x74 link state (read only here) */
@@ -312,11 +316,14 @@ static void w2_h2d_commit(struct w2_ring *r)
 {
 	r->wr = (r->wr + 1) % r->depth;
 	w2_dsb();
+	W2_BC("commit: writing the write index");
 	w2_tw16(r->widx, (uint16_t)r->wr);
 	(void)w2_t16(r->widx);
 	w2_dsb();
+	W2_BC("commit: write index done, ringing DB0");
 	w2_wr(W2_BAR0 + W2_REG_DB0, W2_DB_VAL);
-	(void)w2_rd(W2_BAR0 + W2_REG_MBINT);	/* a non-posted read from the chip behind the posted doorbell write */
+	W2_BC("commit: DB0 written, reading MBINT");
+	(void)w2_rd(W2_BAR0 + W2_REG_MBINT);	W2_BC("commit: MBINT read back");	/* a non-posted read from the chip behind the posted doorbell write */
 }
 
 /* post one ioctl response buffer (MSG_TYPE_IOCTLRESP_BUF_POST = ioctl_resp_evt_buf_post_msg_t) */
@@ -752,8 +759,11 @@ void wifi_w2_at(void (*kv)(const char *, uint64_t), void (*out)(const char *), v
 	/* ---- 6. host ready (flags: HOSTRDY_SUPPORT): doorbell 1 ---- */
 	out("W2: HOST READY (doorbell 1)\n");
 	w2_fl();
+	W2_BC("DB1 about to be written");
 	w2_wr(W2_BAR0 + W2_REG_DB1, W2_DB_VAL);
+	W2_BC("DB1 written");
 	w2_us(2000);
+	W2_BC("DB1 settled");
 
 	/* ---- 7. two ioctl response buffers, then the requests ---- */
 	rc = w2_post_resp(PKTID_RESP0, L_RESP0);
