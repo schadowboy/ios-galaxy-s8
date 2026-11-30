@@ -1,0 +1,78 @@
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -110,6 +110,11 @@
+ 	bool clean, busy;
+ } sweet_recycle[SWEET_RECYCLE_SLOTS];
+ static bool sweet_recycle_thread_started, sweet_recycle_off;
++/*
++ * Patch 0176: after a miss the thread makes one more clean buffer of the size last parked (sweet_recycle_fill != 0 asks for it), so the
++ * pool grows to the number of surfaces backboardd keeps in flight and later creates hit. gl49: ~83% hits in steady state.
++ */
++static uint32_t sweet_recycle_fill, sweet_recycle_last_size;
+ static uint32_t sweet_recycle_hits, sweet_recycle_misses, sweet_recycle_pooled;
+ 
+ static void
+@@ -125,6 +130,42 @@
+ 				break;
+ 			}
+ 		}
++		if (idx < 0 && sweet_recycle_fill != 0) {
++			uint32_t fsz = sweet_recycle_fill;
++			int slot = -1;
++
++			sweet_recycle_fill = 0;
++			for (int i = 0; i < SWEET_RECYCLE_SLOTS; i++) {
++				if (sweet_recycle[i].mem == NULL && !sweet_recycle[i].busy) {
++					slot = i;
++					break;
++				}
++			}
++			if (slot >= 0) {
++				if ((uint64_t)OSAddAtomic64(fsz, (volatile SInt64 *)&sweet_surface_wired) + fsz <= SWEET_SURFACE_WIRED_MAX) {
++					IOBufferMemoryDescriptor *fm;
++
++					sweet_recycle[slot].busy = true;        /* reserved: stash and take leave it alone */
++					IOLockUnlock(sweet_recycle_lock);
++					fm = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, kIODirectionInOut | kIOMemoryKernelUserShared, fsz, page_size);
++					if (fm != NULL) {
++						bzero(fm->getBytesNoCopy(), fsz);
++					}
++					IOLockLock(sweet_recycle_lock);
++					if (fm != NULL) {
++						sweet_recycle[slot].mem = fm;
++						sweet_recycle[slot].size = fsz;
++						sweet_recycle[slot].clean = true;
++					} else {
++						OSAddAtomic64(-(SInt64)fsz, (volatile SInt64 *)&sweet_surface_wired);
++					}
++					sweet_recycle[slot].busy = false;
++				} else {
++					OSAddAtomic64(-(SInt64)fsz, (volatile SInt64 *)&sweet_surface_wired);
++				}
++			}
++			continue;
++		}
+ 		if (idx < 0) {
+ 			IOLockSleep(sweet_recycle_lock, &sweet_recycle, THREAD_UNINT);
+ 			continue;
+@@ -152,7 +193,8 @@
+ 	}
+ 	IOLockLock(sweet_recycle_lock);
+ 	for (int i = 0; i < SWEET_RECYCLE_SLOTS && !ok; i++) {
+-		if (sweet_recycle[i].mem == NULL) {
++		if (sweet_recycle[i].mem == NULL && !sweet_recycle[i].busy) {
++			sweet_recycle_last_size = size;
+ 			sweet_recycle[i].mem = buf;
+ 			sweet_recycle[i].size = size;
+ 			sweet_recycle[i].clean = false;
+@@ -201,6 +243,10 @@
+ 		sweet_recycle_hits++;
+ 	} else {
+ 		sweet_recycle_misses++;
++		if (size == sweet_recycle_last_size && sweet_recycle_thread_started) {
++			sweet_recycle_fill = size;      /* patch 0176: the thread makes one more clean buffer of this size */
++			IOLockWakeup(sweet_recycle_lock, &sweet_recycle, false);
++		}
+ 	}
+ 	if (((sweet_recycle_hits + sweet_recycle_misses) % 64) == 0) {
+ 		IOLog("SWEET SURF: recycle: %u hits, %u misses, %u parked so far\n", sweet_recycle_hits, sweet_recycle_misses, sweet_recycle_pooled);
