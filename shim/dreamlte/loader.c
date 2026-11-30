@@ -581,7 +581,7 @@ uint64_t dl_main(uintptr_t dtb, uint64_t el, uint64_t sctlr)
 			if (k[m] || (i && p->cmdline[i - 1] != ' '))
 				continue;
 			char d = p->cmdline[i + 8];
-			if (d >= '1' && d <= '2')	/* stages 1 and 2 only: 3 and 4 need the firmware blob (bt_fw.S) */
+			if (d >= '1' && d <= '4')	/* 3 and 4 download the patch RAM (bt_fw.S, local firmware) */
 				(void)bt_probe(kv, out, gpu0_flush, (unsigned)(d - '0'));
 			break;
 		}

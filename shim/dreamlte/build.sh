@@ -21,8 +21,9 @@ $CC $CFLAGS -c acpm.c -o out/acpm.o
 $CC $CFLAGS -I. -c acpm_fw.S -o out/acpm_fw.o
 $CC $CFLAGS -I. -c wifi_fw.S -o out/wifi_fw.o
 $CC $CFLAGS -c gpu0.c -o out/gpu0.o
-$CC $CFLAGS -c ../../tools/bt-probe/bt_probe.c -o out/bt_probe.o
-objs="out/gpu0.o out/loader.o out/fdt.o out/ufs_probe.o out/smp_probe.o out/touch_probe.o out/pmic.o out/display_probe.o out/mngs_clk.o out/acpm.o out/acpm_fw.o out/wifi_fw.o out/bt_probe.o"
+$CC $CFLAGS -DBT_HAVE_HCD -c ../../tools/bt-probe/bt_probe.c -o out/bt_probe.o
+$CC $CFLAGS -I. -c bt_fw.S -o out/bt_fw.o
+objs="out/gpu0.o out/loader.o out/fdt.o out/ufs_probe.o out/smp_probe.o out/touch_probe.o out/pmic.o out/display_probe.o out/mngs_clk.o out/acpm.o out/acpm_fw.o out/wifi_fw.o out/bt_probe.o out/bt_fw.o"
 # Runs wherever S-Boot puts it with no relocation pass.
 abs=$(aarch64-linux-gnu-readelf -r $objs | grep -c ABS64 || true)
 [ "$abs" = 0 ] || { echo "error: $abs absolute relocations" >&2; exit 1; }

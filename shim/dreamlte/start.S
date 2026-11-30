@@ -28,13 +28,16 @@ _start:
 	mrs	x20, CurrentEL
 	mrs	x21, sctlr_el1
 	msr	spsel, #1
-	adr	x1, _stack_top
+	adrp	x1, _stack_top
+	add	x1, x1, :lo12:_stack_top
 	mov	sp, x1
 	adr	x1, vectors
 	msr	vbar_el1, x1
 	isb
-	adr	x1, _bss_start
-	adr	x2, _bss_end
+	adrp	x1, _bss_start
+	add	x1, x1, :lo12:_bss_start
+	adrp	x2, _bss_end
+	add	x2, x2, :lo12:_bss_end
 1:	cmp	x1, x2
 	b.hs	2f
 	str	xzr, [x1], #8
@@ -45,7 +48,8 @@ _start:
 	bl	dl_main			/* returns XNU entry PA, or 0 */
 	cbz	x0, 4f
 	mov	x16, x0
-	adr	x1, dl_boot_args
+	adrp	x1, dl_boot_args
+	add	x1, x1, :lo12:dl_boot_args
 	ldr	x0, [x1]		/* boot_args PA for start_first_cpu */
 	/* XNU's entry expects the MMU and caches off. Data was written with the
 	 * MMU off (Device memory) and the copies were cleaned to PoC anyway. */
@@ -115,7 +119,8 @@ Lmb_el1:
 	ic	iallu
 	dsb	sy
 	isb
-	adr	x1, mongoose_boot_slot
+	adrp	x1, mongoose_boot_slot
+	add	x1, x1, :lo12:mongoose_boot_slot
 	ldr	x16, [x1]
 	ldr	x0, [x1, #8]
 	br	x16
@@ -131,7 +136,8 @@ smp_entry:
 	ubfx	x11, x10, #8, #1
 	and	x12, x10, #3
 	orr	x12, x12, x11, lsl #2
-	adr	x13, smp_flags
+	adrp	x13, smp_flags
+	add	x13, x13, :lo12:smp_flags
 	mov	x14, #1
 	str	x14, [x13, x12, lsl #3]
 	dsb	sy
@@ -150,7 +156,8 @@ smp_entry:
 	.globl smp_entry3
 smp_entry3:
 	msr	daifset, #0xf
-	adr	x13, smp_flags
+	adrp	x13, smp_flags
+	add	x13, x13, :lo12:smp_flags
 	add	x16, x13, #64
 	mrs	x15, midr_el1
 	str	x15, [x16, #0]
