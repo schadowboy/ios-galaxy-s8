@@ -90,3 +90,16 @@ client is needed. Our ADT has no uart1/bluetooth node and AppleSamsungSerial nee
    after btprobe=3 works. No Apple userland modification before the logo; test scaffolding only, removable (memory rule).
 4. Patches 0227-0229 reserved (host-wake interrupt, LPM/sleep, baud-rate upgrade).
 Verified so far: only that bt_probe.c compiles with the loader flags. Nothing about the hardware behaviour is verified.
+
+## 2026-11-30 RESULTS ON THE PHONE (gl77, gl78b; logs loader-gl76/77/78b.txt)
+- gl76 (btprobe=2): chip silent (no byte). CAUSE: the probe left the UART's RTS inactive (UMCON 0). A BCM chip powers up with its own flow
+  control on and stays silent until it sees our RTS asserted. Fix: UMCON bit0 = 1 in every case (committed). gl77: HCI_Reset answered at once,
+  Read_Local_Version: HCI version 8 (BT 5.0), manufacturer 15 (Broadcom), lmp subversion 0x411a, BD_ADDR = aa:aa:aa:aa:aa:aa (ROM default,
+  the real one comes from the patch/NVRAM), HCI_Reset with RTS/CTS auto flow control also answered.
+- gl78b (btprobe=3): Samsung SEMCO patch RAM (bcm4361B0_semco.hcd, 134635 B, local firmware, never committed) = 551 records, ALL status 0,
+  Launch_RAM, restart, HCI_Reset and Read_Local_Version answered afterwards. So stages 1-3 are proven; stage 4 (460800 baud) not run.
+- Loader changes this needed: bt_fw.S (the .hcd in .data), build.sh -DBT_HAVE_HCD, start.S ADRP+ADD for the end-of-image symbols (the image
+  passed 1 MiB, ADR range), btprobe accepts 1-4. Run it only with fw/bt_fw.hcd present in the loader tree.
+- NEXT (kernel side, section 4 above): ADT nodes uart1 + uart1/bluetooth (BT_EN/BT_WAKE/HOST_WAKE), a built-in Exynos UART tty driver
+  publishing /dev/uart.bluetooth, the BT_EN/BT_WAKE provider, and firmware load before BlueTool sees the chip (the loader can leave the chip
+  patched). The iOS side has not been looked at on the phone yet (BlueTool/bluetoothd chip table for an unknown chip).
