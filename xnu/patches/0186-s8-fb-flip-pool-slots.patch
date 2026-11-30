@@ -1,0 +1,16 @@
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -155,7 +155,12 @@
+  * than a slot. 4 x 21 MiB = 84 MiB from 0xc1000000 to 0xc63fffff, inside the stock DT's camera ION region (to 0xce7fffff).
+  */
+ #define S8_POOL_SLOT                    (21ULL << 20)
+-#define S8_POOL_SLOTS                   4
++/*
++ * Patch 0186: 8 slots, not 4. gl60: only 10 of 22 logged display surfaces got a scan-out slot ("scan-out pool full, display surface from
++ * ordinary memory", 8 times), so ~70% of the swaps could not be flipped: CoreAnimation keeps more than 4 full-screen surfaces alive.
++ * 8 x 21 MiB = 168 MiB: 0xc1000000 to 0xcb7fffff, below the boot framebuffer (0xcc000000) and inside the stock camera region.
++ */
++#define S8_POOL_SLOTS                   8
+ static const uint64_t s8_idma_pa[6] = {
+ 	0x128b1000, 0x128b2000, 0x128b3000, 0x128b4000, 0x128b5000, 0x128b7000,
+ };
