@@ -1,0 +1,91 @@
+--- a/osfmk/kern/s8_mali_drv.c
++++ b/osfmk/kern/s8_mali_drv.c
+@@ -1113,6 +1113,27 @@
+ 	return on != 0;
+ }
+ 
++/*
++ * Patch 0181, boot-arg s8mali_wc=1 (default off): the buffers Mesa makes (not IOSurfaces, not heaps) are mapped into the program
++ * write-combined, so its writes never sit in the CPU cache and the sweeps around a job skip them (a memory barrier before the job
++ * drains the write buffers). gl54: ~20 such buffers, 17-24 MB, were cleaned and invalidated by kernel VA at every submit (2.2-2.8 ms of
++ * a 3-4 ms submit); Linux's Mali driver maps buffers write-combined for the same reason. Reads by the CPU are uncached (slower).
++ */
++bool s8mali_wc(void);
++bool
++s8mali_wc(void)
++{
++	static int on = -1;
++
++	if (on < 0) {
++		uint32_t v = 0;
++
++		on = PE_parse_boot_argn("s8mali_wc", &v, sizeof(v)) && v != 0;
++		P("s8mali_wc=%d: %s", on, on ? "Mesa buffers mapped write-combined, not swept" : "every listed buffer is swept around a job");
++	}
++	return on != 0;
++}
++
+ bool s8mali_syncall_requested(void);
+ bool
+ s8mali_syncall_requested(void)
+--- a/iokit/Kernel/arm/S8Mali.cpp
++++ b/iokit/Kernel/arm/S8Mali.cpp
+@@ -69,6 +69,7 @@
+ void s8mali_submit_done(uint64_t entered);
+ void s8mali_sync_account(uint64_t ticks, uint32_t buffers, uint64_t bytes, uint64_t unmapped_bytes);      /* patch 0171/0172: what syncAll cost, printed with SUBMIT16 */
+ bool s8mali_skip_unmapped(void);                /* s8_mali_drv.c: boot-arg s8mali_skipunmapped=1 (patch 0172) */
++bool s8mali_wc(void);                           /* s8_mali_drv.c: boot-arg s8mali_wc=1 (patch 0181) */
+ bool s8mali_lazy(void);                         /* s8_mali_drv.c: boot-arg s8mali_lazy=1 (patch 0166): IOSurface buffers are swept before a job only when their seed moved */
+ bool s8mali_coherent(void);                    /* s8_mali_drv.c: ACE-Lite is on (boot-arg s8mali_coh=1), so no cache sweeps around jobs (patch 0164) */
+ bool s8mali_syncall_requested(void);            /* boot-arg s8mali_syncall=1: every buffer, heap included, around every job (the way before patch 0161) */
+@@ -182,6 +183,7 @@
+ 	uint32_t seed_seen;                     /* patch 0166 (boot-arg s8mali_lazy=1): the IOSurface seed at this buffer's last sweep before a job */
+ 	bool seed_valid;
+ 	bool user_mapped;                       /* patch 0172: a program has asked to map this buffer (clientMemoryForType): only then can the CPU have dirty lines in it */
++	bool wc;                                /* patch 0181 (s8mali_wc=1): mapped write-combined into the program: never swept */
+ };
+ 
+ static IOLock * gLock;
+@@ -689,6 +691,9 @@
+ 				struct mali_buffer * b = buffer(handles[k]);
+ 
+ 				if (b != NULL && !(b->flags & PANFROST_BO_HEAP)) {
++					if (b->wc) {
++						continue;       /* patch 0181: write-combined for the program, nothing of it sits in a CPU cache */
++					}
+ 					if (b->surface == NULL && !b->user_mapped) {
+ 						/* patch 0172: no program ever mapped it: the CPU cannot have dirty lines in it (counted for the SUBMIT16 line) */
+ 						unmapped_bytes += b->backed;
+@@ -746,12 +751,18 @@
+ 				if (skip_unmapped && !everything && fBuffers[i].surface == NULL && !fBuffers[i].user_mapped) {
+ 					continue;
+ 				}
++				if (fBuffers[i].wc && !everything) {
++					continue;
++				}
+ 				s8mali_bo_sync(fBuffers[i].kva, fBuffers[i].backed);
+ 				synced++;
+ 				bytes += fBuffers[i].backed;
+ 			}
+ 		}
+ 	}
++	if (s8mali_wc()) {
++		__asm__ volatile ("dsb sy" ::: "memory");       /* patch 0181: drain the write buffers of the write-combined buffers before the job reads them */
++	}
+ 	STEP_Q("SUBMIT sync %s: %u buffers, %llu KB%s", when, synced, bytes >> 10, listed ? "" : " (all)");
+ 	s8mali_sync_account(s8mali_now() - sync_entered, synced, bytes, unmapped_bytes);
+ }
+@@ -810,7 +821,12 @@
+ 		b->memory->retain();
+ 		*memory = b->memory;
+ 		b->user_mapped = true;
+-		*options = 0;   /* the default (cacheable) mapping; SUBMIT cleans and invalidates the buffers around a job */
++		if (s8mali_wc() && b->surface == NULL && !(b->flags & PANFROST_BO_HEAP)) {
++			b->wc = true;
++			*options = kIOMapWriteCombineCache;     /* patch 0181: the program's writes bypass the cache: SUBMIT need not sweep this buffer */
++		} else {
++			*options = 0;   /* the default (cacheable) mapping; SUBMIT cleans and invalidates the buffers around a job */
++		}
+ 		ret = kIOReturnSuccess;
+ 	}
+ 	IOLockUnlock(gLock);
