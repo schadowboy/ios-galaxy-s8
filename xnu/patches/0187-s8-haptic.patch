@@ -1,0 +1,374 @@
+--- a/osfmk/kern/s8_mali_drv.c
++++ b/osfmk/kern/s8_mali_drv.c
+@@ -1419,6 +1419,7 @@
+ /* ---- boot ---- */
+ 
+ extern void S8ScalerStart(void);        /* iokit/Kernel/arm/S8Scaler.cpp: AppleM2ScalerCSCDriver / IOSurfaceAcceleratorClient (patch 0167) */
++extern void S8HapticStart(void);        /* iokit/Kernel/arm/S8Haptic.cpp: AppleHapticsSupport + the kernel's motor test (patch 0187; boot-args s8haptic_svc, s8haptic) */
+ 
+ static void
+ s8mali_drv_thread(void *arg, wait_result_t result)
+@@ -1428,6 +1429,7 @@
+ 	S8MaliStart();
+ 	S8AgxStart();
+ 	S8ScalerStart();
++	S8HapticStart();
+ 	thread_terminate_self();
+ }
+ 
+--- a/bsd/dev/a5xelte_touch.c
++++ b/bsd/dev/a5xelte_touch.c
+@@ -10,6 +10,7 @@
+ #include <kern/clock.h>
+ #include <kern/thread.h>
+ #include <kern/sched_prim.h>
++#include <kern/locks.h>
+ #include <machine/machine_routines.h>
+ #include <pexpert/pexpert.h>
+ #include <pexpert/arm64/board_config.h>
+@@ -860,8 +861,12 @@
+  */
+ int dreamlte_battery_read(unsigned *percent, unsigned *mv, int *ma,
+     int *external, int *charging, int *full);
+-int
+-dreamlte_battery_read(unsigned *percent, unsigned *mv, int *ma,
++/* Patch 0187: the battery samples and the haptic pulse use the same MAX77865 bus (hsi2c_32) from different threads: one lock. */
++static LCK_GRP_DECLARE(s8bus_grp, "s8bus");
++static LCK_MTX_DECLARE(s8bus_lock, &s8bus_grp);
++
++static int
++s8bat_sample(unsigned *percent, unsigned *mv, int *ma,
+     int *external, int *charging, int *full)
+ {
+ 	uint16_t soc, vcell, cur;
+@@ -892,6 +897,156 @@
+ 	return (*mv >= 2800 && *mv <= 4600) ? 0 : -1;
+ }
+ 
++int
++dreamlte_battery_read(unsigned *percent, unsigned *mv, int *ma,
++    int *external, int *charging, int *full)
++{
++	int rc;
++
++	lck_mtx_lock(&s8bus_lock);
++	rc = s8bat_sample(percent, mv, ma, external, charging, full);
++	lck_mtx_unlock(&s8bus_lock);
++	return rc;
++}
++
++/*
++ * Haptics (patch 0187, item #13): the vibration motor is an LRA behind the haptic block of the MAX77865 (I2C 0x66, same bus as the fuel
++ * gauge), fed by PWM timer 1 (block 0x104c0000, 20.48 kHz, the chip divides by 128 = 160 Hz drive, duty above 50% = amplitude, pin gpd0-5
++ * function 2). The sequence is the one Samsung's max77865_haptic.c uses and the one that buzzed from the loader (log loader-gl66.txt,
++ * tools/haptic/haptic.c): every register is put back afterwards. 0 = the pulse ran. The service that calls it is iokit/Kernel/arm/S8Haptic.cpp.
++ */
++#define S8HP_ADDR       0x66u
++#define S8HP_ID1        0x00u
++#define S8HP_MAINCTRL1  0x02u
++#define S8HP_MCONFIG    0x10u
++#define S8HP_BOOST1     0x4cu
++#define S8HP_BOOST2     0x4fu
++#define S8HP_PWM_PA     0x104c0000u
++#define S8HP_CMU_PA     0x10403000u     /* QCH_CON_PWM_QCH at +0x10: bit 0 ENABLE, bit 1 CLOCK_REQ */
++#define S8HP_GPD0_PA    0x104d0000u     /* CON +0, PUD +8; pin 5 = TOUT1 */
++
++static bool
++s8hp_rd(uint8_t reg, uint8_t *v)
++{
++	return s8i2c_xfer(s8bat_i2c, S8HP_ADDR, &reg, 1, v, 1) || s8i2c_xfer(s8bat_i2c, S8HP_ADDR, &reg, 1, v, 1);
++}
++
++static bool
++s8hp_wr(uint8_t reg, uint8_t val)
++{
++	uint8_t d[2] = { reg, val };
++
++	return s8i2c_xfer(s8bat_i2c, S8HP_ADDR, d, 2, NULL, 0) || s8i2c_xfer(s8bat_i2c, S8HP_ADDR, d, 2, NULL, 0);
++}
++
++static bool
++s8hp_upd(uint8_t reg, uint8_t val, uint8_t mask)
++{
++	uint8_t cur = 0;
++
++	return s8hp_rd(reg, &cur) && s8hp_wr(reg, (uint8_t)((cur & ~mask) | (val & mask)));
++}
++
++int s8_haptic_pulse(unsigned ms, unsigned strength);
++int
++s8_haptic_pulse(unsigned ms, unsigned strength)
++{
++	static vm_offset_t pwm, cmu, gpd;
++	uint8_t t = 0, o_main = 0, o_mcfg = 0, o_b1 = 0, o_b2 = 0;
++	uint32_t o_qch, o_tcon, o_tcfg0, o_tcfg1, o_gcon, o_gpud, tcnt, tduty, tcmp, duty_ns, tcon;
++	int rc = -1;
++
++	if (ms == 0) {
++		ms = 150;
++	}
++	if (ms > 600) {
++		ms = 600;
++	}
++	if (strength > 10000) {
++		strength = 10000;
++	}
++	lck_mtx_lock(&s8bus_lock);
++	if (!s8bat_i2c) {
++		s8bat_i2c = ml_io_map(S8BAT_HSI2C_PA, 0x1000);
++		if (s8bat_i2c) {
++			s8i2c_reset(s8bat_i2c);
++		}
++	}
++	if (!pwm) {
++		pwm = ml_io_map(S8HP_PWM_PA, 0x1000);
++	}
++	if (!cmu) {
++		cmu = ml_io_map(S8HP_CMU_PA, 0x1000);
++	}
++	if (!gpd) {
++		gpd = ml_io_map(S8HP_GPD0_PA, 0x1000);
++	}
++	if (!s8bat_i2c || !pwm || !cmu || !gpd) {
++		printf("S8HAPTIC: register mapping failed\n");
++		goto out;
++	}
++	if (!s8hp_rd(S8HP_ID1, &t) || t != 0x65) {
++		printf("S8HAPTIC: the MAX77865 (0x66) did not answer (id 0x%x)\n", t);
++		goto out;
++	}
++	if (!s8hp_rd(S8HP_MAINCTRL1, &o_main) || !s8hp_rd(S8HP_MCONFIG, &o_mcfg) || !s8hp_rd(S8HP_BOOST1, &o_b1) ||
++	    !s8hp_rd(S8HP_BOOST2, &o_b2)) {
++		printf("S8HAPTIC: could not read the chip's registers\n");
++		goto out;
++	}
++	(void)s8hp_upd(S8HP_MAINCTRL1, 0x80, 0x80);     /* BIASEN */
++	(void)s8hp_upd(S8HP_MCONFIG, 0x00, 0x40);       /* MEN = 0 */
++	(void)s8hp_upd(S8HP_MCONFIG, 0x80, 0x80);       /* LRA */
++	(void)s8hp_upd(S8HP_MCONFIG, 0x02, 0x03);       /* PDIV = 128 */
++	(void)s8hp_upd(S8HP_BOOST1, 0x00, 0x03);        /* BSTOUT = 0 */
++	(void)s8hp_upd(S8HP_BOOST2, 0x08, 0x08);        /* FORCE_EN: the motor boost */
++	delay(6000);
++	o_qch = a5touch_read(cmu, 0x10);
++	a5touch_write(cmu, 0x10, (o_qch & ~0x1u) | 0x2u);
++	o_tcon = a5touch_read(pwm, 0x08);
++	o_tcfg0 = a5touch_read(pwm, 0x00);
++	o_tcfg1 = a5touch_read(pwm, 0x04);
++	a5touch_write(pwm, 0x00, o_tcfg0 & ~0xffu);     /* prescaler /1, timer 1 mux /1 */
++	a5touch_write(pwm, 0x04, o_tcfg1 & ~0xf0u);
++	o_gcon = a5touch_read(gpd, 0x00);
++	o_gpud = a5touch_read(gpd, 0x08);
++	a5touch_write(gpd, 0x08, (o_gpud & ~(3u << 10)) | (1u << 10));
++	a5touch_write(gpd, 0x00, (o_gcon & ~(0xfu << 20)) | (2u << 20));
++	/* 26 MHz timer input: period 48828 ns = 1269 counts; duty 50% + (65% - 50%) * strength, as Samsung's alert waveform (31738 ns) */
++	tcnt = 1269;
++	duty_ns = 24414 + (uint32_t)(((uint64_t)(31738 - 24414) * strength) / 10000);
++	tduty = (uint32_t)(((uint64_t)tcnt * duty_ns + 24414) / 48828);
++	tcmp = tcnt - tduty;
++	if (tcmp == tcnt) {
++		tcmp--;
++	}
++	a5touch_write(pwm, 0x18, tcnt - 1);
++	a5touch_write(pwm, 0x1c, tcmp - 1);
++	tcon = (a5touch_read(pwm, 0x08) & ~0xf00u) | 0x400u;    /* INVERT, as the driver's pwm init */
++	a5touch_write(pwm, 0x08, tcon | 0x200u);                /* manual update */
++	a5touch_write(pwm, 0x08, tcon | 0x800u | 0x100u);       /* reload + start */
++	if (s8hp_upd(S8HP_MCONFIG, 0x40, 0x40)) {               /* MEN = 1: the motor runs */
++		s8ts_wait(ms);
++		rc = 0;
++	}
++	(void)s8hp_upd(S8HP_MCONFIG, 0x00, 0x40);               /* motor off first, then put everything back */
++	a5touch_write(pwm, 0x18, 0);
++	a5touch_write(pwm, 0x1c, 0);
++	a5touch_write(pwm, 0x08, (a5touch_read(pwm, 0x08) & ~0xf00u) | (o_tcon & 0xf00u & ~0x900u));
++	a5touch_write(pwm, 0x00, o_tcfg0);
++	a5touch_write(pwm, 0x04, o_tcfg1);
++	a5touch_write(gpd, 0x00, o_gcon);
++	a5touch_write(gpd, 0x08, o_gpud);
++	(void)s8hp_wr(S8HP_MCONFIG, (uint8_t)(o_mcfg & ~0x40));
++	(void)s8hp_wr(S8HP_MAINCTRL1, o_main);
++	(void)s8hp_wr(S8HP_BOOST2, o_b2);
++	(void)s8hp_wr(S8HP_BOOST1, o_b1);
++	a5touch_write(cmu, 0x10, o_qch);
++out:
++	lck_mtx_unlock(&s8bus_lock);
++	return rc;
++}
++
+ static void
+ dreamlte_touch_start(void)
+ {
+--- /dev/null
++++ b/iokit/Kernel/arm/S8Haptic.cpp
+@@ -0,0 +1,161 @@
++/*
++ * Taptic stand-in for the Galaxy S8 (item #13): AppleHapticsSupport + AppleHapticsSupportUserClient.
++ *
++ * The S8's vibration motor is an LRA behind the MAX77865 (I2C 0x66 on hsi2c_32) driven by PWM timer 1; the pulse itself is
++ * s8_haptic_pulse() in bsd/dev/a5xelte_touch.c (the sequence proven from the loader, log loader-gl66.txt: "Buzzed").
++ *
++ * What iOS asks for (tools/gpu-isa/analysis/ios-hw-map.md, "Haptics"): the IOKit names AppleHapticsSupport, AppleHapticsSupportUserClient,
++ * AppleActuatorDeviceUserClient, AppleSPUHapticsManagerDriver, AppleHapticsSupportArcEEPROM; backboardd holds the entitlement
++ * com.apple.private.aea.haptics.user-access. Which of them the Taptic path really opens and with which selectors is NOT known yet, so this
++ * first version only publishes AppleHapticsSupport and LOGS every call of its user client (process, selector, scalars, structure sizes);
++ * it answers success with zero outputs. The log decides what to implement.
++ *
++ * Boot-args (all default off):
++ *   s8haptic_svc=1   publish the service (an iOS process that opens it may misbehave on zero answers: test only)
++ *   s8haptic=<ms>    one full-strength pulse of <ms> milliseconds (max 600) when the service thread starts: proves the kernel path
++ *
++ * Started by S8HapticStart() from s8mali_drv_thread (osfmk/kern/s8_mali_drv.c), like S8ScalerStart().
++ */
++#if defined(ARM64_BOARD_CONFIG_A5XELTE)
++
++#include <IOKit/IOLib.h>
++#include <IOKit/IOKitKeys.h>
++#include <IOKit/IOPlatformExpert.h>
++#include <IOKit/IOService.h>
++#include <IOKit/IOUserClient.h>
++#include <pexpert/pexpert.h>
++
++extern "C" int proc_selfpid(void);
++extern "C" void proc_selfname(char * buf, int size);
++extern "C" int s8_haptic_pulse(unsigned ms, unsigned strength);        /* bsd/dev/a5xelte_touch.c */
++
++#define S8HP "S8HAPTIC: "
++
++class AppleHapticsSupport : public IOService
++{
++	OSDeclareDefaultStructors(AppleHapticsSupport);
++
++public:
++	virtual bool start(IOService * provider) APPLE_KEXT_OVERRIDE;
++};
++
++OSDefineMetaClassAndStructors(AppleHapticsSupport, IOService);
++
++bool
++AppleHapticsSupport::start(IOService * provider)
++{
++	if (!IOService::start(provider)) {
++		return false;
++	}
++	setProperty(kIOUserClientClassKey, "AppleHapticsSupportUserClient");
++	setProperty("IOClass", "AppleHapticsSupport");
++	setName("AppleHapticsSupport");
++	registerService();
++	return true;
++}
++
++class AppleHapticsSupportUserClient : public IOUserClient
++{
++	OSDeclareDefaultStructors(AppleHapticsSupportUserClient);
++
++	task_t fTask;
++	uint32_t fCalls;
++
++public:
++	virtual bool initWithTask(task_t owningTask, void * securityID, UInt32 type, OSDictionary * properties) APPLE_KEXT_OVERRIDE;
++	virtual IOReturn clientClose(void) APPLE_KEXT_OVERRIDE;
++	virtual IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments * args,
++	    IOExternalMethodDispatch * dispatch, OSObject * target, void * reference) APPLE_KEXT_OVERRIDE;
++};
++
++OSDefineMetaClassAndStructors(AppleHapticsSupportUserClient, IOUserClient);
++
++bool
++AppleHapticsSupportUserClient::initWithTask(task_t owningTask, void * securityID, UInt32 type, OSDictionary * properties)
++{
++	char name[32] = "?";
++
++	if (!IOUserClient::initWithTask(owningTask, securityID, type, properties)) {
++		return false;
++	}
++	fTask = owningTask;
++	fCalls = 0;
++	proc_selfname(name, sizeof(name));
++	IOLog(S8HP "user client opened, type %u by %s[%d]\n", (unsigned)type, name, proc_selfpid());
++	return true;
++}
++
++IOReturn
++AppleHapticsSupportUserClient::clientClose(void)
++{
++	terminate();
++	return kIOReturnSuccess;
++}
++
++IOReturn
++AppleHapticsSupportUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments * args,
++    __unused IOExternalMethodDispatch * dispatch, __unused OSObject * target, __unused void * reference)
++{
++	if (fCalls++ < 64) {
++		char name[32] = "?";
++
++		proc_selfname(name, sizeof(name));
++		IOLog(S8HP "%s[%d] selector %u: scalars in %u (0x%llx 0x%llx 0x%llx) out %u, structure in %u out %u\n", name, proc_selfpid(), selector,
++		    args->scalarInputCount, args->scalarInputCount > 0 ? args->scalarInput[0] : 0ULL,
++		    args->scalarInputCount > 1 ? args->scalarInput[1] : 0ULL, args->scalarInputCount > 2 ? args->scalarInput[2] : 0ULL,
++		    args->scalarOutputCount, args->structureInputSize, args->structureOutputSize);
++	}
++	for (uint32_t i = 0; i < args->scalarOutputCount; i++) {
++		args->scalarOutput[i] = 0;
++	}
++	if (args->structureOutput != NULL && args->structureOutputSize != 0) {
++		bzero(args->structureOutput, args->structureOutputSize);
++	}
++	return kIOReturnSuccess;
++}
++
++extern "C" void S8HapticStart(void);
++
++extern "C" void
++S8HapticStart(void)
++{
++	uint32_t svc = 0, ms = 0;
++
++	(void)PE_parse_boot_argn("s8haptic_svc", &svc, sizeof(svc));
++	(void)PE_parse_boot_argn("s8haptic", &ms, sizeof(ms));
++	if (ms != 0) {
++		IOSleep(5000);  /* well after the early boot, so the battery thread and the loader's own use of the bus are out of the way */
++		IOLog(S8HP "boot test: %u ms pulse, rc=%d\n", (unsigned)ms, s8_haptic_pulse(ms, 10000));
++	}
++	if (svc != 0) {
++		IOService * provider = NULL;
++		AppleHapticsSupport * drv;
++
++		for (int i = 0; i < 600 && (provider = IOService::getPlatform()) == NULL; i++) {
++			IOSleep(100);
++		}
++		drv = OSTypeAlloc(AppleHapticsSupport);
++		if (drv == NULL || provider == NULL || !drv->init() || !drv->attach(provider)) {
++			OSSafeReleaseNULL(drv);
++			IOLog(S8HP "cannot create the service\n");
++			return;
++		}
++		if (!drv->start(provider)) {
++			drv->detach(provider);
++			IOLog(S8HP "the service did not start\n");
++		} else {
++			IOLog(S8HP "service AppleHapticsSupport registered\n");
++		}
++		drv->release();
++	}
++}
++
++#else /* !ARM64_BOARD_CONFIG_A5XELTE */
++
++extern "C" void S8HapticStart(void);
++extern "C" void
++S8HapticStart(void)
++{
++}
++
++#endif
+--- a/iokit/conf/files.arm64
++++ b/iokit/conf/files.arm64
+@@ -19,6 +19,7 @@
+ iokit/Kernel/arm/S8Mali.cpp                                      optional iokitcpp
+ iokit/Kernel/arm/S8Rtc.cpp                                       optional iokitcpp
+ iokit/Kernel/arm/S8Scaler.cpp                                    optional iokitcpp
++iokit/Kernel/arm/S8Haptic.cpp                                    optional iokitcpp
+ iokit/Kernel/arm/hid/SweetHID.cpp                                optional iokitcpp
+ iokit/Kernel/arm/hid/IOHIDEvent.cpp                              optional iokitcpp
+ iokit/Kernel/arm/hid/IOHIDEventServiceQueue.cpp                  optional iokitcpp
