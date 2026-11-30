@@ -19,7 +19,7 @@ cat <<'EOF'
 #include <stdint.h>
 
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
-extern int s8wifi_run(void);
+extern int s8wifi_run(int mode);
 extern uint64_t mach_absolute_time(void);
 extern void delay(int usec);
 #define W2_KERNEL_TIME 1
@@ -27,9 +27,15 @@ extern void delay(int usec);
 static uintptr_t s8wk_va(uintptr_t pa);
 #define W2_VA(a) s8wk_va(a)
 #define W2_BC(s) printf("S8WIFI: [bc] %s\n", s)
+/* the CLM blob (proprietary, never in git) is left by the loader at 0x8c020000: u32 length, then the bytes */
+#define W3_CLM_PROVIDED 1
+static const uint8_t *s8wk_clm, *s8wk_clm_end;
+#define wifi_clm s8wk_clm
+#define wifi_clm_end s8wk_clm_end
 
 EOF
 sed -e '/^#include <stdint.h>$/d' "$W/tools/wifi-w2/wifi_w2.c"
+sed -e '/^#include <stdint.h>$/d' "$W/tools/wifi-w2/wifi_w3.c"
 cat <<'EOF'
 
 /* ---- kernel glue (generated) ---- */
@@ -77,8 +83,11 @@ s8wk_flush(void)
 {
 }
 
+#define S8WK_CLM_PA 0x8c020000UL        /* the loader's copy of fw/wifi_clm.bin: u32 length, then the bytes (shim/dreamlte/loader.c) */
+
+/* mode 2: MAC + version (W2). mode 3: also CLM, country, radio up and scan (W3). */
 int
-s8wifi_run(void)
+s8wifi_run(int mode)
 {
 	if (s8wk_tcm == 0) {
 		s8wk_elbi = ml_io_map(W2_ELBI, 0x1000);
@@ -91,7 +100,22 @@ s8wifi_run(void)
 		printf("S8WIFI: mapping failed\n");
 		return -1;
 	}
+	if (mode >= 3) {
+		vm_offset_t c = ml_io_map(S8WK_CLM_PA, 0x8000);
+		uint32_t len = c ? *(volatile uint32_t *)c : 0;
+
+		if (c == 0 || len == 0 || len > 0x7ff0) {
+			printf("S8WIFI: no CLM blob at %#lx (length %u): the loader did not leave it (needs wifiprobe>=8)\n", (unsigned long)S8WK_CLM_PA, len);
+			return -2;
+		}
+		s8wk_clm = (const uint8_t *)(c + 4);
+		s8wk_clm_end = s8wk_clm + len;
+		printf("S8WIFI: CLM blob %u bytes from the loader's copy\n", len);
+	}
 	wifi_w2(s8wk_kv, s8wk_out, s8wk_flush);
+	if (mode >= 3 && w2_ready) {
+		wifi_w3(s8wk_kv, s8wk_out, s8wk_flush);
+	}
 	return 0;
 }
 EOF

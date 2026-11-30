@@ -561,6 +561,21 @@ uint64_t dl_main(uintptr_t dtb, uint64_t el, uint64_t sctlr)
 		else if (wp >= 3) {
 			extern void wifi_link(void (*)(const char *, uint64_t), void (*)(const char *), void (*)(void), unsigned);
 			wifi_link(kv, out, gpu0_flush, (unsigned)wp);
+			if (wp >= 8) {
+				/* The kernel's Wi-Fi stage 3 (boot-arg s8wifi=3) needs the CLM blob, which is proprietary and cannot be in the git-built kernel:
+				 * leave a copy right after the loader's DMA region: u32 length at 0x8c020000, the bytes behind it. */
+				extern const unsigned char wifi_clm[], wifi_clm_end[];
+				volatile unsigned char *dst = (volatile unsigned char *)0x8c020000UL;
+				unsigned long n = (unsigned long)(wifi_clm_end - wifi_clm);
+
+				dst[0] = (unsigned char)n;
+				dst[1] = (unsigned char)(n >> 8);
+				dst[2] = (unsigned char)(n >> 16);
+				dst[3] = (unsigned char)(n >> 24);
+				for (unsigned long i = 0; i < n; i++)
+					dst[4 + i] = wifi_clm[i];
+				kv("wifi: CLM blob left for the kernel at 0x8c020000, bytes", n);
+			}
 			if (wp == 9 || wp == 10 || wp == 11) {	/* W2a (tools/wifi-w2/W2-PLAN.md): stage 8 above left the firmware running; MSGBUF: MAC + version */
 				extern void wifi_w2(void (*)(const char *, uint64_t), void (*)(const char *), void (*)(void));
 				extern void wifi_w3(void (*)(const char *, uint64_t), void (*)(const char *), void (*)(void));

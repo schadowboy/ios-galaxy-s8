@@ -83,7 +83,7 @@ static void w3_x2(struct w3_ln *l, uint8_t v)
 	w3_s(l, c);
 }
 
-static uint8_t w3_b(uintptr_t a) { return *(volatile uint8_t *)a; }
+static uint8_t w3_b(uintptr_t a) { return *(volatile uint8_t *)W2_VA(a); }
 static uint32_t w3_u16(uintptr_t a) { return w3_b(a) | (uint32_t)w3_b(a + 1) << 8; }
 static uint32_t w3_u32(uintptr_t a) { return w3_u16(a) | w3_u16(a + 2) << 16; }
 
@@ -183,7 +183,9 @@ static int w3_setvar(const char *name, const uint8_t *data, uint32_t dlen, struc
 }
 
 /* ---- W3b: CLM blob download (bcmdhd dhd_common.c dhd_download_blob / dhd_download_2_dongle / dhd_apply_default_clm) ---- */
+#ifndef W3_CLM_PROVIDED	/* the kernel build (mk-kernel.sh) defines wifi_clm/wifi_clm_end itself: the loader leaves the blob at 0x8c020000 */
 extern const uint8_t wifi_clm[], wifi_clm_end[];	/* shim/dreamlte/wifi_fw.S, fw/wifi_clm.bin (staged by tools/wifi-w2/wifi-clm-stage.sh) */
+#endif
 
 #define W3_CLM_CHUNK		1408u	/* dhd_common.c MAX_CHUNK_LEN */
 #define W3_DLOAD_VER_SHIFT	12	/* wl_dload_data.flag = (DLOAD_HANDLER_VER = 1) << 12 | flags */
