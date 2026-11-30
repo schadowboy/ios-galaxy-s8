@@ -561,12 +561,15 @@ uint64_t dl_main(uintptr_t dtb, uint64_t el, uint64_t sctlr)
 		else if (wp >= 3) {
 			extern void wifi_link(void (*)(const char *, uint64_t), void (*)(const char *), void (*)(void), unsigned);
 			wifi_link(kv, out, gpu0_flush, (unsigned)wp);
-			if (wp == 9 || wp == 10) {	/* W2a (tools/wifi-w2/W2-PLAN.md): stage 8 above left the firmware running; MSGBUF: MAC + version */
+			if (wp == 9 || wp == 10 || wp == 11) {	/* W2a (tools/wifi-w2/W2-PLAN.md): stage 8 above left the firmware running; MSGBUF: MAC + version */
 				extern void wifi_w2(void (*)(const char *, uint64_t), void (*)(const char *), void (*)(void));
 				extern void wifi_w3(void (*)(const char *, uint64_t), void (*)(const char *), void (*)(void));
+				extern void wifi_w4(void (*)(const char *, uint64_t), void (*)(const char *), void (*)(void), const char *);
 				wifi_w2(kv, out, gpu0_flush);
-				if (wp == 10)	/* W3a (tools/wifi-w2/W3-PLAN.md): radio up + scan */
+				if (wp >= 10)	/* W3a (tools/wifi-w2/W3-PLAN.md): radio up + scan */
 					wifi_w3(kv, out, gpu0_flush);
+				if (wp == 11)	/* W4 (tools/wifi-w2/PROGRESS-W4.md): WPA2-PSK join with wifissid=/wifipsk= from the boot line */
+					wifi_w4(kv, out, gpu0_flush, (const char *)p->cmdline);
 			}
 		}
 	}
