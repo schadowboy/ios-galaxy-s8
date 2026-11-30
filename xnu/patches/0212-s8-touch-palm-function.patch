@@ -1,0 +1,16 @@
+--- a/bsd/dev/a5xelte_touch.c
++++ b/bsd/dev/a5xelte_touch.c
+@@ -1119,7 +1119,12 @@
+ 	if (s8ts_cmd_read(0x52, b, 3)) {                       /* DEVICE_ID */
+ 		printf("S8 TOUCH: S6SY761 id %02x%02x%02x\n", b[0], b[1], b[2]);
+ 	}
+-	uint8_t func[3] = {0x30, 0x01, 0x00};                  /* TOUCH_FUNCTION = touch */
++	/*
++	 * TOUCH_FUNCTION: bit 0 touch, bit 5 palm, bit 6 wet (sec_ts.h SEC_TS_DEFAULT_ENABLE_BIT_SETFUNC = 0x61, what Samsung's driver writes).
++	 * Patch 0212: v2 (s8touch2) writes all three. With only bit 0 (gl67 trace) the controller never reported a palm (0 rejected contacts)
++	 * and never more than 2 fingers at once in the 3- and 5-finger steps of the routine.
++	 */
++	uint8_t func[3] = {0x30, (uint8_t)(s8ts_v2 ? 0x61 : 0x01), 0x00};
+ 	uint8_t sense = 0x10;                                   /* SENSE_ON */
+ 	bool enable_ok = false;
+ 	/*
