@@ -57,3 +57,13 @@ Status: nothing built, run or flashed.
 1. mk-base.sh on iokit/conf/files, add S8Backlight.cpp (log-only) as patch 0200.
 2. Add S8Vsync timer-poll as 0201, hook into SweetFramebuffer (0153 source) as 0202.
 3. DSIM writer + reduced table only after a register dump of DSIM on the device.
+
+## 2026-11-30 results (gl67..gl73)
+- DSIM0 is at 0x12870000 (exynos8895.dtsi), NOT 0x12880000. Loader dump (logs/loader-gl72.txt, gl72): registers follow Samsung dpu/regs-dsim.h:
+  PKTHDR 0x58, PAYLOAD 0x5c, RXFIFO 0x60, FIFOCTRL 0x68 (0x1507), CONFIG 0x4c (0x48800ff), CMD_CONFIG 0x80 (0 = not in command-send mode), sizes 0x30/0x34 = 2960/3022 (bootloader left the panel at 1440x2960).
+  0x100+ mirrors 0x0+ (shadow set). The dump read 0x60 (RXFIFO, popped once, harmless).
+- Brightness stays log-only (0200): the panel needs per-level gamma/AID/ELVSS tables and a visual check; do it with the user at the phone.
+- Zero-copy flip (sweetfb_flip=1, gl69): panel showed only clock, battery, i and home bar + flashing wrong frames. Cause (reading tryFlip): the copy path blits layers ONTO the persistent panel buffer; a flip replaces the whole panel with the single surface in the swap, so a swap that only contains the full-size overlay layer shows the overlay alone. Flip can only be safe after compositing; it stays off. Shipped path = copy (26-29 swaps/s, clean).
+- Haptics: kernel pulse buzzes (user confirmed, gl69); AppleHapticsSupport registers (gl71, s8haptic_svc=1) but no iOS process opened it with no input; needs a run with touch/long-press.
+- Touch: 0212 (TOUCH_FUNCTION 0x61) did not change the max (2 fingers, no palm); 0213 raw dump (s8touch2=2) built but not yet exercised by the user; gl73 uses s8touch2=1 (no trace).
+- Clean image on the phone: gl73 (kernel v213, s8touch2=1, s8haptic_svc=1, copy path, no boot buzz).
