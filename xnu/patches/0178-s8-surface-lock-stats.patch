@@ -1,0 +1,23 @@
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -1373,6 +1373,10 @@
+ 	if (s == NULL) {
+ 		return kIOReturnNotFound;
+ 	}
++	if (s->allocSize >= (4u << 20)) {
++		/* patch 0178: lock/unlock traffic on big surfaces, counted as S8CALLS "IOSurface sel 0xf0..0xf3" at 1 us per call: f0 unlock for writing (bumps the seed), f1 unlock read-only, f2 lock for writing, f3 lock read-only */
++		s8_callstat(0, ((uintptr_t)options & kIOSurfaceLockReadOnly) ? 0xf3 : 0xf2, 24);
++	}
+ 	IOReturn ret = sweet_surface_seed_out(s, seedOut, false);
+ 	s->release();
+ 	return ret;
+@@ -1386,6 +1390,9 @@
+ 	if (s == NULL) {
+ 		return kIOReturnNotFound;
+ 	}
++	if (s->allocSize >= (4u << 20)) {
++		s8_callstat(0, ((uintptr_t)options & kIOSurfaceLockReadOnly) ? 0xf1 : 0xf0, 24);
++	}
+ 	IOReturn ret = sweet_surface_seed_out(s, seedOut,
+ 	    !((uintptr_t)options & kIOSurfaceLockReadOnly));
+ 	s->release();
