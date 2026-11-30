@@ -570,6 +570,22 @@ uint64_t dl_main(uintptr_t dtb, uint64_t el, uint64_t sctlr)
 			}
 		}
 	}
+	/* btprobe=N: BCM4361 Bluetooth stage-0 probe (tools/bt-probe/bt_probe.c, report tools/gpu-isa/analysis/hw-19-bluetooth.md; default off) */
+	{
+		extern int bt_probe(void (*)(const char *, uint64_t), void (*)(const char *), void (*)(void), unsigned);
+		for (int i = 0; i + 8 < BOOT_LINE_LENGTH && p->cmdline[i]; i++) {
+			const char *k = "btprobe=";
+			int m = 0;
+			while (k[m] && p->cmdline[i + m] == k[m])
+				m++;
+			if (k[m] || (i && p->cmdline[i - 1] != ' '))
+				continue;
+			char d = p->cmdline[i + 8];
+			if (d >= '1' && d <= '2')	/* stages 1 and 2 only: 3 and 4 need the firmware blob (bt_fw.S) */
+				(void)bt_probe(kv, out, gpu0_flush, (unsigned)(d - '0'));
+			break;
+		}
+	}
 	/* gpuprobe=1: Stage 0 GPU identity probe (default off, no behaviour change) */
 	{
 		int gp = 0;
