@@ -23,6 +23,7 @@
 #include "mngs_clk.h"
 #include "acpm.h"
 #include "gpu0.h"
+#include "lz4dec.h"
 
 #define UFS_PROBE_DMA		0x8f0000000UL	/* high bank, outside XNU's window */
 
@@ -360,13 +361,32 @@ uint64_t dl_main(uintptr_t dtb, uint64_t el, uint64_t sctlr)
 
 	for (uint64_t i = 0; i < nsegs; i++) {
 		const volatile struct payload_seg *s = &p->segs[i];
-		if (s->vmaddr < p->virt_base || s->file_size > s->vmsize ||
-		    s->file_off > length || s->file_size > length - s->file_off ||
+		/* bit 63 of file_size: the segment is stored as [u64 raw size][LZ4 block] (tools/mkpayload.py --lz4, shim/dreamlte/lz4dec.h):
+		 * the payload window is 16 MiB (device tree behind it), packed kernels leave room for more drivers */
+		uint64_t fsz = s->file_size & ~(1ULL << 63);
+		int packed = (s->file_size >> 63) != 0;
+		if (s->vmaddr < p->virt_base || (!packed && fsz > s->vmsize) ||
+		    s->file_off > length || fsz > length - s->file_off ||
 		    s->vmsize > p->mem_size || s->vmaddr - p->virt_base > p->mem_size - s->vmsize)
 			return fail("bad segment");
 		uintptr_t dst = p->phys_base + (s->vmaddr - p->virt_base);
-		copy(dst, rd_start + s->file_off, s->file_size);
-		zero(dst + s->file_size, s->vmsize - s->file_size);
+		if (packed) {
+			const uint8_t *blob = (const uint8_t *)(rd_start + s->file_off);
+			uint64_t raw = 0;
+
+			if (fsz < 9)
+				return fail("bad packed segment");
+			for (int b = 7; b >= 0; b--)
+				raw = (raw << 8) | blob[b];
+			if (raw > s->vmsize)
+				return fail("packed segment larger than its memory");
+			if (lz4_block_decode((uint8_t *)dst, raw, blob + 8, fsz - 8) != (long)raw)
+				return fail("LZ4 decode of a kernel segment failed");
+			zero(dst + raw, s->vmsize - raw);
+		} else {
+			copy(dst, rd_start + s->file_off, fsz);
+			zero(dst + fsz, s->vmsize - fsz);
+		}
 		clean(dst, dst + s->vmsize);
 		out("seg ");
 		hex(i);

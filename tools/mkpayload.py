@@ -140,7 +140,18 @@ def adt_dram(adt_blob):
             struct.unpack('<Q', chosen.prop('dram-size'))[0])
 
 
-def build(kernel_path, adt_path, cmdline, ramdisk_path=None):
+SEG_LZ4 = 1 << 63	# bit 63 of a segment's file_size: stored as [u64 raw size][LZ4 block] (shim/dreamlte/lz4dec.h); low bits = stored size
+
+
+def lz4_pack(data):
+    """[u64 raw size][raw LZ4 block] or None when it does not get smaller. The loader unpacks it (the 16 MiB payload window is the limit)."""
+    import lz4.block
+    comp = lz4.block.compress(data, mode='high_compression', compression=12, store_size=False)
+    blob = struct.pack('<Q', len(data)) + comp
+    return blob if len(blob) < len(data) else None
+
+
+def build(kernel_path, adt_path, cmdline, ramdisk_path=None, lz4=False):
     buf = bytearray(open(kernel_path, 'rb').read())
     m = parse_macho(buf)
     nfix = apply_chained_fixups(buf, m)
@@ -156,7 +167,13 @@ def build(kernel_path, adt_path, cmdline, ramdisk_path=None):
     adt_blob = open(adt_path, 'rb').read()
     # The ADT decides where the kernel's RAM is (mkadt.py --highmem).
     PHYS_BASE, MEM_SIZE = adt_dram(adt_blob)
-    pieces = [(s['vmaddr'], s['vmsize'], buf[s['fileoff']:s['fileoff'] + s['filesize']]) for s in segs]
+    pieces = [(s['vmaddr'], s['vmsize'], buf[s['fileoff']:s['fileoff'] + s['filesize']], False) for s in segs]
+    if lz4:	# kernel segments only (not the ramdisk below): the loader unpacks them into XNU RAM
+        packed = []
+        for vmaddr, vmsize, data, _ in pieces:
+            blob = lz4_pack(bytes(data)) if len(data) >= 0x10000 else None
+            packed.append((vmaddr, vmsize, blob, True) if blob else (vmaddr, vmsize, data, False))
+        pieces = packed
     ramdisk = None
     if ramdisk_path:
         image = open(ramdisk_path, 'rb').read()
@@ -164,18 +181,18 @@ def build(kernel_path, adt_path, cmdline, ramdisk_path=None):
         rd_va = kernel_end
         kernel_end = rd_va + rd_size
         rd_pa = rd_va - virt_base + PHYS_BASE
-        pieces.append((rd_va, rd_size, image))
+        pieces.append((rd_va, rd_size, image, False))
         adt_blob = add_ramdisk_to_adt(adt_blob, rd_pa, rd_size)
         ramdisk = (hex(rd_pa), hex(rd_size))
 
     hdr_size = SEG_TABLE + 32 * len(pieces)
     out = bytearray(hdr_size)
     seg_table = []
-    for vmaddr, vmsize, data in pieces:
+    for vmaddr, vmsize, data, packed in pieces:
         off = len(out)
         out += data
         out += b'\0' * (-len(out) & 0xf)
-        seg_table.append((vmaddr, vmsize, off, len(data)))
+        seg_table.append((vmaddr, vmsize, off, len(data) | (SEG_LZ4 if packed else 0)))
     adt_off = len(out)
     out += adt_blob
     out += b'\0' * (-len(out) & 0xf)
@@ -198,8 +215,9 @@ if __name__ == '__main__':
     ap.add_argument('kernel'); ap.add_argument('adt'); ap.add_argument('out')
     ap.add_argument('--cmdline', default='debug=0xc serial=3 cpus=1 keepsyms=1')
     ap.add_argument('--ramdisk', help='root image for md0 (boot with rd=md0)')
+    ap.add_argument('--lz4', action='store_true', help='LZ4-pack the kernel segments (needs the dreamlte loader with lz4dec.h)')
     a = ap.parse_args()
-    blob, info = build(a.kernel, a.adt, a.cmdline, a.ramdisk)
+    blob, info = build(a.kernel, a.adt, a.cmdline, a.ramdisk, a.lz4)
     open(a.out, 'wb').write(blob)
     for k, v in info.items():
         if k != 'segs':

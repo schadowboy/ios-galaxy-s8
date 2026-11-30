@@ -1,0 +1,24 @@
+--- a/bsd/dev/s8_wifi.c
++++ b/bsd/dev/s8_wifi.c
+@@ -1829,6 +1829,7 @@
+ }
+ 
+ #define S8WK_CLM_PA 0x8c020000UL        /* the loader's copy of fw/wifi_clm.bin: u32 length, then the bytes (shim/dreamlte/loader.c) */
++static uint8_t s8wk_clm_buf[0x8000];    /* BSS: costs no payload space */
+ 
+ /* mode 2: MAC + version (W2). mode 3: also CLM, country, radio up and scan (W3). */
+ int
+@@ -1853,7 +1854,12 @@
+ 			printf("S8WIFI: no CLM blob at %#lx (length %u): the loader did not leave it (needs wifiprobe>=8)\n", (unsigned long)S8WK_CLM_PA, len);
+ 			return -2;
+ 		}
+-		s8wk_clm = (const uint8_t *)(c + 4);
++		/* Copy into ordinary kernel memory byte by byte: the code reads the blob at arbitrary offsets, and the kernel's compiler may merge
++		 * those byte reads into wide loads, which fault on device memory (gl86: "Unaligned kernel data abort" in W3). */
++		for (uint32_t i = 0; i < len; i++) {
++			s8wk_clm_buf[i] = *(volatile uint8_t *)(c + 4 + i);
++		}
++		s8wk_clm = s8wk_clm_buf;
+ 		s8wk_clm_end = s8wk_clm + len;
+ 		printf("S8WIFI: CLM blob %u bytes from the loader's copy\n", len);
+ 	}
