@@ -1,0 +1,114 @@
+--- a/iokit/Kernel/arm/S8Haptic.cpp
++++ b/iokit/Kernel/arm/S8Haptic.cpp
+@@ -25,6 +25,12 @@
+ #include <IOKit/IOUserClient.h>
+ #include <pexpert/pexpert.h>
+ 
++#include <kern/clock.h>
++#include <sys/proc.h>
++
++extern "C" kern_return_t kernel_thread_start(thread_continue_t continuation, void *parameter, thread_t *new_thread);
++extern "C" void thread_deallocate(thread_t thread);
++extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+ extern "C" int proc_selfpid(void);
+ extern "C" void proc_selfname(char * buf, int size);
+ extern "C" int s8_haptic_pulse(unsigned ms, unsigned strength);        /* bsd/dev/a5xelte_touch.c */
+@@ -114,15 +120,97 @@
+ 	return kIOReturnSuccess;
+ }
+ 
++/*
++ * Patch 0215, boot-arg s8bltest=1 (default off): the backlight path (item #10) through the panel's own DSI command path.
++ * DSIM0 is at 0x12870000 (loader dump, logs/loader-gl72.txt); packet registers per Samsung dpu/regs-dsim.h: PKTHDR 0x58, PAYLOAD 0x5c,
++ * FIFOCTRL 0x68 (bit 10 = header FIFO empty). The panel S6E3HA6 has no DCS brightness command: Samsung's sequence (panel dream2 cmdtbl) is
++ * key 0xF0 5A 5A, gamma 0xCA, AOR 0xB1, ELVSS 0xB5, ..., gamma update 0xF7 03, key 0xF0 A5 A5. Without the per-level gamma tables this
++ * test only changes AOR (0xB1: the panel's aperture/duty ratio, larger value = darker) and leaves the gamma the boot loader set.
++ * 60 s after the start it shows three steps, 6 s each: AOR 0x0800, 0x0400, then 0x000C (Samsung's default), logging each (S8BL:).
++ * Everything the panel was set to is gone at the next reboot (the boot loader sets it up again).
++ */
++#define S8BL "S8BL: "
++#define S8DSIM_PA 0x12870000UL
++static vm_offset_t s8dsim;
++
++static bool
++s8dsim_wait_empty(void)
++{
++	for (int i = 0; i < 3000; i++) {
++		if (*(volatile uint32_t *)(s8dsim + 0x68) & (1u << 10)) {
++			return true;
++		}
++		IODelay(10);
++	}
++	return false;
++}
++
++/* size 2: DCS short write with one parameter; size >= 3: DCS long write. */
++static bool
++s8dsim_write(const uint8_t * cmd, unsigned size)
++{
++	volatile uint32_t * r = (volatile uint32_t *)s8dsim;
++
++	if (!s8dsim_wait_empty()) {
++		return false;
++	}
++	if (size == 2) {
++		r[0x58 / 4] = 0x15u | ((uint32_t)cmd[0] << 8) | ((uint32_t)cmd[1] << 16);
++	} else {
++		for (unsigned i = 0; i < size; i += 4) {
++			uint32_t w = 0;
++			memcpy(&w, cmd + i, size - i < 4 ? size - i : 4);
++			r[0x5c / 4] = w;
++		}
++		r[0x58 / 4] = 0x39u | ((uint32_t)(size & 0xff) << 8) | ((uint32_t)((size >> 8) & 0xff) << 16);
++	}
++	__asm__ volatile ("dsb sy" ::: "memory");
++	return s8dsim_wait_empty();
++}
++
++static void
++s8bl_thread(void * arg, wait_result_t result)
++{
++	static const uint8_t key_on[3] = { 0xF0, 0x5A, 0x5A }, key_off[3] = { 0xF0, 0xA5, 0xA5 }, upd[2] = { 0xF7, 0x03 };
++	static const uint16_t aor[3] = { 0x0800, 0x0400, 0x000C };
++
++	(void)arg;
++	(void)result;
++	IOSleep(60000);
++	s8dsim = ml_io_map(S8DSIM_PA, 0x1000);
++	if (s8dsim == 0) {
++		IOLog(S8BL "no DSIM mapping\n");
++		return;
++	}
++	IOLog(S8BL "start: PKTHDR FIFO empty %u, FIFOCTRL 0x%x\n", (*(volatile uint32_t *)(s8dsim + 0x68) >> 10) & 1,
++	    *(volatile uint32_t *)(s8dsim + 0x68));
++	for (unsigned s = 0; s < 3; s++) {
++		uint8_t b[3] = { 0xB1, (uint8_t)(aor[s] >> 8), (uint8_t)(aor[s] & 0xff) };
++		bool ok = s8dsim_write(key_on, 3) && s8dsim_write(b, 3) && s8dsim_write(upd, 2) && s8dsim_write(key_off, 3);
++
++		IOLog(S8BL "step %u: AOR 0x%04x sent ok=%d\n", s, aor[s], ok);
++		IOSleep(6000);
++	}
++	IOLog(S8BL "done\n");
++}
++
+ extern "C" void S8HapticStart(void);
+ 
+ extern "C" void
+ S8HapticStart(void)
+ {
+-	uint32_t svc = 0, ms = 0;
++	uint32_t svc = 0, ms = 0, bl = 0;
+ 
+ 	(void)PE_parse_boot_argn("s8haptic_svc", &svc, sizeof(svc));
+ 	(void)PE_parse_boot_argn("s8haptic", &ms, sizeof(ms));
++	(void)PE_parse_boot_argn("s8bltest", &bl, sizeof(bl));
++	if (bl != 0) {
++		thread_t thread;
++
++		if (kernel_thread_start(s8bl_thread, NULL, &thread) == KERN_SUCCESS) {
++			thread_deallocate(thread);
++		}
++	}
+ 	if (ms != 0) {
+ 		IOSleep(5000);  /* well after the early boot, so the battery thread and the loader's own use of the bus are out of the way */
+ 		IOLog(S8HP "boot test: %u ms pulse, rc=%d\n", (unsigned)ms, s8_haptic_pulse(ms, 10000));
