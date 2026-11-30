@@ -351,7 +351,7 @@ int bt_probe(bt_kv_t kv, bt_out_t out, void (*flush)(void), unsigned stage)
 		if (rc == 0 &&
 		    bt_xfer(kv, "BT: Read_Local_Version (patched) status", 0x1001, 0, 0, rsp, sizeof rsp, &rl, 500) == 0 && rl >= 9)
 			kv("BT: lmp_subversion (patched)", rsp[7] | (rsp[8] << 8));
-		if (rc == 0 && stage >= 4) {
+		if (rc == 0 && stage == 4) {
 			/* 4. Update_UART_Baud_Rate 0xfc18: encoded_baud_rate_flag(1) (0), baud (u32 LE). Flow control stays on. */
 			uint32_t want = 460800;
 			uint8_t d[5] = { 0, (uint8_t)want, (uint8_t)(want >> 8), (uint8_t)(want >> 16), (uint8_t)(want >> 24) };
@@ -369,6 +369,16 @@ int bt_probe(bt_kv_t kv, bt_out_t out, void (*flush)(void), unsigned stage)
 #endif
 done:
 	kv("BT: result (0 = chip answered)", (uint64_t)(int64_t)ok);
+	if (stage == 5 && ok == 0) {
+		/*
+		 * Stage 5 (btprobe=5): leave the chip POWERED with the patch RAM running, UART at 115200 8N1, RTS asserted, no auto flow control,
+		 * for the kernel's /dev/uart.bluetooth driver (bsd/dev/a5xelte_bt.c, boot-arg s8bt=1) to take over.
+		 */
+		bt_wr(BT_UART + UMCON, 1u);
+		bt_flush_rx();
+		out("BT: left powered for the kernel\n");
+		return 0;
+	}
 	bt_power_off(kv);	/* leave the chip off: XNU brings it up itself */
 	return ok == 0 ? 0 : -1;
 }

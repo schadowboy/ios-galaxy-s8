@@ -1,0 +1,396 @@
+--- a/bsd/dev/a5xelte_touch.c
++++ b/bsd/dev/a5xelte_touch.c
+@@ -1103,12 +1103,393 @@
+ 	return rc;
+ }
+ 
++/* ---- Patch 0216: Bluetooth UART tty (item #19) ---- */
++/*
++ * Bluetooth UART for the Galaxy S8 (item #19): /dev/uart.bluetooth and /dev/cu.bluetooth for iOS's bluetoothd / BlueTool.
++ *
++ * iOS's own path is IOSerialFamily + AppleOnboardSerial + AppleSamsungSerial publishing /dev/uart.bluetooth from ADT /arm-io/uart1
++ * (tools/gpu-isa/analysis/hw-19-bluetooth.md section 4); none of those can load here, so this file is the built-in stand-in: a BSD tty
++ * (cdevsw + struct tty + the standard line disciplines, patterned on XNU's pty slave side) on top of the SoC's Exynos UART1.
++ *
++ * Hardware state it relies on (proven on the phone, loader btprobe=5, logs loader-gl77/gl78b): the BCM4361 is powered (BT_EN/BT_WAKE high),
++ * its patch RAM is running, the UART's clock gates are open, the pins are muxed, UCON/ULCON/UMCON are set, 115200 8N1, RTS asserted.
++ * Polled (no interrupt): a thread drains the 256-byte RX FIFO every 2 ms while the device is open, which is enough up to 460800 baud.
++ * Baud rates above 1.625 Mbaud need the interrupt and a faster UART clock: refused with EINVAL for now.
++ *
++ * Boot-arg s8bt=1 (default off) creates the nodes; s8bt=2 also logs the first 64 bytes of traffic each way. Log lines start with "S8BT:".
++ */
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/conf.h>
++#include <sys/tty.h>
++#include <sys/ttycom.h>
++#include <sys/ttydefaults.h>
++#include <sys/ioctl.h>
++#include <sys/proc.h>
++#include <sys/uio.h>
++#include <sys/fcntl.h>
++#include <sys/kernel.h>
++#include <miscfs/devfs/devfs.h>
++#include <kern/thread.h>
++#include <kern/locks.h>
++#include <kern/clock.h>
++#include <pexpert/pexpert.h>
++
++extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
++extern int proc_selfpid(void);
++extern void proc_selfname(char *buf, int size);
++extern kern_return_t kernel_thread_start(thread_continue_t continuation, void *parameter, thread_t *new_thread);
++extern void thread_deallocate(thread_t thread);
++
++void s8bt_start(void);
++
++#define S8BT_UART_PA    0x10830000UL    /* uart@10830000, SPI 389 (not used: polled) */
++#define BTR_ULCON         0x00
++#define BTR_UCON          0x04
++#define BTR_UFCON         0x08
++#define BTR_UMCON         0x0c
++#define BTR_UTRSTAT       0x10
++#define BTR_UERSTAT       0x14
++#define BTR_UTXH          0x20
++#define BTR_URXH          0x24
++#define BTR_UBRDIV        0x28
++#define BTR_UFRACVAL      0x2c
++#define S8BT_CLOCK_HZ   26000000u       /* the loader left the UART mux on the 26 MHz oscillator (btprobe: baud 115200 verified) */
++#define S8BT_MAX_BAUD   1625000u
++
++static vm_offset_t s8bt_uart;
++static struct tty *s8bt_tp;
++static int s8bt_major = -1;
++static int s8bt_log;
++static int s8bt_opens;
++static unsigned s8bt_logged_tx, s8bt_logged_rx, s8bt_nopen_logged;
++static int s8bt_sleep_dummy;
++
++
++static inline uint32_t
++s8bt_rd(unsigned r)
++{
++	return *(volatile uint32_t *)(s8bt_uart + r);
++}
++
++static inline void
++s8bt_wr(unsigned r, uint32_t v)
++{
++	*(volatile uint32_t *)(s8bt_uart + r) = v;
++}
++
++static void
++s8bt_wait_ms(unsigned ms)
++{
++	uint64_t deadline;
++	clock_interval_to_deadline(ms, NSEC_PER_MSEC, &deadline);
++	(void)assert_wait_deadline((event_t)&s8bt_sleep_dummy, THREAD_UNINT, deadline);
++	thread_block(THREAD_CONTINUE_NULL);
++}
++
++/* UBRDIV / UFRACVAL for a baud rate (16x oversampling), the same arithmetic as the loader's bt_set_baud(). */
++static void
++s8bt_set_baud(unsigned baud)
++{
++	uint64_t x16 = (uint64_t)baud * 16;
++	uint64_t scaled = ((uint64_t)S8BT_CLOCK_HZ * 16 + x16 / 2) / x16;   /* ratio * 16 */
++
++	s8bt_wr(BTR_UBRDIV, (uint32_t)(scaled / 16) - 1);
++	s8bt_wr(BTR_UFRACVAL, (uint32_t)(scaled % 16));
++}
++
++static int
++s8bt_param(struct tty *tp, struct termios *t)
++{
++	unsigned speed = t->c_ospeed;
++
++	if (speed == 0) {
++		speed = 115200;
++	}
++	if (speed > S8BT_MAX_BAUD || t->c_ispeed > S8BT_MAX_BAUD || (t->c_cflag & CSIZE) != CS8) {
++		return EINVAL;
++	}
++	s8bt_set_baud(speed);
++	s8bt_wr(BTR_ULCON, 0x3 | ((t->c_cflag & CSTOPB) ? 0x4 : 0) | ((t->c_cflag & PARENB) ? ((t->c_cflag & PARODD) ? 0x20 : 0x28) : 0));
++	/* RTS always asserted (bit0): the BCM4361 stays silent while it is not. AFC (bit4) only when the user asks for hardware flow control. */
++	s8bt_wr(BTR_UMCON, 1u | ((t->c_cflag & CRTSCTS) ? (1u << 4) : 0));
++	tp->t_ispeed = t->c_ispeed;
++	tp->t_ospeed = t->c_ospeed;
++	tp->t_cflag = t->c_cflag;
++	if (s8bt_log) {
++		printf("S8BT: param: speed %u cflag %#lx\n", speed, (unsigned long)t->c_cflag);
++	}
++	return 0;
++}
++
++/* Send everything queued (polled, bounded per byte). Called with the tty lock held. */
++static void
++s8bt_oproc(struct tty *tp)
++{
++	for (;;) {
++		int n = ndqb(&tp->t_outq, 0);
++		u_char *p = (u_char *)tp->t_outq.c_cf;
++		int sent = 0;
++
++		if (n <= 0 || p == NULL) {
++			break;
++		}
++		for (; sent < n; sent++) {
++			unsigned spins = 0;
++			while (!(s8bt_rd(BTR_UTRSTAT) & 2)) {        /* transmit buffer empty */
++				if (++spins > 100000) {          /* ~ tens of ms of register reads */
++					goto stuck;
++				}
++			}
++			s8bt_wr(BTR_UTXH, p[sent]);
++			if (s8bt_log && s8bt_logged_tx < 64) {
++				printf("S8BT: tx %02x\n", p[sent]);
++				s8bt_logged_tx++;
++			}
++		}
++		ndflush(&tp->t_outq, n);
++		continue;
++stuck:
++		ndflush(&tp->t_outq, sent);
++		printf("S8BT: tx timeout (chip not reading? flow control?)\n");
++		break;
++	}
++	ttwwakeup(tp);
++}
++
++static void
++s8bt_rx_thread(void *arg, wait_result_t wr)
++{
++	(void)arg;
++	(void)wr;
++	for (;;) {
++		if (s8bt_opens > 0) {
++			struct tty *tp = s8bt_tp;
++			unsigned n = 0;
++
++			tty_lock(tp);
++			while ((s8bt_rd(BTR_UTRSTAT) & 1) && n < 512) {
++				int c = (int)(s8bt_rd(BTR_URXH) & 0xff);
++
++				if (s8bt_log && s8bt_logged_rx < 64) {
++					printf("S8BT: rx %02x\n", c);
++					s8bt_logged_rx++;
++				}
++				(*linesw[tp->t_line].l_rint)(c, tp);
++				n++;
++			}
++			tty_unlock(tp);
++		}
++		s8bt_wait_ms(2);
++	}
++}
++
++static int
++s8bt_open(dev_t dev, int flag, __unused int devtype, __unused struct proc *p)
++{
++	struct tty *tp = s8bt_tp;
++	int error;
++	char name[32] = "?";
++
++	if (tp == NULL || s8bt_uart == 0) {
++		return ENXIO;
++	}
++	proc_selfname(name, sizeof(name));
++	if (s8bt_nopen_logged < 16) {
++		s8bt_nopen_logged++;
++		printf("S8BT: open by %s[%d] minor %d flags %#x\n", name, proc_selfpid(), minor(dev), flag);
++	}
++	tty_lock(tp);
++	if ((tp->t_state & TS_ISOPEN) == 0) {
++		struct termios t;
++
++		tp->t_dev = dev;
++		tp->t_oproc = s8bt_oproc;
++		tp->t_param = s8bt_param;
++		termioschars(&tp->t_termios);
++		tp->t_iflag = 0;
++		tp->t_oflag = 0;
++		tp->t_lflag = 0;                 /* raw: BlueTool does the HCI framing itself */
++		tp->t_cflag = CS8 | CREAD | CLOCAL;
++		tp->t_ispeed = tp->t_ospeed = 115200;
++		t = tp->t_termios;
++		(void)s8bt_param(tp, &t);
++		s8bt_wr(BTR_UFCON, 0x7);              /* FIFO mode, reset RX and TX FIFOs */
++		ttsetwater(tp);
++	}
++	tp->t_state |= TS_CARR_ON;           /* the chip is always "connected" */
++	(void)(*linesw[tp->t_line].l_modem)(tp, 1);
++	error = (*linesw[tp->t_line].l_open)(dev, tp);
++	if (error == 0) {
++		s8bt_opens++;
++	}
++	tty_unlock(tp);
++	return error;
++}
++
++static int
++s8bt_close(dev_t dev, int flag, __unused int mode, __unused proc_t p)
++{
++	struct tty *tp = s8bt_tp;
++	int err;
++
++	(void)dev;
++	tty_lock(tp);
++	err = (*linesw[tp->t_line].l_close)(tp, flag);
++	(void)ttyclose(tp);
++	if (s8bt_opens > 0) {
++		s8bt_opens--;
++	}
++	tty_unlock(tp);
++	return err;
++}
++
++static int
++s8bt_read(__unused dev_t dev, struct uio *uio, int flag)
++{
++	struct tty *tp = s8bt_tp;
++	int error;
++
++	tty_lock(tp);
++	error = (*linesw[tp->t_line].l_read)(tp, uio, flag);
++	tty_unlock(tp);
++	return error;
++}
++
++static int
++s8bt_write(__unused dev_t dev, struct uio *uio, int flag)
++{
++	struct tty *tp = s8bt_tp;
++	int error;
++
++	tty_lock(tp);
++	error = (*linesw[tp->t_line].l_write)(tp, uio, flag);
++	tty_unlock(tp);
++	return error;
++}
++
++static int
++s8bt_ioctl(__unused dev_t dev, u_long cmd, caddr_t data, int flag, struct proc *p)
++{
++	struct tty *tp = s8bt_tp;
++	int error;
++
++	tty_lock(tp);
++	error = (*linesw[tp->t_line].l_ioctl)(tp, cmd, data, flag, p);
++	if (error == ENOTTY) {
++		error = ttioctl_locked(tp, cmd, data, flag, p);
++	}
++	if (error == ENOTTY) {
++		switch (cmd) {      /* modem lines: the chip's are not wired to the UART in a way userland can change */
++		case TIOCMGET:
++			*(int *)data = TIOCM_CAR | TIOCM_RTS | TIOCM_CTS | TIOCM_DTR | TIOCM_DSR;
++			error = 0;
++			break;
++		case TIOCMSET:
++		case TIOCMBIS:
++		case TIOCMBIC:
++		case TIOCSDTR:
++		case TIOCCDTR:
++			error = 0;
++			break;
++		default:
++			break;
++		}
++	}
++	tty_unlock(tp);
++	return error;
++}
++
++static int
++s8bt_stop(__unused struct tty *tp, __unused int rw)
++{
++	return 0;
++}
++
++static int
++s8bt_reset(__unused int uban)
++{
++	return 0;
++}
++
++static int
++s8bt_select(__unused dev_t dev, int which, void *wql, struct proc *p)
++{
++	struct tty *tp = s8bt_tp;
++	int r;
++
++	tty_lock(tp);
++	r = ttyselect(tp, which, wql, p);
++	tty_unlock(tp);
++	return r;
++}
++
++static const struct cdevsw s8bt_cdev = {
++	.d_open       = s8bt_open,
++	.d_close      = s8bt_close,
++	.d_read       = s8bt_read,
++	.d_write      = s8bt_write,
++	.d_ioctl      = s8bt_ioctl,
++	.d_stop       = s8bt_stop,
++	.d_reset      = s8bt_reset,
++	.d_ttys       = NULL,
++	.d_select     = s8bt_select,
++	.d_mmap       = eno_mmap,
++	.d_strategy   = eno_strat,
++	.d_reserved_1 = eno_getc,
++	.d_reserved_2 = eno_putc,
++	.d_type       = D_TTY
++};
++
++static void
++s8bt_init_thread(void *arg, wait_result_t wr)
++{
++	thread_t th;
++
++	(void)arg;
++	(void)wr;
++	s8bt_wait_ms(6000);     /* devfs and the root file system are up well before this */
++	s8bt_uart = ml_io_map(S8BT_UART_PA, 0x100);
++	s8bt_tp = ttymalloc();
++	s8bt_major = cdevsw_add(-1, &s8bt_cdev);
++	if (s8bt_uart == 0 || s8bt_tp == NULL || s8bt_major < 0) {
++		printf("S8BT: setup failed (uart %lx tty %p major %d)\n", (unsigned long)s8bt_uart, s8bt_tp, s8bt_major);
++		return;
++	}
++	(void)cdevsw_setkqueueok(s8bt_major, &s8bt_cdev, CDEVSW_SELECT_KQUEUE);
++	(void)devfs_make_node(makedev(s8bt_major, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0666, "uart.bluetooth");
++	(void)devfs_make_node(makedev(s8bt_major, 1), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0666, "cu.bluetooth");
++	printf("S8BT: /dev/uart.bluetooth and /dev/cu.bluetooth ready (major %d, UTRSTAT %#x UMCON %#x)\n", s8bt_major,
++	    s8bt_rd(BTR_UTRSTAT), s8bt_rd(BTR_UMCON));
++	if (kernel_thread_start(s8bt_rx_thread, NULL, &th) == KERN_SUCCESS) {
++		thread_deallocate(th);
++	}
++}
++
++/* Called from dreamlte_touch_start() (a5xelte_touch.c). */
++void
++s8bt_start(void)
++{
++	int arg = 0;
++	thread_t th;
++
++	(void)PE_parse_boot_argn("s8bt", &arg, sizeof(arg));
++	if (arg == 0) {
++		return;
++	}
++	s8bt_log = arg >= 2;
++	if (kernel_thread_start(s8bt_init_thread, NULL, &th) == KERN_SUCCESS) {
++		thread_deallocate(th);
++	}
++}
++
+ static void
+ dreamlte_touch_start(void)
+ {
+ 	uint8_t b[11] = {0};
+ 	thread_t thread;
+ 	int enabled = 1;
++	s8bt_start();           /* patch 0216: /dev/uart.bluetooth (boot-arg s8bt, default off) */
+ 	(void)PE_parse_boot_argn("s8touch", &enabled, sizeof(enabled));
+ 	(void)PE_parse_boot_argn("sweetfb_native", &s8ts_native, sizeof(s8ts_native));
+ 	(void)PE_parse_boot_argn("s8touch2", &s8ts_v2, sizeof(s8ts_v2));
