@@ -1,0 +1,81 @@
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -184,6 +184,10 @@
+ 	uint64_t            fVsyncCount;
+ 	uint64_t            fNextVsync;     /* absolute deadline of the next tick */
+ 	uint64_t            fVsyncPeriod;   /* in timebase ticks */
++	uint32_t            fVsyncMode;     /* sweetfb_vsync: 0 off, 1 measure DECON frame-done, 2 also phase-lock the tick */
++	vm_offset_t         fVsyncDecon;    /* DECON_F mapping for that */
++	uint64_t            fVsyncSeen, fVsyncMiss;
++	int64_t             fVsyncErr;      /* sum of (frame-done - tick - 1 ms), timebase ticks */
+ 
+ 	static void vsyncFired(OSObject *owner, IOTimerEventSource *sender);
+ 	static void presentThread(void *arg, wait_result_t wr);
+@@ -385,6 +389,24 @@
+ 		sweet_surface_set_scanout_pool(pool, S8_POOL_SLOTS, S8_POOL_SLOT, fWidth, fHeight);
+ 	}
+ #endif
++#if defined(DREAMLTE)
++	/*
++	 * Patch 0214, sweetfb_vsync=1|2 (default off): the boot loader leaves the DECON free-running at the panel's
++	 * refresh (30 frame-done per 0.5 s in the loader probe). Mode 1 counts how often a frame-done (INTERRUPT_PENDING
++	 * 0x4c bit 13, write-1-clear) follows each 60 Hz tick within 3 ms and reports it every 10 s; mode 2 also slews
++	 * the tick so that the frame-done follows it by ~1 ms, i.e. CoreAnimation's vsync notifications track the
++	 * panel's real refresh instead of a free-running 16.667 ms clock.
++	 */
++	uint32_t vs = 0;
++	PE_parse_boot_argn("sweetfb_vsync", &vs, sizeof(vs));
++	if (vs != 0) {
++		fVsyncDecon = fDecon != 0 ? fDecon : ml_io_map(S8_DECON_PA, 0x1000);
++		if (fVsyncDecon != 0) {
++			*(volatile uint32_t *)(fVsyncDecon + 0x40) |= (1u << 13) | 1u;
++			fVsyncMode = vs == 2 ? 2 : 1;
++		}
++	}
++#endif
+ 	fVsyncPeriod = SWEET_FB_TIMEBASE_HZ * SWEET_FB_VSYNC_US / 1000000ULL;
+ 	fNextVsync = mach_absolute_time() + fVsyncPeriod;
+ 	fVsync->wakeAtTime(fNextVsync);
+@@ -550,6 +572,42 @@
+ 		0, 0,
+ 	};
+ 
++	if (fb->fVsyncMode != 0) {
++		/* Patch 0214: where is the DECON's frame-done relative to this tick? Spin at most 3 ms. */
++		volatile uint32_t *pend = (volatile uint32_t *)(fb->fVsyncDecon + 0x4c);
++		const uint64_t ms = SWEET_FB_TIMEBASE_HZ / 1000;
++		uint64_t t = 0, limit = now + 3 * ms;
++		*pend = 1u << 13;
++		for (;;) {
++			uint64_t n = mach_absolute_time();
++			if (*pend & (1u << 13)) {
++				t = n;
++				break;
++			}
++			if (n >= limit) {
++				break;
++			}
++		}
++		if (t != 0) {
++			int64_t e = (int64_t)(t - now) - (int64_t)ms;
++			fb->fVsyncSeen++;
++			fb->fVsyncErr += e;
++			if (fb->fVsyncMode == 2) {
++				fb->fNextVsync += e / 4;
++			}
++		} else {
++			fb->fVsyncMiss++;
++			if (fb->fVsyncMode == 2) {
++				fb->fNextVsync += 3 * ms;       /* not in this window: slide the tick to find it */
++			}
++		}
++		if ((count % 600) == 0) {
++			IOLog("SWEET FB: vsync mode %u: %llu frame-done seen, %llu missed in %llu ticks, mean offset %lld us\n",
++			    fb->fVsyncMode, fb->fVsyncSeen, fb->fVsyncMiss, count,
++			    fb->fVsyncSeen != 0 ? fb->fVsyncErr * 1000000 / (int64_t)SWEET_FB_TIMEBASE_HZ / (int64_t)fb->fVsyncSeen : 0);
++		}
++	}
++
+ 	/* Re-armed first, on an absolute deadline: work done below does not stretch the period. */
+ 	fb->fNextVsync += fb->fVsyncPeriod;
+ 	if (fb->fNextVsync <= now) {
