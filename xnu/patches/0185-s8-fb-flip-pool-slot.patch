@@ -1,0 +1,16 @@
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -149,7 +149,12 @@
+ #define S8_IDMA_IMG_SIZE                0x18
+ #define S8_IDMA_BASE_Y                  0x40
+ #define S8_POOL_DEFAULT_PA              0xc1000000ULL   /* stock DT: camera ION 0xc0400000-0xce7fffff */
+-#define S8_POOL_SLOT                    (18ULL << 20)   /* 1440x2960 at 5888 B/row = 17432576 B */
++/*
++ * Patch 0185: 21 MiB, not 18. gl59 (sweetfb_flip=1): 0 flips in every window: backboardd's 1440x2960 BGRA surfaces are 21,413,888 bytes
++ * (bpr 5760, CoreAnimation asks for extra rows beyond the 17,049,600 visible bytes) and sweet_pool_take refuses any surface larger
++ * than a slot. 4 x 21 MiB = 84 MiB from 0xc1000000 to 0xc63fffff, inside the stock DT's camera ION region (to 0xce7fffff).
++ */
++#define S8_POOL_SLOT                    (21ULL << 20)
+ #define S8_POOL_SLOTS                   4
+ static const uint64_t s8_idma_pa[6] = {
+ 	0x128b1000, 0x128b2000, 0x128b3000, 0x128b4000, 0x128b5000, 0x128b7000,
