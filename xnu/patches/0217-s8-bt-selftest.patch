@@ -1,0 +1,90 @@
+--- a/bsd/dev/a5xelte_touch.c
++++ b/bsd/dev/a5xelte_touch.c
+@@ -1129,6 +1129,7 @@
+ #include <sys/uio.h>
+ #include <sys/fcntl.h>
+ #include <sys/kernel.h>
++#include <sys/vnode.h>
+ #include <miscfs/devfs/devfs.h>
+ #include <kern/thread.h>
+ #include <kern/locks.h>
+@@ -1161,6 +1162,7 @@
+ static struct tty *s8bt_tp;
+ static int s8bt_major = -1;
+ static int s8bt_log;
++static int s8bt_selftest;
+ static int s8bt_opens;
+ static unsigned s8bt_logged_tx, s8bt_logged_rx, s8bt_nopen_logged;
+ static int s8bt_sleep_dummy;
+@@ -1441,6 +1443,53 @@
+ 	.d_type       = D_TTY
+ };
+ 
++/*
++ * Patch 0217, s8bt=3: the kernel is its own client of the tty. open(), write(01 03 0c 00 = HCI_Reset), read the answer (expect
++ * 04 0e 04 01 03 0c 00 = Command Complete, status 0), close(), through the same cdevsw entries and line disciplines userland uses.
++ */
++static void
++s8bt_run_selftest(dev_t dev)
++{
++	static const uint8_t cmd[4] = { 0x01, 0x03, 0x0c, 0x00 };
++	uint8_t rsp[32];
++	unsigned got = 0;
++	int err;
++	uio_t uio;
++
++	err = s8bt_open(dev, FREAD | FWRITE, 0, NULL);
++	printf("S8BT: selftest open -> %d\n", err);
++	if (err) {
++		return;
++	}
++	uio = uio_create(1, 0, UIO_SYSSPACE, UIO_WRITE);
++	uio_addiov(uio, CAST_USER_ADDR_T(cmd), sizeof(cmd));
++	err = s8bt_write(dev, uio, 0);
++	printf("S8BT: selftest write(%zu) -> %d, left %lld\n", sizeof(cmd), err, (long long)uio_resid(uio));
++	uio_free(uio);
++	for (int i = 0; i < 100 && got < sizeof(rsp); i++) {   /* up to ~1 s */
++		uio = uio_create(1, 0, UIO_SYSSPACE, UIO_READ);
++		uio_addiov(uio, CAST_USER_ADDR_T(rsp + got), sizeof(rsp) - got);
++		err = s8bt_read(dev, uio, IO_NDELAY);
++		got = sizeof(rsp) - (unsigned)uio_resid(uio);
++		uio_free(uio);
++		if (got >= 7) {
++			break;
++		}
++		s8bt_wait_ms(10);
++	}
++	printf("S8BT: selftest read %u bytes:", got);
++	for (unsigned i = 0; i < got; i++) {
++		printf(" %02x", rsp[i]);
++	}
++	printf("\n");
++	if (got >= 7 && rsp[0] == 0x04 && rsp[1] == 0x0e && rsp[4] == 0x03 && rsp[5] == 0x0c && rsp[6] == 0) {
++		printf("S8BT: selftest PASS: HCI_Reset answered through /dev/uart.bluetooth\n");
++	} else {
++		printf("S8BT: selftest FAIL\n");
++	}
++	printf("S8BT: selftest close -> %d\n", s8bt_close(dev, FREAD | FWRITE, 0, NULL));
++}
++
+ static void
+ s8bt_init_thread(void *arg, wait_result_t wr)
+ {
+@@ -1464,6 +1513,9 @@
+ 	if (kernel_thread_start(s8bt_rx_thread, NULL, &th) == KERN_SUCCESS) {
+ 		thread_deallocate(th);
+ 	}
++	if (s8bt_selftest) {
++		s8bt_run_selftest(makedev(s8bt_major, 0));
++	}
+ }
+ 
+ /* Called from dreamlte_touch_start() (a5xelte_touch.c). */
+@@ -1478,6 +1530,7 @@
+ 		return;
+ 	}
+ 	s8bt_log = arg >= 2;
++	s8bt_selftest = arg >= 3;
+ 	if (kernel_thread_start(s8bt_init_thread, NULL, &th) == KERN_SUCCESS) {
+ 		thread_deallocate(th);
+ 	}
