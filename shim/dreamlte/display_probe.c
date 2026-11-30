@@ -84,6 +84,23 @@ static void force(unsigned n)
 
 void display_probe(void (*kv)(const char *, uint64_t), void (*out)(const char *))
 {
+	/*
+	 * DSIM0 register dump for the backlight path (item #10): the DT puts dsim_0 at 0x12870000 (exynos8895.dtsi),
+	 * not 0x12880000 as hw-09-10-display.md assumed. Read only; nonzero registers; 0x3c (the classic RXFIFO,
+	 * a read pops it) is skipped.
+	 */
+	out("DSIM0 dump (0x12870000, nonzero registers)\n");
+	for (unsigned o = 0; o < 0x200; o += 4) {
+		uint32_t v;
+		if (o == 0x3c)
+			continue;
+		v = rd(0x12870000UL + o);
+		if (v) {
+			kv("dsim+", o);
+			kv("=", v);
+			out("\n");
+		}
+	}
 	out("DISPLAY probe (DECON_F + IDMA)\n");
 	kv("decon 0x0", rd(DECON + 0x0));
 	kv("0x60", rd(DECON + SHADOW_REQ));
