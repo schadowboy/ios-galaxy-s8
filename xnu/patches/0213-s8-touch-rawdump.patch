@@ -1,0 +1,22 @@
+--- a/bsd/dev/a5xelte_touch.c
++++ b/bsd/dev/a5xelte_touch.c
+@@ -878,7 +878,18 @@
+ 		}
+ 		for (unsigned i = 0; i <= left; i++) {
+ 			if (buf[i * 8]) {
+-				s8ts_report(buf + i * 8);
++				const uint8_t *e = buf + i * 8;
++				/*
++				 * Patch 0213 (s8touch2=2): raw 8-byte events the driver drops without a word: every status/info event
++				 * (palm may be reported as one) and every coordinate event of a third or later finger. 80 lines at most.
++				 */
++				static unsigned s8ts_rawn;
++				if (s8ts_v2 == 2 && s8ts_rawn < 80 && ((e[0] & 3) != 0 || (((e[0] & 0x3cu) >> 2) >= 3))) {
++					s8ts_rawn++;
++					printf("S8 TOUCH: raw %02x %02x %02x %02x %02x %02x %02x %02x\n",
++					    e[0], e[1], e[2], e[3], e[4], e[5], e[6], e[7]);
++				}
++				s8ts_report(e);
+ 			}
+ 		}
+ 		s8ts_busy = 100;
