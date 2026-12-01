@@ -40,12 +40,13 @@ static const uint8_t *s8wk_clm, *s8wk_clm_end;
 EOF
 sed -e '/^#include <stdint.h>$/d' "$W/tools/wifi-w2/wifi_w2.c"
 sed -e '/^#include <stdint.h>$/d' "$W/tools/wifi-w2/wifi_w3.c"
+sed -e '/^#include/d' "$W/tools/wifi-w2/wpa_crypto.h" "$W/tools/wifi-w2/wpa_sup.h"
 sed -e '/^#include <stdint.h>$/d' "$W/tools/wifi-w2/wifi_w4.c"
 cat <<'EOF'
 extern char *PE_boot_args(void);        /* the kernel's boot-args string: wifissid=/wifipsk= are read from it by W4 (never committed) */
 
 /* ---- kernel glue (generated) ---- */
-static vm_offset_t s8wk_elbi, s8wk_cfg, s8wk_bar0, s8wk_tcm, s8wk_dma, s8wk_rx;
+static vm_offset_t s8wk_elbi, s8wk_cfg, s8wk_bar0, s8wk_tcm, s8wk_dma, s8wk_rx, s8wk_w6;
 static unsigned s8wk_bad;
 
 static uintptr_t
@@ -59,6 +60,9 @@ s8wk_va(uintptr_t pa)
 	}
 	if (pa >= W5_RX_BASE && pa < W5_RX_BASE + W5_RX_BUFS * W5_RX_SZ) {
 		return s8wk_rx + (pa - W5_RX_BASE);
+	}
+	if (pa >= W6_FLOW_BASE && pa < W6_FLOW_BASE + W6_WINDOW) {
+		return s8wk_w6 + (pa - W6_FLOW_BASE);
 	}
 	if (pa >= W2_BAR0 && pa < W2_BAR0 + 0x1000) {
 		return s8wk_bar0 + (pa - W2_BAR0);
@@ -106,8 +110,9 @@ s8wifi_run(int mode)
 		s8wk_tcm = ml_io_map(W2_TCM, W2_RAME + 0x1000);
 		s8wk_dma = ml_io_map(W2_DMA_BASE, L_TOTAL);
 		s8wk_rx = ml_io_map(W5_RX_BASE, W5_RX_BUFS * W5_RX_SZ);
+		s8wk_w6 = ml_io_map(W6_FLOW_BASE, W6_WINDOW);
 	}
-	if (s8wk_elbi == 0 || s8wk_cfg == 0 || s8wk_bar0 == 0 || s8wk_tcm == 0 || s8wk_dma == 0 || s8wk_rx == 0) {
+	if (s8wk_elbi == 0 || s8wk_cfg == 0 || s8wk_bar0 == 0 || s8wk_tcm == 0 || s8wk_dma == 0 || s8wk_rx == 0 || s8wk_w6 == 0) {
 		printf("S8WIFI: mapping failed\n");
 		return -1;
 	}

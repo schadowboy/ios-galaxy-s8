@@ -82,6 +82,8 @@ static int w4_set32(uint32_t cmd, const char *label, uint32_t v)
 	return rc == 0 && rs.cmplt && rs.status == 0;
 }
 
+static void w6_on_eapol(uintptr_t b);	/* W6 below: remember the handshake frame the event carries */
+
 /* look at the event BEFORE w3_on_event (that one counts it, logs it and re-posts / clears the buffer) */
 static void w4_on_event(uintptr_t d)
 {
@@ -112,6 +114,7 @@ static void w4_on_event(uintptr_t d)
 			/* the EAPOL frame is the event data, after wl_event_msg_t: datalen BE32 @44, data @72; words 0,1 = 01 03 len len | 02 keyinfo(2) keylen(2) */
 			w2_k("W4:   EAPOL datalen", w3_be32(b + 44));
 			w2_k("W4:   EAPOL words 0,1 (version type length | descriptor keyinfo keylength)", ((uint64_t)w3_be32(b + 72) << 32) | w3_be32(b + 76));
+			w6_on_eapol(b);
 		}
 	}
 	w3_on_event(d);
@@ -217,12 +220,254 @@ static void w5_rx_poll(void)
 	}
 }
 
+/* ---- W6: the host supplicant. The dongle has no usable one (sup_wpa unsupported, WSEC_PMK refused: gl93-gl103) but forwards the AP's handshake frames
+ * as WLC_E_EAPOL_MSG events (gl102/gl103: message 1, key info 0x008a, 99 bytes, four times). So: a TX flow ring to the AP, message 2 / message 4 from
+ * wpa_sup.h (host-tested), WLC_SET_KEY for the pairwise and the group key, WLC_SCB_AUTHORIZE. Layouts: tx_flowring_create_request_t and
+ * host_txbuf_post_t of Samsung's bcmmsgbuf.h; wl_wsec_key_t of wlioctl.h (164 bytes). ---- */
+#define W6_FLOW_BASE	0x8c050000UL	/* flow ring memory: 64 items of 48 bytes */
+#define W6_FLOW_ITEMS	64u
+#define W6_FLOW_ILEN	48u
+#define W6_TX_BASE	0x8c054000UL	/* 8 transmit buffers of 2 KiB */
+#define W6_TX_BUFS	8u
+#define W6_WINDOW	0x8000u		/* both areas: 0x8c050000 .. 0x8c058000 */
+#define W6_FLOW_ID	2u		/* H2D ring ids 0 and 1 are the common rings, flow rings start at 2 */
+#define MT_FLOW_CREATE	0x03
+#define MT_FLOW_CMPLT	0x04
+#define MT_TX_POST	0x0F
+
+static const uint8_t w6_rsn[22] = { 0x30, 0x14, 0x01, 0x00, 0x00, 0x0f, 0xac, 0x04, 0x01, 0x00, 0x00, 0x0f, 0xac, 0x04,
+				    0x01, 0x00, 0x00, 0x0f, 0xac, 0x02, 0x00, 0x00 };
+static struct w2_ring w6_flow;
+static struct wpa_sup w6_sup;
+static uint8_t w6_mac[6], w6_aa[6], w6_f1[128], w6_f3[256], w6_m2[160];
+static uint32_t w6_f1len, w6_f3len, w6_m2len, w6_tx_next, w6_ctr;
+static int w6_flow_ok, w6_state, w6_pend1, w6_pend3;	/* state: 0 waiting for message 1, 1 message 2 sent, 2 message 4 sent and the keys installed */
+
+static uint32_t w6_le32(const uint8_t *p) { return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24); }
+
+/* an EAPOL_MSG event: copy the frame (event data at +72, length BE32 at +44) and the peer address (+48), remember what it is */
+static void w6_on_eapol(uintptr_t b)
+{
+	uint32_t len = w3_be32(b + 44), i, ki;
+	uint8_t tmp[256];
+
+	if (len < 99 || len > sizeof(tmp))
+		return;
+	for (i = 0; i < len; i++)
+		tmp[i] = w3_b(b + 72 + i);
+	for (i = 0; i < 6; i++)
+		w6_aa[i] = w3_b(b + 48 + i);
+	ki = ((uint32_t)tmp[5] << 8) | tmp[6];
+	if ((ki & 0x1fff) == 0x008a && len <= sizeof(w6_f1)) {		/* message 1 */
+		for (i = 0; i < len; i++)
+			w6_f1[i] = tmp[i];
+		w6_f1len = len;
+		w6_pend1 = 1;
+	} else if ((ki & 0x1fff) == 0x13ca) {				/* message 3 */
+		for (i = 0; i < len; i++)
+			w6_f3[i] = tmp[i];
+		w6_f3len = len;
+		w6_pend3 = 1;
+	}
+}
+
+static void w6_snonce(uint8_t sn[32])
+{
+	uint64_t t[3];
+	uint8_t h[20], h2[20];
+	uint32_t i;
+
+	t[0] = w2_ticks();
+	t[1] = w2_ticks() * 3 + 1;
+	t[2] = ++w6_ctr;
+	wpa_hmac_sha1(w6_sup.pmk, 32, (const uint8_t *)t, sizeof(t), w6_mac, 6, 0, 0, h);
+	t[2]++;
+	wpa_hmac_sha1(w6_sup.pmk, 32, (const uint8_t *)t, sizeof(t), w6_aa, 6, 0, 0, h2);
+	for (i = 0; i < 20; i++)
+		sn[i] = h[i];
+	for (i = 0; i < 12; i++)
+		sn[20 + i] = h2[i];
+}
+
+static int w6_flow_create(void)
+{
+	struct w2_ring *c = &w2_rg[0];
+	uintptr_t it, d;
+	uint64_t t0;
+	uint32_t i;
+
+	w6_flow.id = W6_FLOW_ID;
+	w6_flow.depth = W6_FLOW_ITEMS;
+	w6_flow.ilen = W6_FLOW_ILEN;
+	w6_flow.host = W6_FLOW_BASE;
+	w6_flow.widx = w2_rg[0].widx + 4 * W6_FLOW_ID;	/* index cells are indexed by the H2D ring id (4 bytes apart, no 2-byte indices) */
+	w6_flow.ridx = w2_rg[0].ridx + 4 * W6_FLOW_ID;
+	w6_flow.wr = 0;
+	w6_flow.rd = 0;
+	w6_flow.seq = EPOCH_INIT;
+	for (i = 0; i < W6_FLOW_ITEMS * W6_FLOW_ILEN; i += 4)
+		w2_wr(W6_FLOW_BASE + i, 0);
+	w2_tw16(w6_flow.widx, 0);
+	w2_tw16(w6_flow.ridx, 0);
+	it = w2_h2d_begin(c, MT_FLOW_CREATE);
+	if (!it)
+		return -1;
+	w2_wr(it + 4, 0x77);							/* request_id */
+	w2_wr(it + 8, w6_le32(w6_aa));						/* da[6] @8, sa[6] @14 */
+	w2_wr(it + 12, (uint32_t)w6_aa[4] | ((uint32_t)w6_aa[5] << 8) | ((uint32_t)w6_mac[0] << 16) | ((uint32_t)w6_mac[1] << 24));
+	w2_wr(it + 16, w6_le32(w6_mac + 2));
+	w2_wr(it + 20, W6_FLOW_ID << 16);					/* tid 0, if_flags 0, flow_ring_id @22 */
+	w2_wr(it + 24, 0);							/* tc 0, priority 0, int_vector 0 */
+	w2_wr(it + 28, W6_FLOW_ITEMS | (W6_FLOW_ILEN << 16));			/* max_items @28, len_item @30 */
+	w2_wr(it + 32, (uint32_t)W6_FLOW_BASE);
+	w2_wr(it + 36, (uint32_t)(W6_FLOW_BASE >> 32));
+	w2_h2d_commit(c);
+	t0 = w2_ticks();
+	while (w2_ms_since(t0) < 2000) {
+		while ((d = w2_d2h_peek(&w2_rg[2])) != 0) {
+			uint32_t type = w2_rd(d) & 0xff;
+
+			w2_typecnt[type & 63]++;
+			if (type == MT_FLOW_CMPLT) {
+				uint32_t st = w2_rd(d + 8) & 0xffff;
+
+				w2_d2h_done(&w2_rg[2]);
+				w2_k("W6: flow ring create completion status (0 = ok)", st);
+				w6_flow_ok = (st == 0);
+				return st ? -2 : 0;
+			}
+			if (type == MT_WL_EVENT)
+				w4_on_event(d);
+			w2_d2h_done(&w2_rg[2]);
+		}
+		w2_us(10000);
+	}
+	w2_out("W6: flow ring create: no completion within 2 s\n");
+	return -3;
+}
+
+static int w6_tx_eapol(const uint8_t *eapol, uint32_t len)
+{
+	uint32_t i = w6_tx_next++ % W6_TX_BUFS, j;
+	uintptr_t b = W6_TX_BASE + (uintptr_t)i * 2048, it;
+
+	if (!w6_flow_ok)
+		return -1;
+	for (j = 0; j < len; j++)
+		*(volatile uint8_t *)W2_VA(b + j) = eapol[j];
+	it = w2_h2d_begin(&w6_flow, MT_TX_POST);
+	if (!it)
+		return -2;
+	w2_wr(it + 4, 0x4000 + i);						/* request_id = packet id */
+	w2_wr(it + 8, w6_le32(w6_aa));						/* txhdr[14]: da, sa, ethertype 0x888e */
+	w2_wr(it + 12, (uint32_t)w6_aa[4] | ((uint32_t)w6_aa[5] << 8) | ((uint32_t)w6_mac[0] << 16) | ((uint32_t)w6_mac[1] << 24));
+	w2_wr(it + 16, w6_le32(w6_mac + 2));
+	w2_wr(it + 20, 0x88u | (0x8eu << 8) | (1u << 16) | (1u << 24));	/* ethertype bytes 20,21; flags = 802.3 frame @22; seg_cnt 1 @23 */
+	w2_wr(it + 32, (uint32_t)b);						/* data buffer: the payload without the 14 byte header */
+	w2_wr(it + 36, (uint32_t)(b >> 32));
+	w2_wr(it + 40, len << 16);						/* metadata_buf_len 0 | data_len @42 */
+	w2_h2d_commit(&w6_flow);
+	return 0;
+}
+
+static void w6_tx_poll(void)
+{
+	struct w2_ring *r = &w2_rg[3];
+	uintptr_t d;
+
+	while ((d = w2_d2h_peek(r)) != 0) {
+		w2_k("W6: tx status item (type << 32 | status word @8)", ((uint64_t)(w2_rd(d) & 0xff) << 32) | w2_rd(d + 8));
+		w2_d2h_done(r);
+	}
+}
+
+/* WLC_SET_KEY (45), wl_wsec_key_t: index @0, len @4, data[32] @8, algo @112 (AES_CCM = 4), flags @116 (1 = primary), iv_initialized @132, rxiv hi @140 lo @144, ea @156 */
+static void w6_set_key(const char *label, uint32_t index, const uint8_t *key, uint32_t klen, const uint8_t *ea, const uint8_t *rsc)
+{
+	uint8_t k[164];
+	struct w2_resp rs;
+	uint32_t i;
+	int rc;
+
+	for (i = 0; i < sizeof(k); i++)
+		k[i] = 0;
+	k[0] = (uint8_t)index;
+	k[4] = (uint8_t)klen;
+	for (i = 0; i < klen; i++)
+		k[8 + i] = key[i];
+	k[112] = 4;
+	k[132] = 1;
+	if (rsc) {
+		for (i = 0; i < 4; i++)
+			k[140 + i] = rsc[2 + i];
+		k[144] = rsc[0];
+		k[145] = rsc[1];
+	}
+	for (i = 0; i < 6; i++)
+		k[156 + i] = ea[i];
+	rc = w2_ioctl(45u, label, k, sizeof(k), sizeof(k), sizeof(k), 2500, &rs);
+	w3_status(label, rc, &rs);
+	for (i = 0; i < sizeof(k); i++)
+		k[i] = 0;
+}
+
+static void w6_service(void)
+{
+	uint8_t out[256], gtk[32];
+	uint32_t olen, gl = 0, gid = 0;
+	int rc;
+
+	if (w6_pend1) {
+		w6_pend1 = 0;
+		if (!w6_flow_ok)
+			(void)w6_flow_create();
+		if (w6_flow_ok && w6_state == 0) {
+			uint8_t sn[32];
+
+			w6_snonce(sn);
+			rc = wpa_sup_m1(&w6_sup, w6_f1, w6_f1len, sn, w6_rsn, sizeof(w6_rsn), w6_m2, &w6_m2len);
+			w2_k("W6: message 1 parsed, PTK derived (0 = ok)", (uint32_t)rc);
+			if (rc == 0) {
+				w6_state = 1;
+				rc = w6_tx_eapol(w6_m2, w6_m2len);
+				w2_k("W6: message 2 posted for transmission (0 = ok)", (uint32_t)rc);
+			}
+		} else if (w6_flow_ok && w6_state == 1) {
+			rc = w6_tx_eapol(w6_m2, w6_m2len);	/* the AP retransmitted message 1: answer with the same message 2 */
+			w2_k("W6: message 1 again: message 2 posted again (0 = ok)", (uint32_t)rc);
+		}
+	}
+	if (w6_pend3) {
+		w6_pend3 = 0;
+		if (w6_state == 1 && w6_flow_ok) {
+			rc = wpa_sup_m3(&w6_sup, w6_f3, w6_f3len, out, &olen, gtk, &gl, &gid);
+			w2_k("W6: message 3 check (0 = MIC, replay counter, ANonce and key unwrap fine)", (uint32_t)rc);
+			if (rc == 0) {
+				static const uint8_t zero6[6] = { 0, 0, 0, 0, 0, 0 };
+				struct w2_resp rs;
+				uint8_t ea[8] = { w6_aa[0], w6_aa[1], w6_aa[2], w6_aa[3], w6_aa[4], w6_aa[5], 0, 0 };
+
+				rc = w6_tx_eapol(out, olen);
+				w2_k("W6: message 4 posted for transmission (0 = ok)", (uint32_t)rc);
+				w2_us(100000);			/* let message 4 leave unencrypted before any key is installed */
+				w6_tx_poll();
+				w6_set_key("WLC_SET_KEY pairwise (TK)", 0, w6_sup.ptk + 32, 16, w6_aa, 0);
+				w6_set_key("WLC_SET_KEY group (GTK)", gid, gtk, gl, zero6, w6_f3 + 65);
+				rc = w2_ioctl(67u, "WLC_SCB_AUTHORIZE", ea, 6, 6, 6, 2500, &rs);
+				w3_status("WLC_SCB_AUTHORIZE", rc, &rs);
+				w6_state = 2;
+			}
+		}
+	}
+	w6_tx_poll();
+}
+
 void wifi_w4(void (*kv)(const char *, uint64_t), void (*out)(const char *), void (*flush)(void), const char *cmdline);
 void wifi_w4(void (*kv)(const char *, uint64_t), void (*out)(const char *), void (*flush)(void), const char *cmdline)
 {
 	struct w2_resp rs;
 	char ssid[33], psk[65];
-	uint8_t one[4] = { 1, 0, 0, 0 }, mask[16], pmk[68], ss[36];
+	uint8_t mask[16], ss[36];
 	uint32_t sl, pl, i, cons_from = 0;
 	int rc;
 
@@ -261,29 +506,27 @@ void wifi_w4(void (*kv)(const char *, uint64_t), void (*out)(const char *), void
 	w4_set32(WLC_SET_WPA_AUTH, "WLC_SET_WPA_AUTH WPA2_PSK", W4_WPA2_AUTH_PSK);
 	w4_set32(WLC_SET_AUTH, "WLC_SET_AUTH 0 (open)", 0);
 	w4_set32(WLC_SET_WSEC, "WLC_SET_WSEC AES", W4_AES_ENABLED);
-	{
-		uint8_t bc[8] = { 0, 0, 0, 0, 1, 0, 0, 0 };
+	/* (gl103: sup_wpa and WLC_SET_WSEC_PMK stay refused in any order: no usable in-dongle supplicant, so they are not tried any more) */
 
-		rc = w3_setvar("bsscfg:sup_wpa", bc, 8, &rs);
-		w3_status("SET bsscfg:sup_wpa 0 1 (after wpa_auth and wsec)", rc, &rs);
-		if (rc != 0 || !rs.cmplt || rs.status != 0) {
-			rc = w3_setvar("sup_wpa", one, 4, &rs);
-			w3_status("SET sup_wpa 1 (plain, after wpa_auth and wsec)", rc, &rs);
-		}
-	}
-
-	for (i = 0; i < sizeof(pmk); i++)
-		pmk[i] = 0;
-	pmk[0] = (uint8_t)pl;			/* wsec_pmk_t: u16 key_len, u16 flags, u8 key[64] */
-	pmk[2] = W4_WSEC_PASSPHRASE;
-	for (i = 0; i < pl; i++)
-		pmk[4 + i] = (uint8_t)psk[i];
-	rc = w2_ioctl(WLC_SET_WSEC_PMK, "WLC_SET_WSEC_PMK (passphrase)", pmk, sizeof(pmk), sizeof(pmk), sizeof(pmk), 2500, &rs);
-	w3_status("WLC_SET_WSEC_PMK", rc, &rs);
-	for (i = 0; i < sizeof(pmk); i++)	/* do not leave the key in the request buffer copy */
-		pmk[i] = 0;
+	/* W6: the PMK on the host (PBKDF2, 4096 rounds) and our MAC; the passphrase buffer is wiped right after */
+	wpa_pbkdf2_sha1((const uint8_t *)psk, pl, (const uint8_t *)ssid, sl, 4096, w6_sup.pmk, 32);
 	for (i = 0; i < sizeof(psk); i++)
 		psk[i] = 0;
+	{
+		struct w2_resp mr;
+
+		if (w2_iovar("cur_etheraddr", WLC_GET_VAR, 256, 2500, &mr) == 0 && mr.cmplt) {
+			uint32_t m0 = w5_resp_word(&mr, 0), m1 = w5_resp_word(&mr, 4);
+
+			for (i = 0; i < 4; i++)
+				w6_mac[i] = (uint8_t)(m0 >> (8 * i));
+			w6_mac[4] = (uint8_t)m1;
+			w6_mac[5] = (uint8_t)(m1 >> 8);
+		}
+		for (i = 0; i < 6; i++)
+			w6_sup.spa[i] = w6_mac[i];
+		kv("W6: our MAC is read (non-zero bytes)", (w6_mac[0] | w6_mac[1] | w6_mac[2] | w6_mac[3] | w6_mac[4] | w6_mac[5]) != 0);
+	}
 	w2_fl();
 
 	{	/* W5: receive buffers first: the AP's first handshake frame follows the association within milliseconds */
@@ -305,10 +548,7 @@ void wifi_w4(void (*kv)(const char *, uint64_t), void (*out)(const char *), void
 	}
 	cons_from = w2_t32(w2_cons + 16);	/* where the firmware console is now: the join's own messages come after this */
 	{	/* with a host-side supplicant (the firmware has none) the association request needs the RSN IE from the host: WPA2, group+pairwise CCMP, AKM PSK */
-		static const uint8_t rsn[22] = { 0x30, 0x14, 0x01, 0x00, 0x00, 0x0f, 0xac, 0x04, 0x01, 0x00, 0x00, 0x0f, 0xac, 0x04,
-						 0x01, 0x00, 0x00, 0x0f, 0xac, 0x02, 0x00, 0x00 };
-
-		rc = w3_setvar("wpaie", rsn, sizeof(rsn), &rs);
+		rc = w3_setvar("wpaie", w6_rsn, sizeof(w6_rsn), &rs);
 		w3_status("SET wpaie (RSN IE: CCMP, PSK)", rc, &rs);
 	}
 	for (i = 0; i < sizeof(ss); i++)
@@ -331,6 +571,7 @@ void wifi_w4(void (*kv)(const char *, uint64_t), void (*out)(const char *), void
 
 			w4_pump(500);
 			w5_rx_poll();
+			w6_service();
 			arc = w2_ioctl(23u, "WLC_GET_BSSID", z, 8, 8, 8, 1500, &ar);
 			polls++;
 			if (arc == 0 && ar.cmplt && ar.status == 0) {
@@ -340,9 +581,20 @@ void wifi_w4(void (*kv)(const char *, uint64_t), void (*out)(const char *), void
 		}
 		kv("W4: association polls", polls);
 		kv("W4: associated (WLC_GET_BSSID answered 0), after ms (0 = never)", assoc_at);
-		for (t = 0; t < 5000; t += 250) {	/* W5: keep listening (events and rx frames) for the AP's handshake frame */
-			w4_pump(250);
-			w5_rx_poll();
+		{	/* W5/W6: keep listening (events and rx frames) and answer the handshake; stop 3 s after the keys are in */
+			uint32_t done_at = 0;
+
+			for (t = 0; t < 15000; t += 250) {
+				w4_pump(250);
+				w5_rx_poll();
+				w6_service();
+				if (w6_state == 2 && !done_at)
+					done_at = t;
+				if (done_at && t >= done_at + 3000)
+					break;
+			}
+			kv("W6: handshake state (0 no message 1, 1 message 2 sent, 2 keys installed)", (uint32_t)w6_state);
+			kv("W6: deauth/disassoc events so far", w4_down);
 		}
 		for (i = 0; i < 16; i++)	/* every WLC event type seen so far (type << 32 | count) */
 			if (w3_evt_cnt[i])
