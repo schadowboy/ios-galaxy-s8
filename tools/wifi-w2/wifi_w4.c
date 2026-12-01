@@ -165,6 +165,22 @@ static int w5_rx_post_one(uint32_t i)
 	return 0;
 }
 
+/* the firmware's own radio counters (iovar "counters", wl_cnt_t): words 1..40 as raw u32 (word index = byte offset / 4; txframe @1, rxframe @16,
+ * rxbyte @17, rxerror @18, rxctl @19, rxnobuf @20, rxnondata @21, rxbadds @22, rxbadcm @23, rxfragerr @24, rxrunt @25 ... in wl_cnt_ver_6) */
+static void w5_counters(const char *when)
+{
+	struct w2_resp rs;
+	uint32_t i;
+
+	if (w2_iovar("counters", WLC_GET_VAR, 1500, 2500, &rs) != 0 || !rs.cmplt) {
+		w2_k("W5: counters iovar failed", (uint32_t)rs.status);
+		return;
+	}
+	w2_k(when, w5_resp_word(&rs, 0));	/* version | length << 16 */
+	for (i = 1; i < 41; i++)
+		w2_k("W5:   cnt word", ((uint64_t)i << 32) | w5_resp_word(&rs, 4 * i));
+}
+
 static void w5_rx_poll(void)
 {
 	struct w2_ring *r = &w2_rg[4];
@@ -243,12 +259,9 @@ void wifi_w4(void (*kv)(const char *, uint64_t), void (*out)(const char *), void
 	{
 		/* Samsung's wl_set_wpa_version: iovar "wpa_auth" per bsscfg (index 0) with WPA2_AUTH_PSK | WPA2_AUTH_UNSPECIFIED = 0x80 | 0x40; the host
 		 * supplicant, not the dongle, picks the key management. gl96/gl97 had only 0x80 through the legacy ioctl: the AP's EAPOL frame never came up. */
-		uint8_t wa[8] = { 0, 0, 0, 0, 0xc0, 0, 0, 0 };
-
-		rc = w3_setvar("bsscfg:wpa_auth", wa, 8, &rs);
-		w3_status("SET bsscfg:wpa_auth 0 0xc0", rc, &rs);
-		/* gl98: with "mfp 0" added the join FAILED (SET_SSID status 1, not associated): leave the firmware's default and just log it */
-		w3_get_text("mfp", 8);
+		/* gl98/gl99: bsscfg:wpa_auth 0xc0 makes the join FAIL (SET_SSID status 1, not associated), also without any mfp change: stay with the
+		 * legacy WLC_SET_WPA_AUTH 0x80 above, which associates. */
+		w3_get_text("mfp", 8);	/* just log the firmware's management-frame-protection default */
 	}
 
 	for (i = 0; i < sizeof(pmk); i++)
@@ -323,6 +336,7 @@ void wifi_w4(void (*kv)(const char *, uint64_t), void (*out)(const char *), void
 			w4_pump(250);
 			w5_rx_poll();
 		}
+		w5_counters("W5: firmware radio counters after the join (version | length << 16)");
 		kv("W5: rx post ring: our write index", w2_rg[1].wr);
 		kv("W5: rx post ring: chip read index (equal = the chip took every buffer)", w2_t16(w2_rg[1].ridx));
 		kv("W5: rx complete ring: chip write index", w2_t16(w2_rg[4].widx));
