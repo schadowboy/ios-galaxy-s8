@@ -3658,6 +3658,60 @@ static void w4_pump(uint32_t ms)
 	w2_k("W4: join wait finished after ms", w2_ms_since(t0));
 }
 
+/* ---- W5: the receive path. After association the access point starts the WPA2 handshake by sending an EAPOL-Key frame (ethertype 0x888e), so
+ * receiving it proves the data path without any transmit code. 32 buffers of 2 KiB behind the CLM copy; posted on H2D ring 1 (MSG_TYPE_RXBUF_POST 0x11,
+ * host_rxbuf_post_t 32 bytes: hdr, metadata_buf_len u16 @8, data_buf_len u16 @10, metadata addr @16, data addr @24), completed on D2H ring 4
+ * (MSG_TYPE_RX_CMPLT 0x12: request_id @4 = pktid, data_len u16 @20, data_offset u16 @22; the 802.3 frame starts at buffer + data_offset). ---- */
+#define W5_RX_BASE	0x8c030000UL
+#define W5_RX_BUFS	32u
+#define W5_RX_SZ	2048u
+#define PKTID_RX0	0x200u
+#define MT_RXBUF_POST	0x11
+#define MT_RX_CMPLT	0x12
+
+static uint32_t w5_rx_seen, w5_eapol;
+
+static int w5_rx_post_one(uint32_t i)
+{
+	struct w2_ring *r = &w2_rg[1];
+	uintptr_t it = w2_h2d_begin(r, MT_RXBUF_POST), b = W5_RX_BASE + (uintptr_t)i * W5_RX_SZ;
+
+	if (!it)
+		return -1;
+	w2_wr(it + 4, PKTID_RX0 + i);
+	w2_wr(it + 8, W5_RX_SZ << 16);			/* metadata_buf_len = 0 (low u16), data_buf_len = 2048 (high u16) */
+	w2_wr(it + 24, (uint32_t)b);
+	w2_wr(it + 28, (uint32_t)(b >> 32));
+	w2_h2d_commit(r);
+	return 0;
+}
+
+static void w5_rx_poll(void)
+{
+	struct w2_ring *r = &w2_rg[4];
+	uintptr_t d;
+
+	while ((d = w2_d2h_peek(r)) != 0) {
+		uint32_t type = w2_rd(d) & 0xff, pktid = w2_rd(d + 4);
+
+		if (type == MT_RX_CMPLT && pktid - PKTID_RX0 < W5_RX_BUFS) {
+			uint32_t idx = pktid - PKTID_RX0, w = w2_rd(d + 20), len = w & 0xffff, off = (w >> 16) & 0xffff;
+			uintptr_t b = W5_RX_BASE + (uintptr_t)idx * W5_RX_SZ + off;
+			uint32_t et = ((uint32_t)w3_b(b + 12) << 8) | w3_b(b + 13);
+
+			w5_rx_seen++;
+			if (w5_rx_seen <= 12)
+				w2_k("W5: rx frame (length << 32 | ethertype)", ((uint64_t)len << 32) | et);
+			if (et == 0x888e)
+				w5_eapol++;
+			(void)w5_rx_post_one(idx);	/* give the buffer back */
+		} else {
+			w2_k("W5: other item on the rx completion ring, type", type);
+		}
+		w2_d2h_done(r);
+	}
+}
+
 void wifi_w4(void (*kv)(const char *, uint64_t), void (*out)(const char *), void (*flush)(void), const char *cmdline);
 void wifi_w4(void (*kv)(const char *, uint64_t), void (*out)(const char *), void (*flush)(void), const char *cmdline)
 {
@@ -3722,6 +3776,14 @@ void wifi_w4(void (*kv)(const char *, uint64_t), void (*out)(const char *), void
 		psk[i] = 0;
 	w2_fl();
 
+	{	/* W5: receive buffers first: the AP's first handshake frame follows the association within milliseconds */
+		uint32_t posted = 0;
+
+		for (i = 0; i < W5_RX_BUFS; i++)
+			if (w5_rx_post_one(i) == 0)
+				posted++;
+		kv("W5: rx buffers posted", posted);
+	}
 	for (i = 0; i < sizeof(ss); i++)
 		ss[i] = 0;
 	ss[0] = (uint8_t)sl;			/* wlc_ssid_t: u32 SSID_len, u8 SSID[32] */
@@ -3741,6 +3803,7 @@ void wifi_w4(void (*kv)(const char *, uint64_t), void (*out)(const char *), void
 			int arc;
 
 			w4_pump(500);
+			w5_rx_poll();
 			arc = w2_ioctl(23u, "WLC_GET_BSSID", z, 8, 8, 8, 1500, &ar);
 			polls++;
 			if (arc == 0 && ar.cmplt && ar.status == 0) {
@@ -3750,6 +3813,14 @@ void wifi_w4(void (*kv)(const char *, uint64_t), void (*out)(const char *), void
 		}
 		kv("W4: association polls", polls);
 		kv("W4: associated (WLC_GET_BSSID answered 0), after ms (0 = never)", assoc_at);
+		if (assoc_at) {		/* W5: keep listening for the AP's handshake frame */
+			for (t = 0; t < 5000; t += 250) {
+				w2_us(250000);
+				w5_rx_poll();
+			}
+		}
+		kv("W5: rx frames seen", w5_rx_seen);
+		kv("W5: of them EAPOL (ethertype 0x888e)", w5_eapol);
 	}
 	kv("W4: SET_SSID status (0 ok, ffffffff none)", w4_set_ssid_st);
 	kv("W4: LINK up", w4_link);
