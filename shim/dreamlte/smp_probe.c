@@ -3556,11 +3556,23 @@ void wifi_w3(void (*kv)(const char *, uint64_t), void (*out)(const char *), void
 
 static uint32_t w4_set_ssid_st = 0xffffffffu, w4_link = 0, w4_psk_st = 0xffffffffu, w4_down = 0;
 
-/* copy the value of 'key' (e.g. "wifissid=") from the boot line, up to a space; returns its length (0 = absent) */
+static int w4_hex(char c)
+{
+	if (c >= '0' && c <= '9')
+		return c - '0';
+	if (c >= 'a' && c <= 'f')
+		return c - 'a' + 10;
+	if (c >= 'A' && c <= 'F')
+		return c - 'A' + 10;
+	return -1;
+}
+
+/* copy the value of 'key' (e.g. "wifissid=") from the boot line, up to a space; returns its length (0 = absent).
+ * A space inside a value is written %20 (any byte as %XX; a literal percent sign as %25): the boot line is split at spaces. */
 static uint32_t w4_arg(const char *cl, const char *key, char *dst, uint32_t max)
 {
 	for (uint32_t i = 0; cl[i]; i++) {
-		uint32_t m = 0, n = 0;
+		uint32_t m = 0, n = 0, q;
 
 		if (i && cl[i - 1] != ' ')
 			continue;
@@ -3568,9 +3580,16 @@ static uint32_t w4_arg(const char *cl, const char *key, char *dst, uint32_t max)
 			m++;
 		if (key[m])
 			continue;
-		while (cl[i + m + n] && cl[i + m + n] != ' ' && n < max - 1) {
-			dst[n] = cl[i + m + n];
-			n++;
+		q = i + m;
+		while (cl[q] && cl[q] != ' ' && n < max - 1) {
+			char c = cl[q];
+
+			if (c == '%' && w4_hex(cl[q + 1]) >= 0 && w4_hex(cl[q + 2]) >= 0) {
+				c = (char)((w4_hex(cl[q + 1]) << 4) | w4_hex(cl[q + 2]));
+				q += 2;
+			}
+			dst[n++] = c;
+			q++;
 		}
 		dst[n] = 0;
 		return n;

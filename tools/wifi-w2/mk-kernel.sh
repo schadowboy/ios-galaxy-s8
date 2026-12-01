@@ -36,7 +36,9 @@ static const uint8_t *s8wk_clm, *s8wk_clm_end;
 EOF
 sed -e '/^#include <stdint.h>$/d' "$W/tools/wifi-w2/wifi_w2.c"
 sed -e '/^#include <stdint.h>$/d' "$W/tools/wifi-w2/wifi_w3.c"
+sed -e '/^#include <stdint.h>$/d' "$W/tools/wifi-w2/wifi_w4.c"
 cat <<'EOF'
+extern char *PE_boot_args(void);        /* the kernel's boot-args string: wifissid=/wifipsk= are read from it by W4 (never committed) */
 
 /* ---- kernel glue (generated) ---- */
 static vm_offset_t s8wk_elbi, s8wk_cfg, s8wk_bar0, s8wk_tcm, s8wk_dma;
@@ -121,6 +123,10 @@ s8wifi_run(int mode)
 	wifi_w2(s8wk_kv, s8wk_out, s8wk_flush);
 	if (mode >= 3 && w2_ready) {
 		wifi_w3(s8wk_kv, s8wk_out, s8wk_flush);
+	}
+	if (mode >= 4 && w2_ready) {
+		/* WPA2-PSK join with wifissid=/wifipsk= from the boot line (a space in a value is written %20); only lengths are printed */
+		wifi_w4(s8wk_kv, s8wk_out, s8wk_flush, PE_boot_args());
 	}
 	return 0;
 }
