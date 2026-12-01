@@ -3766,6 +3766,16 @@ void wifi_w4(void (*kv)(const char *, uint64_t), void (*out)(const char *), void
 	(void)one;
 	w3_status("SET bsscfg:sup_wpa 0 1", rc, &rs);
 	w4_set32(WLC_SET_WPA_AUTH, "WLC_SET_WPA_AUTH WPA2_PSK", W4_WPA2_AUTH_PSK);
+	{
+		/* Samsung's wl_set_wpa_version: iovar "wpa_auth" per bsscfg (index 0) with WPA2_AUTH_PSK | WPA2_AUTH_UNSPECIFIED = 0x80 | 0x40; the host
+		 * supplicant, not the dongle, picks the key management. gl96/gl97 had only 0x80 through the legacy ioctl: the AP's EAPOL frame never came up. */
+		uint8_t wa[8] = { 0, 0, 0, 0, 0xc0, 0, 0, 0 }, mf[4] = { 0, 0, 0, 0 };
+
+		rc = w3_setvar("bsscfg:wpa_auth", wa, 8, &rs);
+		w3_status("SET bsscfg:wpa_auth 0 0xc0", rc, &rs);
+		rc = w3_setvar("mfp", mf, 4, &rs);
+		w3_status("SET mfp 0 (no management frame protection)", rc, &rs);
+	}
 
 	for (i = 0; i < sizeof(pmk); i++)
 		pmk[i] = 0;
