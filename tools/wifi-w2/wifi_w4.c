@@ -273,6 +273,13 @@ void wifi_w4(void (*kv)(const char *, uint64_t), void (*out)(const char *), void
 		kv("W4: event buffers posted", evp);
 	}
 	cons_from = w2_t32(w2_cons + 16);	/* where the firmware console is now: the join's own messages come after this */
+	{	/* with a host-side supplicant (the firmware has none) the association request needs the RSN IE from the host: WPA2, group+pairwise CCMP, AKM PSK */
+		static const uint8_t rsn[22] = { 0x30, 0x14, 0x01, 0x00, 0x00, 0x0f, 0xac, 0x04, 0x01, 0x00, 0x00, 0x0f, 0xac, 0x04,
+						 0x01, 0x00, 0x00, 0x0f, 0xac, 0x02, 0x00, 0x00 };
+
+		rc = w3_setvar("wpaie", rsn, sizeof(rsn), &rs);
+		w3_status("SET wpaie (RSN IE: CCMP, PSK)", rc, &rs);
+	}
 	for (i = 0; i < sizeof(ss); i++)
 		ss[i] = 0;
 	ss[0] = (uint8_t)sl;			/* wlc_ssid_t: u32 SSID_len, u8 SSID[32] */
@@ -306,6 +313,10 @@ void wifi_w4(void (*kv)(const char *, uint64_t), void (*out)(const char *), void
 			w4_pump(250);
 			w5_rx_poll();
 		}
+		kv("W5: rx post ring: our write index", w2_rg[1].wr);
+		kv("W5: rx post ring: chip read index (equal = the chip took every buffer)", w2_t16(w2_rg[1].ridx));
+		kv("W5: rx complete ring: chip write index", w2_t16(w2_rg[4].widx));
+		kv("W5: PCIe2 MAILBOXINT", w2_rd(W2_BAR0 + W2_REG_MBINT));
 		kv("W5: rx frames seen", w5_rx_seen);
 		kv("W5: of them EAPOL (ethertype 0x888e)", w5_eapol);
 		{	/* is the association real? what the firmware itself says (nothing private is printed: no BSSID, SSID text or MAC) */
