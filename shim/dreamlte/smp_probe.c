@@ -3633,6 +3633,9 @@ static void w4_on_event(uintptr_t d)
 			w2_k("W4: EVENT DEAUTH/DISASSOC type|reason", ((uint64_t)et << 32) | rsn);
 		} else if (et == WLC_E_AUTH || et == WLC_E_ASSOC) {
 			w2_k("W4: EVENT AUTH/ASSOC type|status", ((uint64_t)et << 32) | st);
+		} else if (et == 25u) {	/* WLC_E_EAPOL_MSG: some dongle builds hand the handshake frames up as events, not as rx buffers */
+			w2_k("W4: EVENT EAPOL_MSG status|reason", ((uint64_t)st << 32) | rsn);
+			w2_k("W4:   its datalen (event_data_len u16 @12 of the D2H item)", w2_rd(d + 12) & 0xffff);
 		}
 	}
 	w3_on_event(d);
@@ -3868,6 +3871,12 @@ void wifi_w4(void (*kv)(const char *, uint64_t), void (*out)(const char *), void
 			w4_pump(250);
 			w5_rx_poll();
 		}
+		for (i = 0; i < 16; i++)	/* every WLC event type seen so far (type << 32 | count) */
+			if (w3_evt_cnt[i])
+				kv("W4: WLC event type count (type<<32|count)", ((uint64_t)w3_evt_type[i] << 32) | w3_evt_cnt[i]);
+		for (i = 0; i < 64; i++)
+			if (w2_typecnt[i])
+				kv("W4: D2H control message type count (type<<32|count)", ((uint64_t)i << 32) | w2_typecnt[i]);
 		w5_counters("W5: firmware radio counters after the join (version | length << 16)");
 		kv("W5: rx post ring: our write index", w2_rg[1].wr);
 		kv("W5: rx post ring: chip read index (equal = the chip took every buffer)", w2_t16(w2_rg[1].ridx));
