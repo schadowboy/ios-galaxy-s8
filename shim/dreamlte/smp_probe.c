@@ -2903,7 +2903,7 @@ static int w3_clmload(void)
 		buf[k + 6] = (uint8_t)(n >> 16);
 		buf[k + 7] = (uint8_t)(n >> 24);
 		for (i = 0; i < n; i++)
-			buf[k + 12 + i] = wifi_clm[off + i];
+			buf[k + 12 + i] = ((const volatile uint8_t *)wifi_clm)[off + i];	/* volatile: no vector loads at odd offsets (SCTLR.A is set in the kernel) */
 		plen = (12 + n + 7) & ~7u;
 		k += plen;
 		rc = (uint32_t)w2_ioctl(WLC_SET_VAR, "clmload chunk", buf, k, k, k, 3000, &rs);

@@ -1,0 +1,22 @@
+--- a/bsd/dev/s8_wifi.c
++++ b/bsd/dev/s8_wifi.c
+@@ -6,8 +6,8 @@
+ #pragma clang diagnostic ignored "-Weverything"
+ /* The boot firmware leaves SCTLR_EL1.A (alignment check) set: loader log "SCTLR=0x30c5183e" has bit 1, and the kernel inherits it, so ANY
+  * unaligned access faults. At -O2 the compiler turned "buf[k + i] = clm[off + i]" into 32-byte vector loads at arbitrary addresses
+- * (gl86/gl87: "Unaligned kernel data abort" at an ldp q0,q1 in wifi_w3). This file is slow-path control code: no optimisation, loops stay bytewise. */
+-#pragma clang optimize off
++ * (gl86/gl87: "Unaligned kernel data abort" at an ldp q0,q1 in wifi_w3): wifi_w3.c now reads the blob through a volatile pointer.
++ * (gl89 tried "#pragma clang optimize off" for the whole file: the kernel then died within seconds without a log, probably the stack.) */
+ #include <sys/param.h>
+ #include <sys/systm.h>
+ #include <stdint.h>
+@@ -1165,7 +1165,7 @@
+ 		buf[k + 6] = (uint8_t)(n >> 16);
+ 		buf[k + 7] = (uint8_t)(n >> 24);
+ 		for (i = 0; i < n; i++)
+-			buf[k + 12 + i] = wifi_clm[off + i];
++			buf[k + 12 + i] = ((const volatile uint8_t *)wifi_clm)[off + i];	/* volatile: no vector loads at odd offsets (SCTLR.A is set in the kernel) */
+ 		plen = (12 + n + 7) & ~7u;
+ 		k += plen;
+ 		rc = (uint32_t)w2_ioctl(WLC_SET_VAR, "clmload chunk", buf, k, k, k, 3000, &rs);

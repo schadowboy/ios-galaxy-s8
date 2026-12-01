@@ -16,8 +16,8 @@ cat <<'EOF'
 #pragma clang diagnostic ignored "-Weverything"
 /* The boot firmware leaves SCTLR_EL1.A (alignment check) set: loader log "SCTLR=0x30c5183e" has bit 1, and the kernel inherits it, so ANY
  * unaligned access faults. At -O2 the compiler turned "buf[k + i] = clm[off + i]" into 32-byte vector loads at arbitrary addresses
- * (gl86/gl87: "Unaligned kernel data abort" at an ldp q0,q1 in wifi_w3). This file is slow-path control code: no optimisation, loops stay bytewise. */
-#pragma clang optimize off
+ * (gl86/gl87: "Unaligned kernel data abort" at an ldp q0,q1 in wifi_w3): wifi_w3.c now reads the blob through a volatile pointer.
+ * (gl89 tried "#pragma clang optimize off" for the whole file: the kernel then died within seconds without a log, probably the stack.) */
 #include <sys/param.h>
 #include <sys/systm.h>
 #include <stdint.h>
