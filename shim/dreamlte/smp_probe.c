@@ -3696,8 +3696,16 @@ void wifi_w4(void (*kv)(const char *, uint64_t), void (*out)(const char *), void
 	w4_set32(WLC_SET_INFRA, "WLC_SET_INFRA 1", 1);
 	w4_set32(WLC_SET_AUTH, "WLC_SET_AUTH 0 (open)", 0);
 	w4_set32(WLC_SET_WSEC, "WLC_SET_WSEC AES", W4_AES_ENABLED);
-	rc = w3_setvar("sup_wpa", one, 4, &rs);
-	w3_status("SET sup_wpa 1", rc, &rs);
+	w3_get_text("cap", 256);	/* firmware capability list: does it name the supplicant ('sup')? */
+	{
+		/* brcmfmac sends this one as a bsscfg iovar: name "bsscfg:sup_wpa", data = u32 bsscfg index (0), u32 value (1) (gl93: the plain
+		 * "sup_wpa" gave BCME_UNSUPPORTED and WLC_SET_WSEC_PMK then BCME_BADARG: the PMK needs the firmware supplicant on first) */
+		uint8_t bc[8] = { 0, 0, 0, 0, 1, 0, 0, 0 };
+
+		rc = w3_setvar("bsscfg:sup_wpa", bc, 8, &rs);
+	}
+	(void)one;
+	w3_status("SET bsscfg:sup_wpa 0 1", rc, &rs);
 	w4_set32(WLC_SET_WPA_AUTH, "WLC_SET_WPA_AUTH WPA2_PSK", W4_WPA2_AUTH_PSK);
 
 	for (i = 0; i < sizeof(pmk); i++)
@@ -3723,7 +3731,26 @@ void wifi_w4(void (*kv)(const char *, uint64_t), void (*out)(const char *), void
 	w3_status("WLC_SET_SSID (join started)", rc, &rs);
 	w2_fl();
 
-	w4_pump(W4_JOIN_MS);
+	/* events do not arrive in this setup (W3a result bit 6 never set): ask the firmware directly, WLC_GET_BSSID (23) answers 0 only while associated */
+	{
+		uint32_t t, polls = 0, assoc_at = 0;
+
+		for (t = 0; t < W4_JOIN_MS; t += 500) {
+			uint8_t z[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
+			struct w2_resp ar;
+			int arc;
+
+			w4_pump(500);
+			arc = w2_ioctl(23u, "WLC_GET_BSSID", z, 8, 8, 8, 1500, &ar);
+			polls++;
+			if (arc == 0 && ar.cmplt && ar.status == 0) {
+				assoc_at = t + 500;
+				break;
+			}
+		}
+		kv("W4: association polls", polls);
+		kv("W4: associated (WLC_GET_BSSID answered 0), after ms (0 = never)", assoc_at);
+	}
 	kv("W4: SET_SSID status (0 ok, ffffffff none)", w4_set_ssid_st);
 	kv("W4: LINK up", w4_link);
 	kv("W4: PSK_SUP status (6 keyed, ffffffff none)", w4_psk_st);
