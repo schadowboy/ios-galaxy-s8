@@ -1,0 +1,54 @@
+--- a/bsd/dev/s8_wifi.c
++++ b/bsd/dev/s8_wifi.c
+@@ -1897,7 +1897,9 @@
+ 			w2_k("W4: EVENT AUTH/ASSOC type|status", ((uint64_t)et << 32) | st);
+ 		} else if (et == 25u) {	/* WLC_E_EAPOL_MSG: some dongle builds hand the handshake frames up as events, not as rx buffers */
+ 			w2_k("W4: EVENT EAPOL_MSG status|reason", ((uint64_t)st << 32) | rsn);
+-			w2_k("W4:   its datalen (event_data_len u16 @12 of the D2H item)", w2_rd(d + 12) & 0xffff);
++			/* the EAPOL frame is the event data, after wl_event_msg_t: datalen BE32 @44, data @72; words 0,1 = 01 03 len len | 02 keyinfo(2) keylen(2) */
++			w2_k("W4:   EAPOL datalen", w3_be32(b + 44));
++			w2_k("W4:   EAPOL words 0,1 (version type length | descriptor keyinfo keylength)", ((uint64_t)w3_be32(b + 72) << 32) | w3_be32(b + 76));
+ 		}
+ 	}
+ 	w3_on_event(d);
+@@ -2037,28 +2039,25 @@
+ 	rc = w3_setvar("event_msgs", mask, 16, &rs);
+ 	w3_status("SET event_msgs all", rc, &rs);
+ 
+-	/* order as wl_cfg80211 connect: infra, auth open, wsec AES, sup_wpa 1, wpa_auth WPA2-PSK, pmk passphrase, ssid */
+-	w4_set32(10u, "WLC_SET_PROMISC 1 (diagnostic: the firmware hands up every frame it receives)", 1);
++	/*
++	 * Order as brcmfmac / Samsung's connect: wpa_auth FIRST, then auth type, wsec (AES), THEN sup_wpa, then the passphrase (PMK), then the SSID.
++	 * gl93-gl102 turned sup_wpa on BEFORE wpa_auth: "BCME_UNSUPPORTED", and WSEC_PMK then "BCME_BADARG". But the dongle DOES have a supplicant: gl102 saw
++	 * WLC_E_EAPOL_MSG events (type 25, four of them: the AP's first handshake frame, retransmitted) and the AP then deauthenticated us (reason 2 =
++	 * handshake timeout). (bsscfg:wpa_auth 0xc0 makes the join fail: stay with the legacy WLC_SET_WPA_AUTH 0x80.)
++	 */
+ 	w4_set32(WLC_SET_INFRA, "WLC_SET_INFRA 1", 1);
++	w4_set32(WLC_SET_WPA_AUTH, "WLC_SET_WPA_AUTH WPA2_PSK", W4_WPA2_AUTH_PSK);
+ 	w4_set32(WLC_SET_AUTH, "WLC_SET_AUTH 0 (open)", 0);
+ 	w4_set32(WLC_SET_WSEC, "WLC_SET_WSEC AES", W4_AES_ENABLED);
+-	w3_get_text("cap", 256);	/* firmware capability list: does it name the supplicant ('sup')? */
+ 	{
+-		/* brcmfmac sends this one as a bsscfg iovar: name "bsscfg:sup_wpa", data = u32 bsscfg index (0), u32 value (1) (gl93: the plain
+-		 * "sup_wpa" gave BCME_UNSUPPORTED and WLC_SET_WSEC_PMK then BCME_BADARG: the PMK needs the firmware supplicant on first) */
+ 		uint8_t bc[8] = { 0, 0, 0, 0, 1, 0, 0, 0 };
+ 
+ 		rc = w3_setvar("bsscfg:sup_wpa", bc, 8, &rs);
+-	}
+-	(void)one;
+-	w3_status("SET bsscfg:sup_wpa 0 1", rc, &rs);
+-	w4_set32(WLC_SET_WPA_AUTH, "WLC_SET_WPA_AUTH WPA2_PSK", W4_WPA2_AUTH_PSK);
+-	{
+-		/* Samsung's wl_set_wpa_version: iovar "wpa_auth" per bsscfg (index 0) with WPA2_AUTH_PSK | WPA2_AUTH_UNSPECIFIED = 0x80 | 0x40; the host
+-		 * supplicant, not the dongle, picks the key management. gl96/gl97 had only 0x80 through the legacy ioctl: the AP's EAPOL frame never came up. */
+-		/* gl98/gl99: bsscfg:wpa_auth 0xc0 makes the join FAIL (SET_SSID status 1, not associated), also without any mfp change: stay with the
+-		 * legacy WLC_SET_WPA_AUTH 0x80 above, which associates. */
+-		w3_get_text("mfp", 8);	/* just log the firmware's management-frame-protection default */
++		w3_status("SET bsscfg:sup_wpa 0 1 (after wpa_auth and wsec)", rc, &rs);
++		if (rc != 0 || !rs.cmplt || rs.status != 0) {
++			rc = w3_setvar("sup_wpa", one, 4, &rs);
++			w3_status("SET sup_wpa 1 (plain, after wpa_auth and wsec)", rc, &rs);
++		}
+ 	}
+ 
+ 	for (i = 0; i < sizeof(pmk); i++)
