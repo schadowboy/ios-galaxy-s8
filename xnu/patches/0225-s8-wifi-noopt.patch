@@ -1,0 +1,13 @@
+--- a/bsd/dev/s8_wifi.c
++++ b/bsd/dev/s8_wifi.c
+@@ -4,6 +4,10 @@
+  * link up, firmware running, rings NOT set up). Entry: s8wifi_run(), called from the s8wifi thread (a5xelte_touch.c, boot-arg s8wifi=2).
+  */
+ #pragma clang diagnostic ignored "-Weverything"
++/* The boot firmware leaves SCTLR_EL1.A (alignment check) set: loader log "SCTLR=0x30c5183e" has bit 1, and the kernel inherits it, so ANY
++ * unaligned access faults. At -O2 the compiler turned "buf[k + i] = clm[off + i]" into 32-byte vector loads at arbitrary addresses
++ * (gl86/gl87: "Unaligned kernel data abort" at an ldp q0,q1 in wifi_w3). This file is slow-path control code: no optimisation, loops stay bytewise. */
++#pragma clang optimize off
+ #include <sys/param.h>
+ #include <sys/systm.h>
+ #include <stdint.h>
