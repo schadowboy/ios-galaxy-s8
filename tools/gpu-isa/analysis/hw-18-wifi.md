@@ -46,3 +46,18 @@ attaching to the running dongle, ioctl channel only, logging the firmware versio
 - NEXT: stage 3 = wifi_w3 (CLM, country, radio up, scan) + W4 (join, credentials from the boot line only). Problem: the CLM blob is proprietary and
   cannot be in the git-built kernel: the loader leaves it in its own image and passes its physical address + size as a boot-arg (to be written).
   Then the data path (flow rings, rx buffers, DMA) + ifnet en0, then the IO80211 stand-in. User chose all steps (1-3), 2026-11-30.
+
+## 2026-12-01 RESULTS ON THE PHONE (kernel stages 3 and 4; patches 0222-0227, payload compression)
+- Stage 3 (s8wifi=3) PASS from the kernel (gl92): CLM (from the loader's copy at 0x8c020000), country, radio up, legacy scan found networks: W3a result 0x1f.
+- Layer-2 JOIN from the kernel (gl94, s8wifi=4): WLC_SET_INFRA/AUTH/WSEC/WPA_AUTH + WLC_SET_SSID -> WLC_GET_BSSID answered 0 after 2.5 s = the chip ASSOCIATED
+  with a WPA2-PSK network. But: this firmware has NO supplicant: "sup_wpa" and "bsscfg:sup_wpa" are BCME_UNSUPPORTED and WLC_SET_WSEC_PMK is BCME_BADARG
+  (Samsung's driver uses wpa_supplicant on the host). Association events (WLC_E_*) never reach the host in this setup (W3a bit 6 never set).
+- So a working join needs: the DATA PATH (flow ring create, rx buffer post, tx post, D2H completions: stage 5 in the MSGBUF notes, PROGRESS-W4.md section 2) +
+  a host WPA2-PSK supplicant (PBKDF2-HMAC-SHA1 4096 rounds, PRF, EAPOL 4-way handshake with MIC, AES key unwrap for the GTK, key install with WLC_SET_KEY / "wsec_key",
+  then CCMP is done by the firmware) + DHCP; then ifnet en0 and the IO80211 stand-in for iOS.
+- Gotchas found on the way (all fixed or noted): (1) the boot firmware leaves SCTLR_EL1.A set (loader log SCTLR=0x30c5183e): ANY unaligned access faults, even in normal memory;
+  -O2 vectorised a byte copy into 32-byte loads (use volatile reads for such copies); a whole-file "optimize off" killed the kernel (stack). (2) the loader's direct
+  cntpct timing loop never returned in the kernel (use mach_absolute_time()/delay()). (3) never drop vm_compression_limit=524288, s8dvfs_ms=100, s8panicwait=30 from the boot line:
+  without them the kernel died within seconds, silently (gl87-gl91). (4) after adb reboot the phone is still listed as "recovery" for a few seconds: wait for it to go down first
+  (tmp waitrec2.sh) or you read the PREVIOUS run's log. (5) the 16 MiB payload window was full: mkpayload.py --lz4 (S8_LZ4=1) + loader lz4dec.h: payload 16.78 MB -> 7.57 MB.
+- Credentials never go in git/logs: they live only in the private build script (job tmp dir); the join test images and logs that held them were deleted/scrubbed 2026-12-01.
