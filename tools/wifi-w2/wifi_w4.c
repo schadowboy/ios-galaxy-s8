@@ -177,8 +177,13 @@ static void w5_counters(const char *when)
 		return;
 	}
 	w2_k(when, w5_resp_word(&rs, 0));	/* version | length << 16 */
-	for (i = 1; i < 41; i++)
-		w2_k("W5:   cnt word", ((uint64_t)i << 32) | w5_resp_word(&rs, 4 * i));
+	/* version 30: an xtlv list (id u16, len u16, data); the chip has two radio slices: print every NON-ZERO word of the 1224-byte reply (index << 32 | word) */
+	for (i = 1; i < 306; i++) {
+		uint32_t w = w5_resp_word(&rs, 4 * i);
+
+		if (w)
+			w2_k("W5:   cnt word", ((uint64_t)i << 32) | w);
+	}
 }
 
 static void w5_rx_poll(void)
@@ -242,6 +247,7 @@ void wifi_w4(void (*kv)(const char *, uint64_t), void (*out)(const char *), void
 	w3_status("SET event_msgs all", rc, &rs);
 
 	/* order as wl_cfg80211 connect: infra, auth open, wsec AES, sup_wpa 1, wpa_auth WPA2-PSK, pmk passphrase, ssid */
+	w4_set32(10u, "WLC_SET_PROMISC 1 (diagnostic: the firmware hands up every frame it receives)", 1);
 	w4_set32(WLC_SET_INFRA, "WLC_SET_INFRA 1", 1);
 	w4_set32(WLC_SET_AUTH, "WLC_SET_AUTH 0 (open)", 0);
 	w4_set32(WLC_SET_WSEC, "WLC_SET_WSEC AES", W4_AES_ENABLED);
