@@ -1,0 +1,18 @@
+--- a/bsd/dev/s8_wifi.c
++++ b/bsd/dev/s8_wifi.c
+@@ -2031,12 +2031,12 @@
+ 	{
+ 		/* Samsung's wl_set_wpa_version: iovar "wpa_auth" per bsscfg (index 0) with WPA2_AUTH_PSK | WPA2_AUTH_UNSPECIFIED = 0x80 | 0x40; the host
+ 		 * supplicant, not the dongle, picks the key management. gl96/gl97 had only 0x80 through the legacy ioctl: the AP's EAPOL frame never came up. */
+-		uint8_t wa[8] = { 0, 0, 0, 0, 0xc0, 0, 0, 0 }, mf[4] = { 0, 0, 0, 0 };
++		uint8_t wa[8] = { 0, 0, 0, 0, 0xc0, 0, 0, 0 };
+ 
+ 		rc = w3_setvar("bsscfg:wpa_auth", wa, 8, &rs);
+ 		w3_status("SET bsscfg:wpa_auth 0 0xc0", rc, &rs);
+-		rc = w3_setvar("mfp", mf, 4, &rs);
+-		w3_status("SET mfp 0 (no management frame protection)", rc, &rs);
++		/* gl98: with "mfp 0" added the join FAILED (SET_SSID status 1, not associated): leave the firmware's default and just log it */
++		w3_get_text("mfp", 8);
+ 	}
+ 
+ 	for (i = 0; i < sizeof(pmk); i++)
