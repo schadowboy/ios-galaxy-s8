@@ -1,0 +1,73 @@
+--- a/bsd/dev/s8_wifi.c
++++ b/bsd/dev/s8_wifi.c
+@@ -1933,6 +1933,11 @@
+ 
+ static uint32_t w5_rx_seen, w5_eapol;
+ 
++static uint32_t w5_resp_word(const struct w2_resp *rs, uint32_t off)
++{
++	return w2_rd(W2_DMA_BASE + (rs->pktid == PKTID_RESP1 ? L_RESP1 : L_RESP0) + off);
++}
++
+ static int w5_rx_post_one(uint32_t i)
+ {
+ 	struct w2_ring *r = &w2_rg[1];
+@@ -1980,7 +1985,7 @@
+ 	struct w2_resp rs;
+ 	char ssid[33], psk[65];
+ 	uint8_t one[4] = { 1, 0, 0, 0 }, mask[16], pmk[68], ss[36];
+-	uint32_t sl, pl, i;
++	uint32_t sl, pl, i, cons_from = 0;
+ 	int rc;
+ 
+ 	w2_kv = kv;
+@@ -2046,6 +2051,16 @@
+ 				posted++;
+ 		kv("W5: rx buffers posted", posted);
+ 	}
++	if (!w3_ev_posted) {	/* W3 posts the event buffers only when its legacy scan found nothing: without them no join event can ever arrive (gl95) */
++		uint32_t evp = 0;
++
++		for (i = 0; i < EVT_BUFS; i++)
++			if (w3_post_event(i) == 0)
++				evp++;
++		w3_ev_posted = evp;
++		kv("W4: event buffers posted", evp);
++	}
++	cons_from = w2_t32(w2_cons + 16);	/* where the firmware console is now: the join's own messages come after this */
+ 	for (i = 0; i < sizeof(ss); i++)
+ 		ss[i] = 0;
+ 	ss[0] = (uint8_t)sl;			/* wlc_ssid_t: u32 SSID_len, u8 SSID[32] */
+@@ -2075,14 +2090,27 @@
+ 		}
+ 		kv("W4: association polls", polls);
+ 		kv("W4: associated (WLC_GET_BSSID answered 0), after ms (0 = never)", assoc_at);
+-		if (assoc_at) {		/* W5: keep listening for the AP's handshake frame */
+-			for (t = 0; t < 5000; t += 250) {
+-				w2_us(250000);
+-				w5_rx_poll();
+-			}
++		for (t = 0; t < 5000; t += 250) {	/* W5: keep listening (events and rx frames) for the AP's handshake frame */
++			w4_pump(250);
++			w5_rx_poll();
+ 		}
+ 		kv("W5: rx frames seen", w5_rx_seen);
+ 		kv("W5: of them EAPOL (ethertype 0x888e)", w5_eapol);
++		{	/* is the association real? what the firmware itself says (nothing private is printed: no BSSID, SSID text or MAC) */
++			uint8_t z[40] = { 0 };
++			struct w2_resp r2;
++
++			(void)w2_ioctl(23u, "WLC_GET_BSSID", z, 8, 8, 8, 1500, &r2);
++			kv("W5: GET_BSSID status", (uint32_t)r2.status);
++			kv("W5: GET_BSSID reply has non-zero bytes", (w5_resp_word(&r2, 0) != 0) || ((w5_resp_word(&r2, 4) & 0xffff) != 0));
++			(void)w2_ioctl(25u, "WLC_GET_SSID", z, 36, 36, 36, 1500, &r2);
++			kv("W5: GET_SSID status", (uint32_t)r2.status);
++			kv("W5: GET_SSID length field (our SSID has 12)", w5_resp_word(&r2, 0));
++			(void)w2_ioctl(127u, "WLC_GET_RSSI", z, 4, 4, 4, 1500, &r2);
++			kv("W5: GET_RSSI status", (uint32_t)r2.status);
++			kv("W5: GET_RSSI (signed dBm, two's complement)", w5_resp_word(&r2, 0));
++		}
++		w2_console(w2_cons, cons_from, "W4: firmware console during the join: ");
+ 	}
+ 	kv("W4: SET_SSID status (0 ok, ffffffff none)", w4_set_ssid_st);
+ 	kv("W4: LINK up", w4_link);
