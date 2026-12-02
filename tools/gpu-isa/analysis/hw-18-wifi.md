@@ -133,3 +133,10 @@ attaching to the running dongle, ioctl channel only, logging the firmware versio
   quiet ~30 s before en0 existed.
 - Fix 0250: boot WITHOUT s8iokitquiet; S8WiFiNet calls IOService::iokitDaemonLaunched() right after registering the interface, releasing the original
   hold: the first quiet then includes en0. (If the join fails, the hold stays: same as before 0246.)
+
+## PASS 2026-12-02 23:57: iOS configures and uses en0 (gl116, patches 0241-0250, boot: wifiprobe=8 s8wifi=6 [s8nctrace=1], NO s8iokitquiet)
+- configd wrote the first network configuration (preferences.plist-lock/-new/rename), enabled en0, flags 0x8863 (UP, RUNNING), ran its own DHCP and set
+  IPv4 192.168.179.3; 110 s: system sent ARP 15, IPv4 326 (DHCP 2), IPv6 1549; rx 1907 / tx 1890, tx drops 0, deauth 0, no panic. apsd, trustd, timed started.
+- Open: 308 received frames dropped in a burst (S8IO_QLEN 16: enlarge / drain faster); data thread polls every 2 ms (no IRQ); join has no retry (one boot
+  failed to associate); no GTK rekey handling; DHCP/credentials only from boot args; Settings > Wi-Fi needs IO80211 (separate); Wi-Fi is only in test
+  images (the clean image gl73 predates it and carries no credentials).
