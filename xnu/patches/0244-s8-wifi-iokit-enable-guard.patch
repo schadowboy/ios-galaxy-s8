@@ -1,0 +1,60 @@
+--- a/iokit/IOKit/network/S8WiFiNet.cpp
++++ b/iokit/IOKit/network/S8WiFiNet.cpp
+@@ -29,6 +29,8 @@
+ 
+ public:
+ 	IOEthernetInterface *netif;
++	volatile bool up;	/* between enable() and disable(): only then does the interface have its BSD side (gl108: inputPacket before that panics, "_backingIfnet") */
++	uint32_t early;		/* frames dropped because the system had not enabled the interface yet */
+ 
+ 	virtual bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
+ 	virtual IOReturn getHardwareAddress(IOEthernetAddress *addr) APPLE_KEXT_OVERRIDE;
+@@ -89,12 +91,14 @@
+ S8WiFiNet::enable(IONetworkInterface *interface)
+ {
+ 	IOLog("S8NET: interface enabled by the system\n");
++	up = true;
+ 	return kIOReturnSuccess;
+ }
+ 
+ IOReturn
+ S8WiFiNet::disable(IONetworkInterface *interface)
+ {
++	up = false;
+ 	IOLog("S8NET: interface disabled by the system\n");
+ 	return kIOReturnSuccess;
+ }
+@@ -166,6 +170,10 @@
+ 	if (gS8Net == NULL || gS8Net->netif == NULL) {
+ 		return;
+ 	}
++	if (!gS8Net->up) {
++		gS8Net->early++;
++		return;
++	}
+ 	m = gS8Net->allocatePacket(len);
+ 	if (m == NULL) {
+ 		return;
+@@ -189,8 +197,20 @@
+ 	}
+ 	o = gS8Net->netif->copyProperty("BSD Name");
+ 	name = OSDynamicCast(OSString, o);
+-	IOLog("S8NET: BSD name %s, unit %u, interface state 0x%x\n", name ? name->getCStringNoCopy() : "(not named yet)",
+-	    (unsigned)gS8Net->netif->getUnitNumber(), (unsigned)gS8Net->netif->getInterfaceState());
++	IOLog("S8NET: BSD name %s, unit %u, interface state 0x%x, enabled %d, frames dropped before that %u\n", name ? name->getCStringNoCopy() : "(not named yet)",
++	    (unsigned)gS8Net->netif->getUnitNumber(), (unsigned)gS8Net->netif->getInterfaceState(), (int)gS8Net->up, gS8Net->early);
++	{
++		OSDictionary *match = IOService::serviceMatching("IONetworkStack");
++		IOService *stack = match ? IOService::copyMatchingService(match) : NULL;
++
++		IOLog("S8NET: IONetworkStack %s\n", stack ? "is running" : "is NOT running");
++		if (stack) {
++			stack->release();
++		}
++		if (match) {
++			match->release();
++		}
++	}
+ 	if (o) {
+ 		o->release();
+ 	}
