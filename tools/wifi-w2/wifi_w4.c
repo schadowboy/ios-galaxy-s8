@@ -143,7 +143,7 @@ static void w4_pump(uint32_t ms)
 /* ---- W5: the receive path. After association the access point starts the WPA2 handshake by sending an EAPOL-Key frame (ethertype 0x888e), so
  * receiving it proves the data path without any transmit code. 32 buffers of 2 KiB behind the CLM copy; posted on H2D ring 1 (MSG_TYPE_RXBUF_POST 0x11,
  * host_rxbuf_post_t 32 bytes: hdr, metadata_buf_len u16 @8, data_buf_len u16 @10, metadata addr @16, data addr @24), completed on D2H ring 4
- * (MSG_TYPE_RX_CMPLT 0x12: request_id @4 = pktid, data_len u16 @20, data_offset u16 @22; the 802.3 frame starts at buffer + data_offset). ---- */
+ * (MSG_TYPE_RX_CMPLT 0x12: request_id @4 = pktid, data_len u16 @14, data_offset u16 @16; the 802.3 frame starts at buffer + data_offset). ---- */
 #define W5_RX_BASE	0x8c030000UL
 #define W5_RX_BUFS	32u
 #define W5_RX_SZ	2048u
@@ -154,8 +154,11 @@ static void w4_pump(uint32_t ms)
 static uint32_t w5_rx_seen, w5_eapol;
 static uint8_t w7_rx[640];		/* one received IPv4 packet for the DHCP client (W7) */
 static uint32_t w7_xid;
-static struct dhcp_reply w7_rep;
-static int w7_wait, w7_got;		/* w7_wait: a DHCP exchange is running; w7_got: the reply type that arrived */
+static struct dhcp_reply w7_rep, w7_tmp;
+static int w7_wait, w7_got, w7_want, w7_ok;	/* w7_wait: a DHCP exchange is running; w7_got: the reply type that arrived; w7_ok: we have a lease */
+static void (*w5_sink)(uintptr_t b, uint32_t len);	/* the network interface (kernel only, s8_en0.c): takes every received frame */
+static uint32_t w6_tx_posted, w6_tx_done;		/* TX buffers in flight: posted minus completed */
+static int w6_quiet;					/* set once the data path runs permanently: no per-packet prints */
 
 static uint32_t w5_resp_word(const struct w2_resp *rs, uint32_t off)
 {
@@ -227,9 +230,15 @@ static void w5_rx_poll(void)
 
 				for (i = 0; i < len - 14; i++)
 					w7_rx[i] = w3_b(b + 14 + i);
-				if (dhcp_parse(w7_rx, len - 14, w7_xid, &w7_rep) == 0)
-					w7_got = w7_rep.type;
+				/* parse into a scratch struct: dhcp_parse clears it first, so a later unrelated packet must not wipe the lease */
+				if (dhcp_parse(w7_rx, len - 14, w7_xid, &w7_tmp) == 0 && (w7_tmp.type == w7_want || w7_tmp.type == DHCP_NAK)) {
+					for (i = 0; i < sizeof(w7_rep); i++)
+						((volatile uint8_t *)&w7_rep)[i] = ((volatile uint8_t *)&w7_tmp)[i];
+					w7_got = w7_tmp.type;
+				}
 			}
+			if (w5_sink && len >= 14)
+				w5_sink(b, len);
 			(void)w5_rx_post_one(idx);	/* give the buffer back */
 		} else {
 			w2_k("W5: other item on the rx completion ring, type", type);
@@ -370,8 +379,10 @@ static int w6_tx_frame(const uint8_t *da, uint32_t ethertype, const uint8_t *dat
 	uint32_t i = w6_tx_next++ % W6_TX_BUFS, j;
 	uintptr_t b = W6_TX_BASE + (uintptr_t)i * 2048, it;
 
-	if (!w6_flow_ok)
+	if (!w6_flow_ok || len > 2048)
 		return -1;
+	if (w6_tx_posted - w6_tx_done >= W6_TX_BUFS)		/* every buffer is still owned by the chip */
+		return -4;
 	for (j = 0; j < len; j++)
 		*(volatile uint8_t *)W2_VA(b + j) = data[j];
 	it = w2_h2d_begin(&w6_flow, MT_TX_POST);
@@ -386,6 +397,7 @@ static int w6_tx_frame(const uint8_t *da, uint32_t ethertype, const uint8_t *dat
 	w2_wr(it + 36, (uint32_t)(b >> 32));
 	w2_wr(it + 40, len << 16);						/* metadata_buf_len 0 | data_len @42 */
 	w2_h2d_commit(&w6_flow);
+	w6_tx_posted++;
 	return 0;
 }
 
@@ -400,8 +412,12 @@ static void w6_tx_poll(void)
 	uintptr_t d;
 
 	while ((d = w2_d2h_peek(r)) != 0) {
-		w2_k("W6: tx status item (type << 32 | status word @8)", ((uint64_t)(w2_rd(d) & 0xff) << 32) | w2_rd(d + 8));
-		w2_k("W6:   metadata_len | tx_status << 16 (tx_status 0 = acked on air)", w2_rd(d + 12));
+		if ((w2_rd(d) & 0xff) == 0x10u)		/* TX_STATUS: one buffer is free again */
+			w6_tx_done++;
+		if (!w6_quiet) {
+			w2_k("W6: tx status item (type << 32 | status word @8)", ((uint64_t)(w2_rd(d) & 0xff) << 32) | w2_rd(d + 8));
+			w2_k("W6:   metadata_len | tx_status << 16 (tx_status 0 = acked on air)", w2_rd(d + 12));
+		}
 		w2_d2h_done(r);
 	}
 }
@@ -502,6 +518,7 @@ static int w7_exchange(int send_type, int want_type, const uint8_t *want_ip, con
 	for (try = 0; try < 5; try++) {
 		n = dhcp_build(pkt, send_type, w6_mac, w7_xid, want_ip, server);
 		w7_got = 0;
+		w7_want = want_type;
 		rc = w6_tx_frame(bcast, 0x0800u, pkt, n);
 		w2_k("W7: DHCP message posted (type << 32 | result, 0 = ok)", ((uint64_t)(uint32_t)send_type << 32) | (uint32_t)rc);
 		for (t = 0; t < 1500; t += 100) {
@@ -533,6 +550,7 @@ static void w7_dhcp(void)
 		got = w7_exchange(DHCP_REQUEST, DHCP_ACK, ip, srv);
 		w2_k("W7: reply to REQUEST (5 = ack, 6 = nak, 0 = none)", (uint32_t)got);
 		if (got == DHCP_ACK) {
+			w7_ok = 1;
 			w2_k("W7: our address", w7_word(w7_rep.yiaddr));
 			w2_k("W7: netmask", w7_word(w7_rep.mask));
 			w2_k("W7: router", w7_word(w7_rep.router));

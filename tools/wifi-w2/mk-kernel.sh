@@ -30,7 +30,8 @@ extern void delay(int usec);
 
 static uintptr_t s8wk_va(uintptr_t pa);
 #define W2_VA(a) s8wk_va(a)
-#define W2_BC(s) printf("S8WIFI: [bc] %s\n", s)
+static int s8wk_quiet;                 /* set when the data path runs permanently (s8_en0.c): no doorbell breadcrumbs per packet */
+#define W2_BC(s) do { if (!s8wk_quiet) printf("S8WIFI: [bc] %s\n", s); } while (0)
 /* the CLM blob (proprietary, never in git) is left by the loader at 0x8c020000: u32 length, then the bytes */
 #define W3_CLM_PROVIDED 1
 static const uint8_t *s8wk_clm, *s8wk_clm_end;
@@ -44,6 +45,10 @@ sed -e '/^#include/d' "$W/tools/wifi-w2/wpa_crypto.h" "$W/tools/wifi-w2/wpa_sup.
 sed -e '/^#include <stdint.h>$/d' "$W/tools/wifi-w2/wifi_w4.c"
 cat <<'EOF'
 extern char *PE_boot_args(void);        /* the kernel's boot-args string: wifissid=/wifipsk= are read from it by W4 (never committed) */
+
+EOF
+cat "$W/tools/wifi-w2/s8_en0.c"
+cat <<'EOF'
 
 /* ---- kernel glue (generated) ---- */
 static vm_offset_t s8wk_elbi, s8wk_cfg, s8wk_bar0, s8wk_tcm, s8wk_dma, s8wk_rx, s8wk_w6;
@@ -140,6 +145,9 @@ s8wifi_run(int mode)
 	if (mode >= 4 && w2_ready) {
 		/* WPA2-PSK join with wifissid=/wifipsk= from the boot line (a space in a value is written %20); only lengths are printed */
 		wifi_w4(s8wk_kv, s8wk_out, s8wk_flush, PE_boot_args());
+	}
+	if (mode >= 5 && w7_ok) {
+		s8en_run();             /* en0: attaches the interface and keeps the data path running (does not return) */
 	}
 	return 0;
 }

@@ -1,0 +1,462 @@
+--- a/bsd/dev/s8_wifi.c
++++ b/bsd/dev/s8_wifi.c
+@@ -20,7 +20,8 @@
+ 
+ static uintptr_t s8wk_va(uintptr_t pa);
+ #define W2_VA(a) s8wk_va(a)
+-#define W2_BC(s) printf("S8WIFI: [bc] %s\n", s)
++static int s8wk_quiet;                 /* set when the data path runs permanently (s8_en0.c): no doorbell breadcrumbs per packet */
++#define W2_BC(s) do { if (!s8wk_quiet) printf("S8WIFI: [bc] %s\n", s); } while (0)
+ /* the CLM blob (proprietary, never in git) is left by the loader at 0x8c020000: u32 length, then the bytes */
+ #define W3_CLM_PROVIDED 1
+ static const uint8_t *s8wk_clm, *s8wk_clm_end;
+@@ -2585,7 +2586,7 @@
+ /* ---- W5: the receive path. After association the access point starts the WPA2 handshake by sending an EAPOL-Key frame (ethertype 0x888e), so
+  * receiving it proves the data path without any transmit code. 32 buffers of 2 KiB behind the CLM copy; posted on H2D ring 1 (MSG_TYPE_RXBUF_POST 0x11,
+  * host_rxbuf_post_t 32 bytes: hdr, metadata_buf_len u16 @8, data_buf_len u16 @10, metadata addr @16, data addr @24), completed on D2H ring 4
+- * (MSG_TYPE_RX_CMPLT 0x12: request_id @4 = pktid, data_len u16 @20, data_offset u16 @22; the 802.3 frame starts at buffer + data_offset). ---- */
++ * (MSG_TYPE_RX_CMPLT 0x12: request_id @4 = pktid, data_len u16 @14, data_offset u16 @16; the 802.3 frame starts at buffer + data_offset). ---- */
+ #define W5_RX_BASE	0x8c030000UL
+ #define W5_RX_BUFS	32u
+ #define W5_RX_SZ	2048u
+@@ -2596,8 +2597,11 @@
+ static uint32_t w5_rx_seen, w5_eapol;
+ static uint8_t w7_rx[640];		/* one received IPv4 packet for the DHCP client (W7) */
+ static uint32_t w7_xid;
+-static struct dhcp_reply w7_rep;
+-static int w7_wait, w7_got;		/* w7_wait: a DHCP exchange is running; w7_got: the reply type that arrived */
++static struct dhcp_reply w7_rep, w7_tmp;
++static int w7_wait, w7_got, w7_want, w7_ok;	/* w7_wait: a DHCP exchange is running; w7_got: the reply type that arrived; w7_ok: we have a lease */
++static void (*w5_sink)(uintptr_t b, uint32_t len);	/* the network interface (kernel only, s8_en0.c): takes every received frame */
++static uint32_t w6_tx_posted, w6_tx_done;		/* TX buffers in flight: posted minus completed */
++static int w6_quiet;					/* set once the data path runs permanently: no per-packet prints */
+ 
+ static uint32_t w5_resp_word(const struct w2_resp *rs, uint32_t off)
+ {
+@@ -2669,9 +2673,15 @@
+ 
+ 				for (i = 0; i < len - 14; i++)
+ 					w7_rx[i] = w3_b(b + 14 + i);
+-				if (dhcp_parse(w7_rx, len - 14, w7_xid, &w7_rep) == 0)
+-					w7_got = w7_rep.type;
++				/* parse into a scratch struct: dhcp_parse clears it first, so a later unrelated packet must not wipe the lease */
++				if (dhcp_parse(w7_rx, len - 14, w7_xid, &w7_tmp) == 0 && (w7_tmp.type == w7_want || w7_tmp.type == DHCP_NAK)) {
++					for (i = 0; i < sizeof(w7_rep); i++)
++						((volatile uint8_t *)&w7_rep)[i] = ((volatile uint8_t *)&w7_tmp)[i];
++					w7_got = w7_tmp.type;
++				}
+ 			}
++			if (w5_sink && len >= 14)
++				w5_sink(b, len);
+ 			(void)w5_rx_post_one(idx);	/* give the buffer back */
+ 		} else {
+ 			w2_k("W5: other item on the rx completion ring, type", type);
+@@ -2812,8 +2822,10 @@
+ 	uint32_t i = w6_tx_next++ % W6_TX_BUFS, j;
+ 	uintptr_t b = W6_TX_BASE + (uintptr_t)i * 2048, it;
+ 
+-	if (!w6_flow_ok)
++	if (!w6_flow_ok || len > 2048)
+ 		return -1;
++	if (w6_tx_posted - w6_tx_done >= W6_TX_BUFS)		/* every buffer is still owned by the chip */
++		return -4;
+ 	for (j = 0; j < len; j++)
+ 		*(volatile uint8_t *)W2_VA(b + j) = data[j];
+ 	it = w2_h2d_begin(&w6_flow, MT_TX_POST);
+@@ -2828,6 +2840,7 @@
+ 	w2_wr(it + 36, (uint32_t)(b >> 32));
+ 	w2_wr(it + 40, len << 16);						/* metadata_buf_len 0 | data_len @42 */
+ 	w2_h2d_commit(&w6_flow);
++	w6_tx_posted++;
+ 	return 0;
+ }
+ 
+@@ -2842,8 +2855,12 @@
+ 	uintptr_t d;
+ 
+ 	while ((d = w2_d2h_peek(r)) != 0) {
+-		w2_k("W6: tx status item (type << 32 | status word @8)", ((uint64_t)(w2_rd(d) & 0xff) << 32) | w2_rd(d + 8));
+-		w2_k("W6:   metadata_len | tx_status << 16 (tx_status 0 = acked on air)", w2_rd(d + 12));
++		if ((w2_rd(d) & 0xff) == 0x10u)		/* TX_STATUS: one buffer is free again */
++			w6_tx_done++;
++		if (!w6_quiet) {
++			w2_k("W6: tx status item (type << 32 | status word @8)", ((uint64_t)(w2_rd(d) & 0xff) << 32) | w2_rd(d + 8));
++			w2_k("W6:   metadata_len | tx_status << 16 (tx_status 0 = acked on air)", w2_rd(d + 12));
++		}
+ 		w2_d2h_done(r);
+ 	}
+ }
+@@ -2944,6 +2961,7 @@
+ 	for (try = 0; try < 5; try++) {
+ 		n = dhcp_build(pkt, send_type, w6_mac, w7_xid, want_ip, server);
+ 		w7_got = 0;
++		w7_want = want_type;
+ 		rc = w6_tx_frame(bcast, 0x0800u, pkt, n);
+ 		w2_k("W7: DHCP message posted (type << 32 | result, 0 = ok)", ((uint64_t)(uint32_t)send_type << 32) | (uint32_t)rc);
+ 		for (t = 0; t < 1500; t += 100) {
+@@ -2975,6 +2993,7 @@
+ 		got = w7_exchange(DHCP_REQUEST, DHCP_ACK, ip, srv);
+ 		w2_k("W7: reply to REQUEST (5 = ack, 6 = nak, 0 = none)", (uint32_t)got);
+ 		if (got == DHCP_ACK) {
++			w7_ok = 1;
+ 			w2_k("W7: our address", w7_word(w7_rep.yiaddr));
+ 			w2_k("W7: netmask", w7_word(w7_rep.mask));
+ 			w2_k("W7: router", w7_word(w7_rep.router));
+@@ -3163,6 +3182,348 @@
+ }
+ extern char *PE_boot_args(void);        /* the kernel's boot-args string: wifissid=/wifipsk= are read from it by W4 (never committed) */
+ 
++/* SPDX-License-Identifier: GPL-2.0-only
++ *
++ * en0 on the kernel's Wi-Fi link (kernel only: mk-kernel.sh puts this into bsd/dev/s8_wifi.c behind wifi_w4.c; boot-arg s8wifi=5).
++ * A BSD network interface through the ifnet KPI: output = one frame on the TX flow ring, input = RX completions turned into mbufs, one thread
++ * that owns the chip's rings (events, receive, transmit status). The DHCP lease of W7 is set on the interface and a default route added, then
++ * the router is pinged through the ordinary socket layer as an end to end check. iOS userland's view of the interface (IOKit) is not covered here.
++ */
++#include <sys/mbuf.h>
++#include <sys/kpi_mbuf.h>
++#include <sys/socket.h>
++#include <sys/kpi_socket.h>
++#include <sys/sockio.h>
++#include <sys/uio.h>
++#include <net/if.h>
++#include <net/if_types.h>
++#include <net/if_dl.h>
++#include <net/kpi_interface.h>
++#include <net/ethernet.h>
++#include <net/if_ether.h>
++#include <net/route.h>
++#include <netinet/in.h>
++#include <netinet/in_var.h>
++#include <kern/locks.h>
++
++extern void IOSleep(unsigned int milliseconds);
++
++#define S8EN_QLEN	32
++#define S8EN_FRAME	1600
++
++static ifnet_t s8en_if;
++static lck_grp_t *s8en_grp;
++static lck_mtx_t *s8en_lock;			/* owns the chip's rings and the two frame buffers */
++static uint8_t s8en_rxb[S8EN_FRAME + 2], s8en_txb[S8EN_FRAME];
++static mbuf_t s8en_q[S8EN_QLEN];
++static uint32_t s8en_nq, s8en_rx, s8en_rxdrop, s8en_tx, s8en_txdrop;
++
++/* called by w5_rx_poll (lock held): one received Ethernet frame in chip memory */
++static void
++s8en_sink(uintptr_t b, uint32_t len)
++{
++	mbuf_t m = NULL;
++	unsigned int chunks = 1;
++	uint32_t i;
++
++	if (len < 14 || len > S8EN_FRAME || s8en_nq >= S8EN_QLEN) {
++		s8en_rxdrop++;
++		return;
++	}
++	s8en_rxb[0] = s8en_rxb[1] = 0;		/* two bytes in front: the IP header behind the 14 byte Ethernet header is then aligned */
++	for (i = 0; i < len; i++) {
++		s8en_rxb[2 + i] = w3_b(b + i);
++	}
++	if (mbuf_allocpacket(MBUF_DONTWAIT, len + 2, &chunks, &m) != 0) {
++		s8en_rxdrop++;
++		return;
++	}
++	if (mbuf_copyback(m, 0, len + 2, s8en_rxb, MBUF_DONTWAIT) != 0) {
++		mbuf_freem(m);
++		s8en_rxdrop++;
++		return;
++	}
++	mbuf_adj(m, 2);
++	mbuf_pkthdr_setrcvif(m, s8en_if);
++	mbuf_pkthdr_setheader(m, mbuf_data(m));
++	mbuf_adj(m, 14);
++	s8en_q[s8en_nq++] = m;
++}
++
++static errno_t
++s8en_output(ifnet_t ifp, mbuf_t m)
++{
++	size_t len = mbuf_pkthdr_len(m);
++	int rc = -1, tries;
++
++	if (len >= 14 && len <= S8EN_FRAME) {
++		lck_mtx_lock(s8en_lock);
++		if (mbuf_copydata(m, 0, len, s8en_txb) == 0) {
++			for (tries = 0; tries < 200; tries++) {
++				w6_tx_poll();
++				rc = w6_tx_frame(s8en_txb, ((uint32_t)s8en_txb[12] << 8) | s8en_txb[13], s8en_txb + 14, (uint32_t)len - 14);
++				if (rc != -4) {
++					break;
++				}
++				delay(50);
++			}
++		}
++		if (rc == 0) {
++			s8en_tx++;
++		} else {
++			s8en_txdrop++;
++		}
++		lck_mtx_unlock(s8en_lock);
++	}
++	ifnet_stat_increment_out(ifp, rc == 0 ? 1 : 0, rc == 0 ? (u_int32_t)len : 0, rc == 0 ? 0 : 1);
++	mbuf_freem(m);
++	return 0;
++}
++
++static errno_t
++s8en_ioctl(ifnet_t ifp, unsigned long cmd, void *data)
++{
++	switch (cmd) {
++	case SIOCSIFFLAGS:
++	case SIOCADDMULTI:
++	case SIOCDELMULTI:
++		return 0;
++	default:
++		return ether_ioctl(ifp, (u_int32_t)cmd, data);
++	}
++}
++
++static int
++s8en_attach(void)
++{
++	static const uint8_t bcast[6] = { 0xff, 0xff, 0xff, 0xff, 0xff, 0xff };
++	struct ifnet_init_eparams p;
++	struct sockaddr_dl sdl;
++	errno_t e;
++
++	s8en_grp = lck_grp_alloc_init("s8wifi", LCK_GRP_ATTR_NULL);
++	s8en_lock = lck_mtx_alloc_init(s8en_grp, LCK_ATTR_NULL);
++	bzero(&p, sizeof(p));
++	p.ver = IFNET_INIT_CURRENT_VERSION;
++	p.len = sizeof(p);
++	p.flags = IFNET_INIT_LEGACY;
++	p.name = "en";
++	p.unit = 0;
++	p.family = IFNET_FAMILY_ETHERNET;
++	p.type = IFT_ETHER;
++	p.output = s8en_output;
++	p.demux = ether_demux;
++	p.add_proto = ether_add_proto;
++	p.del_proto = ether_del_proto;
++	p.check_multi = ether_check_multi;
++	p.framer_extended = ether_frameout_extended;
++	p.ioctl = s8en_ioctl;
++	p.broadcast_addr = bcast;
++	p.broadcast_len = 6;
++	e = ifnet_allocate_extended(&p, &s8en_if);
++	printf("S8EN0: ifnet_allocate %d\n", e);
++	if (e) {
++		return -1;
++	}
++	ifnet_set_mtu(s8en_if, 1500);
++	ifnet_set_hdrlen(s8en_if, 14);
++	ifnet_set_flags(s8en_if, IFF_UP | IFF_RUNNING | IFF_BROADCAST | IFF_SIMPLEX | IFF_MULTICAST, 0xffff);
++	bzero(&sdl, sizeof(sdl));
++	sdl.sdl_len = sizeof(sdl);
++	sdl.sdl_family = AF_LINK;
++	sdl.sdl_type = IFT_ETHER;
++	sdl.sdl_alen = 6;
++	bcopy(w6_mac, LLADDR(&sdl), 6);
++	e = ifnet_attach(s8en_if, &sdl);
++	printf("S8EN0: ifnet_attach %d\n", e);
++	return e ? -1 : 0;
++}
++
++static void
++s8en_sin(struct sockaddr_in *s, const uint8_t ip[4])
++{
++	bzero(s, sizeof(*s));
++	s->sin_len = sizeof(*s);
++	s->sin_family = AF_INET;
++	bcopy(ip, &s->sin_addr, 4);
++}
++
++/* the lease of W7 on the interface, and the default route */
++static void
++s8en_config(void)
++{
++	socket_t so = NULL;
++	struct ifreq ifr;
++	struct in_aliasreq ifra;
++	struct sockaddr_in dst, gw, mask;
++	uint8_t ip[4], nm[4], rt[4], bc[4], zero[4] = { 0, 0, 0, 0 };
++	errno_t e;
++	int i;
++
++	for (i = 0; i < 4; i++) {
++		ip[i] = w7_rep.yiaddr[i];
++		nm[i] = w7_rep.mask[i];
++		rt[i] = w7_rep.router[i];
++		bc[i] = (uint8_t)(ip[i] | (uint8_t) ~nm[i]);
++	}
++	e = sock_socket(PF_INET, SOCK_DGRAM, 0, NULL, NULL, &so);
++	printf("S8EN0: control socket %d\n", e);
++	if (e) {
++		return;
++	}
++	bzero(&ifr, sizeof(ifr));
++	strlcpy(ifr.ifr_name, "en0", sizeof(ifr.ifr_name));
++	e = sock_ioctl(so, SIOCPROTOATTACH, &ifr);
++	printf("S8EN0: SIOCPROTOATTACH %d\n", e);
++	bzero(&ifra, sizeof(ifra));
++	strlcpy(ifra.ifra_name, "en0", sizeof(ifra.ifra_name));
++	s8en_sin(&ifra.ifra_addr, ip);
++	s8en_sin(&ifra.ifra_broadaddr, bc);
++	s8en_sin(&ifra.ifra_mask, nm);
++	e = sock_ioctl(so, SIOCAIFADDR, &ifra);
++	printf("S8EN0: SIOCAIFADDR %d\n", e);
++	sock_close(so);
++	s8en_sin(&dst, zero);
++	s8en_sin(&gw, rt);
++	s8en_sin(&mask, zero);
++	e = rtrequest(RTM_ADD, (struct sockaddr *)&dst, (struct sockaddr *)&gw, (struct sockaddr *)&mask, RTF_UP | RTF_GATEWAY | RTF_STATIC, NULL);
++	printf("S8EN0: default route %d\n", e);
++}
++
++/* ping of the router through the socket layer: proves ARP, output, input and the route without any userland */
++static socket_t s8en_ping_so;
++static uint32_t s8en_ping_sent, s8en_ping_got;
++
++static void
++s8en_ping_send(void)
++{
++	uint8_t pkt[24], rt[4];
++	struct sockaddr_in to;
++	struct msghdr msg;
++	struct iovec iov;
++	size_t sent = 0;
++	uint16_t cs;
++	errno_t e;
++	int i;
++
++	if (s8en_ping_so == NULL) {
++		e = sock_socket(PF_INET, SOCK_RAW, IPPROTO_ICMP, NULL, NULL, &s8en_ping_so);
++		if (e) {
++			printf("S8EN0: ping socket %d\n", e);
++			s8en_ping_so = NULL;
++			return;
++		}
++	}
++	for (i = 0; i < 4; i++) {
++		rt[i] = w7_rep.router[i];
++	}
++	bzero(pkt, sizeof(pkt));
++	pkt[0] = 8;			/* echo request */
++	pkt[4] = 0x58;
++	pkt[5] = 0x31;			/* id */
++	pkt[7] = (uint8_t)(++s8en_ping_sent);
++	cs = dhcp_csum(pkt, sizeof(pkt));
++	pkt[2] = (uint8_t)(cs >> 8);
++	pkt[3] = (uint8_t)cs;
++	s8en_sin(&to, rt);
++	bzero(&msg, sizeof(msg));
++	msg.msg_name = &to;
++	msg.msg_namelen = sizeof(to);
++	iov.iov_base = pkt;
++	iov.iov_len = sizeof(pkt);
++	msg.msg_iov = &iov;
++	msg.msg_iovlen = 1;
++	e = sock_send(s8en_ping_so, &msg, MSG_DONTWAIT, &sent);
++	printf("S8EN0: ping %u to the router: send %d (%zu bytes)\n", s8en_ping_sent, e, sent);
++}
++
++static void
++s8en_ping_poll(void)
++{
++	uint8_t buf[96];
++	struct msghdr msg;
++	struct iovec iov;
++	size_t got = 0;
++	uint32_t ihl;
++
++	if (s8en_ping_so == NULL) {
++		return;
++	}
++	bzero(&msg, sizeof(msg));
++	iov.iov_base = buf;
++	iov.iov_len = sizeof(buf);
++	msg.msg_iov = &iov;
++	msg.msg_iovlen = 1;
++	if (sock_receive(s8en_ping_so, &msg, MSG_DONTWAIT, &got) != 0 || got < 28) {
++		return;
++	}
++	ihl = (uint32_t)(buf[0] & 15) * 4;
++	if (ihl + 8 <= got && buf[ihl] == 0 && buf[ihl + 4] == 0x58 && buf[ihl + 5] == 0x31) {
++		s8en_ping_got++;
++		printf("S8EN0: ping reply %u from the router (seq %u)\n", s8en_ping_got, buf[ihl + 7]);
++	}
++}
++
++/* never returns */
++static void
++s8en_run(void)
++{
++	uint64_t t_start, t_last = 0;
++	uint32_t n, i, pings = 0;
++	mbuf_t q[S8EN_QLEN];
++	uintptr_t d;
++
++	IOSleep(5000);			/* the network stack is long up by now; this thread started during IOKit matching */
++	if (s8en_attach() != 0) {
++		return;
++	}
++	w6_quiet = 1;
++	s8wk_quiet = 1;
++	w5_sink = s8en_sink;
++	s8en_config();
++	t_start = w2_ticks();
++	for (;;) {
++		lck_mtx_lock(s8en_lock);
++		while ((d = w2_d2h_peek(&w2_rg[2])) != 0) {
++			if ((w2_rd(d) & 0xff) == MT_WL_EVENT) {
++				w4_on_event(d);
++			}
++			w2_d2h_done(&w2_rg[2]);
++		}
++		w5_rx_poll();
++		w6_service();
++		n = s8en_nq;
++		for (i = 0; i < n; i++) {
++			q[i] = s8en_q[i];
++		}
++		s8en_nq = 0;
++		lck_mtx_unlock(s8en_lock);
++		for (i = 0; i < n; i++) {	/* outside the lock: the stack may transmit from inside ifnet_input */
++			u_int32_t l = (u_int32_t)mbuf_pkthdr_len(q[i]);
++
++			if (ifnet_input(s8en_if, q[i], NULL) == 0) {
++				s8en_rx++;
++				ifnet_stat_increment_in(s8en_if, 1, l + 14, 0);
++			} else {
++				s8en_rxdrop++;
++			}
++		}
++		if (pings < 5 && w2_ms_since(t_start) > 2000u + pings * 1000u) {
++			pings++;
++			s8en_ping_send();
++		}
++		s8en_ping_poll();
++		if (w2_ms_since(t_start) > t_last + 10000u) {
++			t_last = w2_ms_since(t_start);
++			printf("S8EN0: %llu s: rx %u (dropped %u) tx %u (dropped %u) ping %u/%u deauth %u\n", t_last / 1000, s8en_rx, s8en_rxdrop,
++			    s8en_tx, s8en_txdrop, s8en_ping_got, s8en_ping_sent, w4_down);
++		}
++		if (n == 0) {
++			IOSleep(2);
++		}
++	}
++}
++
+ /* ---- kernel glue (generated) ---- */
+ static vm_offset_t s8wk_elbi, s8wk_cfg, s8wk_bar0, s8wk_tcm, s8wk_dma, s8wk_rx, s8wk_w6;
+ static unsigned s8wk_bad;
+@@ -3259,5 +3620,8 @@
+ 		/* WPA2-PSK join with wifissid=/wifipsk= from the boot line (a space in a value is written %20); only lengths are printed */
+ 		wifi_w4(s8wk_kv, s8wk_out, s8wk_flush, PE_boot_args());
+ 	}
++	if (mode >= 5 && w7_ok) {
++		s8en_run();             /* en0: attaches the interface and keeps the data path running (does not return) */
++	}
+ 	return 0;
+ }
