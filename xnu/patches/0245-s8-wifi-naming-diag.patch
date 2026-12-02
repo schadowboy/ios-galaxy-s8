@@ -1,0 +1,76 @@
+--- a/iokit/IOKit/network/IONetworkStack.cpp
++++ b/iokit/IOKit/network/IONetworkStack.cpp
+@@ -42,6 +42,7 @@
+ extern "C" {
+ #include <net/if.h>
+ #include <sys/sockio.h>
++#include <sys/proc.h>
+ }
+ 
+ #include <IOKit/assert.h>
+@@ -418,6 +419,7 @@
+     IOService *     service,
+     IONotifier *    notifier __unused )
+ {
++    IOLog("S8NET: IONetworkStack sees an interface\n");
+     IONetworkInterface * netif = NIF_SAFECAST(service);
+     bool isNew, ok = false;
+ 
+@@ -509,6 +511,7 @@
+ 
+ void IONetworkStack::asyncWork( void )
+ {
++    IOLog("S8NET: IONetworkStack sees an interface\n");
+     IONetworkInterface * d_netif;
+     IONetworkInterface * a_netif;
+     uint32_t             varBits;
+@@ -767,6 +770,7 @@
+ 
+ IOReturn IONetworkStack::attachNetworkInterfaceToBSD( IONetworkInterface * netif )
+ {
++    IOLog("S8NET: IONetworkStack attaches %s unit %u to BSD\n", netif->getNamePrefix(), (unsigned)netif->getUnitNumber());
+     bool        attachOK     = false;
+     bool        detachWakeup = false;
+     char        ifname[32];
+@@ -937,6 +941,7 @@
+ 
+ IOReturn IONetworkStack::setProperties( OSObject * properties )
+ {
++    IOLog("S8NET: IONetworkStack::setProperties (the system talks to the network stack), pid %d\n", proc_selfpid());
+     IONetworkInterface *    netif = 0;
+     OSDictionary *          dict = OSDynamicCast(OSDictionary, properties);
+     OSString *              path;
+--- a/iokit/IOKit/network/S8WiFiNet.cpp
++++ b/iokit/IOKit/network/S8WiFiNet.cpp
+@@ -211,6 +211,31 @@
+ 			match->release();
+ 		}
+ 	}
++	{	/* iOS's interface namer waits for the registry to become quiet: say what is still busy */
++		IORegistryIterator *it = IORegistryIterator::iterateOver(gIOServicePlane, kIORegistryIterateRecursively);
++		IORegistryEntry *e;
++		unsigned shown = 0, busy = 0;
++
++		IOLog("S8NET: registry busy state of the root %u\n", (unsigned)IOService::getServiceRoot()->getBusyState());
++		while (it && (e = it->getNextObject())) {
++			IOService *s = OSDynamicCast(IOService, e);
++
++			if (s && s->getBusyState()) {
++				IOService *p = s->getProvider();
++
++				busy++;
++				if (shown < 24) {
++					shown++;
++					IOLog("S8NET:   busy %u: %s (%s) under %s\n", (unsigned)s->getBusyState(), s->getName(), s->getMetaClass()->getClassName(),
++					    p ? p->getName() : "-");
++				}
++			}
++		}
++		IOLog("S8NET: busy registry entries: %u\n", busy);
++		if (it) {
++			it->release();
++		}
++	}
+ 	if (o) {
+ 		o->release();
+ 	}

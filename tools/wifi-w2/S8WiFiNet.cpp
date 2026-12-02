@@ -211,6 +211,31 @@ s8net_status(void)
 			match->release();
 		}
 	}
+	{	/* iOS's interface namer waits for the registry to become quiet: say what is still busy */
+		IORegistryIterator *it = IORegistryIterator::iterateOver(gIOServicePlane, kIORegistryIterateRecursively);
+		IORegistryEntry *e;
+		unsigned shown = 0, busy = 0;
+
+		IOLog("S8NET: registry busy state of the root %u\n", (unsigned)IOService::getServiceRoot()->getBusyState());
+		while (it && (e = it->getNextObject())) {
+			IOService *s = OSDynamicCast(IOService, e);
+
+			if (s && s->getBusyState()) {
+				IOService *p = s->getProvider();
+
+				busy++;
+				if (shown < 24) {
+					shown++;
+					IOLog("S8NET:   busy %u: %s (%s) under %s\n", (unsigned)s->getBusyState(), s->getName(), s->getMetaClass()->getClassName(),
+					    p ? p->getName() : "-");
+				}
+			}
+		}
+		IOLog("S8NET: busy registry entries: %u\n", busy);
+		if (it) {
+			it->release();
+		}
+	}
 	if (o) {
 		o->release();
 	}
