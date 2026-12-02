@@ -1,0 +1,127 @@
+--- a/iokit/Kernel/IOUserClient.cpp
++++ b/iokit/Kernel/IOUserClient.cpp
+@@ -2599,8 +2599,7 @@
+ 	return internal_io_service_match_property_table(service, matching, matchingCnt, matches);
+ }
+ 
+-static 
+-#if defined(ARM64_BOARD_CONFIG_SWEET)
++#if defined(ARM64_BOARD_CONFIG_SWEET) || defined(ARM64_BOARD_CONFIG_A5XELTE) || defined(ARM64_BOARD_CONFIG_A5XELTE)
+ /*
+  * SWEET IOKit trace: registry and matching calls made by the processes
+  * named in boot-arg sweetiolog (comma separated, default "backboardd,SpringBoard";
+@@ -2616,7 +2615,11 @@
+ {
+ 	if (!sweet_iolog_parsed) {
+ 		if (!PE_parse_boot_argn("sweetiolog", sweet_iolog_names, sizeof(sweet_iolog_names))) {
++#if defined(ARM64_BOARD_CONFIG_A5XELTE)
++			strlcpy(sweet_iolog_names, "-", sizeof(sweet_iolog_names));	/* S8: only when asked for with sweetiolog= */
++#else
+ 			strlcpy(sweet_iolog_names, "backboardd,SpringBoard", sizeof(sweet_iolog_names));
++#endif
+ 		}
+ 		sweet_iolog_parsed = 1;
+ 	}
+@@ -2654,7 +2657,7 @@
+ }
+ #endif
+ 
+-kern_return_t
++static kern_return_t
+ internal_io_service_get_matching_services(
+ 	mach_port_t main_port,
+ 	const char * matching,
+@@ -2675,7 +2678,7 @@
+ 	if ((dict = OSDynamicCast( OSDictionary, obj))) {
+ 		IOTaskRegistryCompatibilityMatching(current_task(), dict);
+ 		OSIterator *found = IOService::getMatchingServices( dict );
+-#if defined(ARM64_BOARD_CONFIG_SWEET)
++#if defined(ARM64_BOARD_CONFIG_SWEET) || defined(ARM64_BOARD_CONFIG_A5XELTE)
+ 		char sname[32];
+ 		if (sweet_iolog(sname, sizeof(sname))) {
+ 			unsigned int count = 0;
+@@ -2775,7 +2778,7 @@
+ 		IOTaskRegistryCompatibilityMatching(current_task(), dict);
+ 		*service = IOService::copyMatchingService( dict );
+ 		kr = *service ? kIOReturnSuccess : kIOReturnNotFound;
+-#if defined(ARM64_BOARD_CONFIG_SWEET)
++#if defined(ARM64_BOARD_CONFIG_SWEET) || defined(ARM64_BOARD_CONFIG_A5XELTE)
+ 		char sname[32];
+ 		if (sweet_iolog(sname, sizeof(sname))) {
+ 			sweet_iolog_dict(sname, "matching1", dict,
+@@ -2885,7 +2888,7 @@
+ 			continue;
+ 		}
+ 		IOTaskRegistryCompatibilityMatching(current_task(), dict);
+-#if defined(ARM64_BOARD_CONFIG_SWEET)
++#if defined(ARM64_BOARD_CONFIG_SWEET) || defined(ARM64_BOARD_CONFIG_A5XELTE)
+ 		{
+ 			char sname[32];
+ 			if (sweet_iolog(sname, sizeof(sname))) {
+@@ -3360,7 +3363,7 @@
+ 	}
+ 
+ 	entry = IORegistryEntry::fromPath( path );
+-#if defined(ARM64_BOARD_CONFIG_SWEET)
++#if defined(ARM64_BOARD_CONFIG_SWEET) || defined(ARM64_BOARD_CONFIG_A5XELTE)
+ 	{
+ 		char sname[32];
+ 		if (sweet_iolog(sname, sizeof(sname))) {
+@@ -4178,7 +4181,7 @@
+ 
+ 	*iterator = IOUserIterator::withIterator(entry->getChildIterator(
+ 		    IORegistryEntry::getPlane( plane )));
+-#if defined(ARM64_BOARD_CONFIG_SWEET)
++#if defined(ARM64_BOARD_CONFIG_SWEET) || defined(ARM64_BOARD_CONFIG_A5XELTE)
+ 	{
+ 		char sname[32];
+ 		if (sweet_iolog(sname, sizeof(sname))) {
+@@ -4401,7 +4404,7 @@
+ #endif
+ 		res = service->newUserClient( owningTask, (void *) owningTask,
+ 		    connect_type, propertiesDict, &client );
+-#if defined(ARM64_BOARD_CONFIG_SWEET)
++#if defined(ARM64_BOARD_CONFIG_SWEET) || defined(ARM64_BOARD_CONFIG_A5XELTE)
+ 		{
+ 			char sname[32];
+ 			if (sweet_iolog(sname, sizeof(sname))) {
+--- a/bsd/kern/kern_exit.c
++++ b/bsd/kern/kern_exit.c
+@@ -1484,6 +1484,12 @@
+ 		    __FUNCTION__, p->p_comm, proc_getpid(p), rv);
+ 	}
+ #endif
++	/* S8: how the Bluetooth processes end (they keep exiting without a crash report) */
++	if (strncmp(p->p_comm, "blue", 4) == 0 || strncmp(p->p_comm, "Blue", 4) == 0) {
++		printf("S8EXIT: %s[%d] exit code %d signal %d, reason ns %u code 0x%llx\n", p->p_comm, proc_getpid(p), (rv >> 8) & 0xff, rv & 0x7f,
++		    exit_reason != OS_REASON_NULL ? (unsigned)exit_reason->osr_namespace : 0u,
++		    exit_reason != OS_REASON_NULL ? (unsigned long long)exit_reason->osr_code : 0ull);
++	}
+ 
+ 	/*
+ 	 * If a thread in this task has already
+--- a/bsd/vfs/vfs_lookup.c
++++ b/bsd/vfs/vfs_lookup.c
+@@ -180,12 +180,20 @@
+ 		(void)PE_parse_boot_argn("s8nctrace", &v, sizeof(v));
+ 		s8nc_on = v;
+ 	}
+-	if (s8nc_on == 0 || s8nc_lines >= 400 || strnstr(__DECONST(char *, path), "SystemConfiguration/", MAXPATHLEN) == NULL ||
++	if (s8nc_on == 0 || s8nc_lines >= 400) {
++		return 0;
++	}
++	proc_selfname(name, sizeof(name));
++	if (s8nc_on == 2) {	/* s8nctrace=2: everything the Bluetooth processes look up (why does bluetoothd exit?), the shared libraries aside */
++		if ((strncmp(name, "blue", 4) != 0 && strncmp(name, "Blue", 4) != 0 && strncmp(name, "BT", 2) != 0) ||
++		    strnstr(__DECONST(char *, path), "/System/Library/", MAXPATHLEN) != NULL || strnstr(__DECONST(char *, path), "/usr/lib/", MAXPATHLEN) != NULL) {
++			return 0;
++		}
++	} else if (strnstr(__DECONST(char *, path), "SystemConfiguration/", MAXPATHLEN) == NULL ||
+ 	    strnstr(__DECONST(char *, path), "/System/Library/", MAXPATHLEN) != NULL) {
+ 		return 0;
+ 	}
+ 	s8nc_lines++;
+-	proc_selfname(name, sizeof(name));
+ 	printf("S8NC: #%d %s(%d) op %d %s\n", s8nc_lines, name, proc_selfpid(), nameiop, path);
+ 	return s8nc_lines;
+ }
