@@ -26,7 +26,7 @@ struct dhcp_reply {
 	int has_mask, has_router, has_dns;
 };
 
-static uint16_t dhcp_csum(const uint8_t *p, uint32_t n)
+static uint16_t dhcp_csum(const volatile uint8_t *p, uint32_t n)
 {
 	uint32_t s = 0, i;
 
@@ -40,7 +40,7 @@ static uint16_t dhcp_csum(const uint8_t *p, uint32_t n)
 }
 
 /* IPv4 + UDP + BOOTP + options; returns the IP packet length. want_ip/server (4 bytes each, network order) only for DHCP_REQUEST, else pass 0 */
-static uint32_t dhcp_build(uint8_t *o, int type, const uint8_t mac[6], uint32_t xid, const uint8_t *want_ip, const uint8_t *server)
+static uint32_t dhcp_build(volatile uint8_t *o, int type, const volatile uint8_t *mac, uint32_t xid, const volatile uint8_t *want_ip, const volatile uint8_t *server)
 {
 	uint32_t i, n, opt = 20 + 8 + 236, total;
 	uint16_t cs;
@@ -87,12 +87,12 @@ static uint32_t dhcp_build(uint8_t *o, int type, const uint8_t mac[6], uint32_t 
 }
 
 /* parse an IPv4 packet that should be a DHCP reply to our xid; 0 = a usable reply, <0 = not for us / malformed */
-static int dhcp_parse(const uint8_t *p, uint32_t len, uint32_t xid, struct dhcp_reply *r)
+static int dhcp_parse(const volatile uint8_t *p, uint32_t len, uint32_t xid, volatile struct dhcp_reply *r)
 {
 	uint32_t ihl, o, i, bx;
 
 	for (i = 0; i < sizeof(*r); i++)
-		((uint8_t *)r)[i] = 0;
+		((volatile uint8_t *)r)[i] = 0;
 	if (len < 20 + 8 + 240 || (p[0] >> 4) != 4)
 		return -1;
 	ihl = (uint32_t)(p[0] & 15) * 4;

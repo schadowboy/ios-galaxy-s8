@@ -40,7 +40,7 @@ static const uint8_t *s8wk_clm, *s8wk_clm_end;
 EOF
 sed -e '/^#include <stdint.h>$/d' "$W/tools/wifi-w2/wifi_w2.c"
 sed -e '/^#include <stdint.h>$/d' "$W/tools/wifi-w2/wifi_w3.c"
-sed -e '/^#include/d' "$W/tools/wifi-w2/wpa_crypto.h" "$W/tools/wifi-w2/wpa_sup.h"
+sed -e '/^#include/d' "$W/tools/wifi-w2/wpa_crypto.h" "$W/tools/wifi-w2/wpa_sup.h" "$W/tools/wifi-w2/dhcp.h"
 sed -e '/^#include <stdint.h>$/d' "$W/tools/wifi-w2/wifi_w4.c"
 cat <<'EOF'
 extern char *PE_boot_args(void);        /* the kernel's boot-args string: wifissid=/wifipsk= are read from it by W4 (never committed) */

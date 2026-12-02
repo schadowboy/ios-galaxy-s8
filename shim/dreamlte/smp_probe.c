@@ -2173,6 +2173,7 @@ static uint32_t w2_typecnt[64];			/* D2H control message types seen (index = msg
 static uint32_t w2_rep_pktid, w2_rep_off;	/* response buffer to re-post before the next request (DHD re-posts after each completion) */
 static int w2_ready;				/* set by wifi_w2 once rings and host-ready are done: wifi_w3 needs it */
 static uint32_t w2_cons;			/* firmware console address */
+static uint32_t w2_rxoff;			/* pcie_shared dma_rxoffset: where a received frame starts in its buffer when the completion says 0 */
 
 /* one ioctl round trip: command cmd, 'incopy' bytes of payload copied to the request buffer, input_buf_len = inlen,
  * output_buf_len = outlen (reply goes to a posted response buffer, <= 8192); waits up to timeout_ms */
@@ -2401,6 +2402,7 @@ void wifi_w2_at(void (*kv)(const char *, uint64_t), void (*out)(const char *), v
 	kv("W2:   fwid", sh[SH_FWID / 4]);
 	kv("W2:   max_host_rxbufs (u16) | total_lfrag (u16)", sh[SH_MAXRXBUFS / 4]);
 	kv("W2:   dma_rxoffset", sh[SH_DMA_RXOFF / 4]);
+	w2_rxoff = sh[SH_DMA_RXOFF / 4];
 	kv("W2:   h2d_mb_data_ptr", sh[SH_H2D_MB / 4]);
 	kv("W2:   d2h_mb_data_ptr", sh[SH_D2H_MB / 4]);
 	kv("W2:   rings_info_ptr", sh[SH_RINGINFO / 4]);
@@ -4031,6 +4033,153 @@ static int wpa_sup_m3(struct wpa_sup *s, const uint8_t *f, uint32_t len, uint8_t
 #endif
 /* SPDX-License-Identifier: GPL-2.0-only
  *
+ * A minimal DHCP client for the Wi-Fi host path, freestanding (byte accesses only). It builds the IPv4 packets (the 14 byte Ethernet header is added by the
+ * transmit code: da = ff:ff:ff:ff:ff:ff, ethertype 0x0800) and parses the server's replies. Host-tested by tools/dhcp-test.c.
+ *
+ *   dhcp_build(out, DHCP_DISCOVER, mac, xid, 0, 0)            -> DHCPDISCOVER, length returned
+ *   dhcp_parse(ip_packet, len, xid, &reply) == 0              -> reply.type (2 offer, 5 ack, 6 nak), yiaddr, server id, mask, router, dns, lease
+ *   dhcp_build(out, DHCP_REQUEST, mac, xid, offered, server)  -> DHCPREQUEST for the offered address
+ * Addresses are kept as four bytes in network order.
+ */
+#ifndef DHCP_H
+#define DHCP_H
+
+
+#define DHCP_DISCOVER	1
+#define DHCP_OFFER	2
+#define DHCP_REQUEST	3
+#define DHCP_ACK	5
+#define DHCP_NAK	6
+
+struct dhcp_reply {
+	uint8_t type;
+	uint8_t yiaddr[4], server[4], mask[4], router[4], dns[4];
+	uint32_t lease;		/* seconds */
+	int has_mask, has_router, has_dns;
+};
+
+static uint16_t dhcp_csum(const volatile uint8_t *p, uint32_t n)
+{
+	uint32_t s = 0, i;
+
+	for (i = 0; i + 1 < n; i += 2)
+		s += ((uint32_t)p[i] << 8) | p[i + 1];
+	if (n & 1)
+		s += (uint32_t)p[n - 1] << 8;
+	while (s >> 16)
+		s = (s & 0xffff) + (s >> 16);
+	return (uint16_t)~s;
+}
+
+/* IPv4 + UDP + BOOTP + options; returns the IP packet length. want_ip/server (4 bytes each, network order) only for DHCP_REQUEST, else pass 0 */
+static uint32_t dhcp_build(volatile uint8_t *o, int type, const volatile uint8_t *mac, uint32_t xid, const volatile uint8_t *want_ip, const volatile uint8_t *server)
+{
+	uint32_t i, n, opt = 20 + 8 + 236, total;
+	uint16_t cs;
+
+	for (i = 0; i < 600; i++)
+		o[i] = 0;
+	/* BOOTP at 28 */
+	o[28] = 1;			/* op: request */
+	o[29] = 1;			/* htype ethernet */
+	o[30] = 6;			/* hlen */
+	o[32] = (uint8_t)(xid >> 24); o[33] = (uint8_t)(xid >> 16); o[34] = (uint8_t)(xid >> 8); o[35] = (uint8_t)xid;
+	o[38] = 0x80;			/* flags: broadcast (the reply to a client without an address must be broadcast) */
+	for (i = 0; i < 6; i++)
+		o[28 + 28 + i] = mac[i];	/* chaddr at BOOTP offset 28 */
+	n = opt;
+	o[n++] = 99; o[n++] = 130; o[n++] = 83; o[n++] = 99;	/* magic cookie */
+	o[n++] = 53; o[n++] = 1; o[n++] = (uint8_t)type;
+	if (type == DHCP_REQUEST && want_ip && server) {
+		o[n++] = 50; o[n++] = 4;
+		for (i = 0; i < 4; i++)
+			o[n++] = want_ip[i];
+		o[n++] = 54; o[n++] = 4;
+		for (i = 0; i < 4; i++)
+			o[n++] = server[i];
+	}
+	o[n++] = 55; o[n++] = 4; o[n++] = 1; o[n++] = 3; o[n++] = 6; o[n++] = 51;	/* parameter request list: mask, router, dns, lease time */
+	o[n++] = 255;
+	while ((n - 28) < 300)		/* BOOTP minimum size */
+		o[n++] = 0;
+	total = n;
+	/* UDP at 20 */
+	o[20] = 0; o[21] = 68; o[22] = 0; o[23] = 67;
+	o[24] = (uint8_t)((total - 20) >> 8); o[25] = (uint8_t)(total - 20);
+	/* UDP checksum 0 = none (allowed in IPv4) */
+	/* IP at 0 */
+	o[0] = 0x45;
+	o[2] = (uint8_t)(total >> 8); o[3] = (uint8_t)total;
+	o[8] = 64;			/* ttl */
+	o[9] = 17;			/* udp */
+	o[16] = o[17] = o[18] = o[19] = 255;	/* dst 255.255.255.255, src 0.0.0.0 */
+	cs = dhcp_csum(o, 20);
+	o[10] = (uint8_t)(cs >> 8); o[11] = (uint8_t)cs;
+	return total;
+}
+
+/* parse an IPv4 packet that should be a DHCP reply to our xid; 0 = a usable reply, <0 = not for us / malformed */
+static int dhcp_parse(const volatile uint8_t *p, uint32_t len, uint32_t xid, volatile struct dhcp_reply *r)
+{
+	uint32_t ihl, o, i, bx;
+
+	for (i = 0; i < sizeof(*r); i++)
+		((volatile uint8_t *)r)[i] = 0;
+	if (len < 20 + 8 + 240 || (p[0] >> 4) != 4)
+		return -1;
+	ihl = (uint32_t)(p[0] & 15) * 4;
+	if (ihl < 20 || p[9] != 17 || len < ihl + 8 + 240)
+		return -2;
+	if (p[ihl] != 0 || p[ihl + 1] != 67 || p[ihl + 2] != 0 || p[ihl + 3] != 68)
+		return -3;			/* server port 67 -> client port 68 */
+	o = ihl + 8;			/* BOOTP */
+	if (p[o] != 2)
+		return -4;
+	bx = ((uint32_t)p[o + 4] << 24) | ((uint32_t)p[o + 5] << 16) | ((uint32_t)p[o + 6] << 8) | p[o + 7];
+	if (bx != xid)
+		return -5;
+	for (i = 0; i < 4; i++)
+		r->yiaddr[i] = p[o + 16 + i];
+	if (p[o + 236] != 99 || p[o + 237] != 130 || p[o + 238] != 83 || p[o + 239] != 99)
+		return -6;
+	for (i = o + 240; i < len;) {
+		uint32_t t = p[i], l;
+
+		if (t == 255)
+			break;
+		if (t == 0) {
+			i++;
+			continue;
+		}
+		if (i + 2 > len)
+			return -7;
+		l = p[i + 1];
+		if (i + 2 + l > len)
+			return -7;
+		if (t == 53 && l == 1)
+			r->type = p[i + 2];
+		else if (t == 54 && l == 4)
+			for (uint32_t k = 0; k < 4; k++) r->server[k] = p[i + 2 + k];
+		else if (t == 1 && l == 4) {
+			for (uint32_t k = 0; k < 4; k++) r->mask[k] = p[i + 2 + k];
+			r->has_mask = 1;
+		} else if (t == 3 && l >= 4) {
+			for (uint32_t k = 0; k < 4; k++) r->router[k] = p[i + 2 + k];
+			r->has_router = 1;
+		} else if (t == 6 && l >= 4) {
+			for (uint32_t k = 0; k < 4; k++) r->dns[k] = p[i + 2 + k];
+			r->has_dns = 1;
+		} else if (t == 51 && l == 4) {
+			r->lease = ((uint32_t)p[i + 2] << 24) | ((uint32_t)p[i + 3] << 16) | ((uint32_t)p[i + 4] << 8) | p[i + 5];
+		}
+		i += 2 + l;
+	}
+	return r->type ? 0 : -8;
+}
+
+#endif
+/* SPDX-License-Identifier: GPL-2.0-only
+ *
  * W4: WPA2-PSK join with the firmware's internal supplicant, over the MSGBUF ioctl/event channel of W2a/W3.
  * MUST FOLLOW wifi_w2.c and wifi_w3.c in the same translation unit (uses w2_ioctl, w3_setvar, w3_on_event, w3_post_event ...).
  * Call wifi_w4() after wifi_w3() in the same boot (wifiprobe=11). SSID and passphrase come ONLY from the boot-args
@@ -4183,6 +4332,10 @@ static void w4_pump(uint32_t ms)
 #define MT_RX_CMPLT	0x12
 
 static uint32_t w5_rx_seen, w5_eapol;
+static uint8_t w7_rx[640];		/* one received IPv4 packet for the DHCP client (W7) */
+static uint32_t w7_xid;
+static struct dhcp_reply w7_rep;
+static int w7_wait, w7_got;		/* w7_wait: a DHCP exchange is running; w7_got: the reply type that arrived */
 
 static uint32_t w5_resp_word(const struct w2_resp *rs, uint32_t off)
 {
@@ -4234,15 +4387,29 @@ static void w5_rx_poll(void)
 		uint32_t type = w2_rd(d) & 0xff, pktid = w2_rd(d + 4);
 
 		if (type == MT_RX_CMPLT && pktid - PKTID_RX0 < W5_RX_BUFS) {
-			uint32_t idx = pktid - PKTID_RX0, w = w2_rd(d + 20), len = w & 0xffff, off = (w >> 16) & 0xffff;
-			uintptr_t b = W5_RX_BASE + (uintptr_t)idx * W5_RX_SZ + off;
-			uint32_t et = ((uint32_t)w3_b(b + 12) << 8) | w3_b(b + 13);
+			/* host_rxbuf_cmpl_t: metadata_len @12, data_len @14, data_offset @16, flags @18 (up to gl105 this read @20 = rx_status) */
+			uint32_t idx = pktid - PKTID_RX0, len = w2_rd(d + 12) >> 16, off = w2_rd(d + 16) & 0xffff, et;
+			uintptr_t b;
 
+			if (!off)
+				off = w2_rxoff;
+			if (off > W5_RX_SZ - 64 || len > W5_RX_SZ - off)
+				len = off = 0;
+			b = W5_RX_BASE + (uintptr_t)idx * W5_RX_SZ + off;
+			et = ((uint32_t)w3_b(b + 12) << 8) | w3_b(b + 13);
 			w5_rx_seen++;
 			if (w5_rx_seen <= 12)
-				w2_k("W5: rx frame (length << 32 | ethertype)", ((uint64_t)len << 32) | et);
+				w2_k("W5: rx frame (offset << 48 | length << 32 | ethertype)", ((uint64_t)off << 48) | ((uint64_t)len << 32) | et);
 			if (et == 0x888e)
 				w5_eapol++;
+			if (et == 0x0800 && w7_wait && len > 14 && len - 14 <= sizeof(w7_rx)) {
+				uint32_t i;
+
+				for (i = 0; i < len - 14; i++)
+					w7_rx[i] = w3_b(b + 14 + i);
+				if (dhcp_parse(w7_rx, len - 14, w7_xid, &w7_rep) == 0)
+					w7_got = w7_rep.type;
+			}
 			(void)w5_rx_post_one(idx);	/* give the buffer back */
 		} else {
 			w2_k("W5: other item on the rx completion ring, type", type);
@@ -4377,7 +4544,8 @@ static int w6_flow_create(void)
 	return -3;
 }
 
-static int w6_tx_eapol(const uint8_t *eapol, uint32_t len)
+/* one Ethernet frame to the AP's flow ring: destination, ethertype, payload (without the 14 byte header) */
+static int w6_tx_frame(const uint8_t *da, uint32_t ethertype, const uint8_t *data, uint32_t len)
 {
 	uint32_t i = w6_tx_next++ % W6_TX_BUFS, j;
 	uintptr_t b = W6_TX_BASE + (uintptr_t)i * 2048, it;
@@ -4385,20 +4553,25 @@ static int w6_tx_eapol(const uint8_t *eapol, uint32_t len)
 	if (!w6_flow_ok)
 		return -1;
 	for (j = 0; j < len; j++)
-		*(volatile uint8_t *)W2_VA(b + j) = eapol[j];
+		*(volatile uint8_t *)W2_VA(b + j) = data[j];
 	it = w2_h2d_begin(&w6_flow, MT_TX_POST);
 	if (!it)
 		return -2;
 	w2_wr(it + 4, 0x4000 + i);						/* request_id = packet id */
-	w2_wr(it + 8, w6_le32(w6_aa));						/* txhdr[14]: da, sa, ethertype 0x888e */
-	w2_wr(it + 12, (uint32_t)w6_aa[4] | ((uint32_t)w6_aa[5] << 8) | ((uint32_t)w6_mac[0] << 16) | ((uint32_t)w6_mac[1] << 24));
+	w2_wr(it + 8, w6_le32(da));						/* txhdr[14]: da, sa, ethertype */
+	w2_wr(it + 12, (uint32_t)da[4] | ((uint32_t)da[5] << 8) | ((uint32_t)w6_mac[0] << 16) | ((uint32_t)w6_mac[1] << 24));
 	w2_wr(it + 16, w6_le32(w6_mac + 2));
-	w2_wr(it + 20, 0x88u | (0x8eu << 8) | (1u << 16) | (1u << 24));	/* ethertype bytes 20,21; flags = 802.3 frame @22; seg_cnt 1 @23 */
+	w2_wr(it + 20, (ethertype >> 8) | ((ethertype & 0xff) << 8) | (1u << 16) | (1u << 24));	/* ethertype bytes 20,21; flags = 802.3 frame @22; seg_cnt 1 @23 */
 	w2_wr(it + 32, (uint32_t)b);						/* data buffer: the payload without the 14 byte header */
 	w2_wr(it + 36, (uint32_t)(b >> 32));
 	w2_wr(it + 40, len << 16);						/* metadata_buf_len 0 | data_len @42 */
 	w2_h2d_commit(&w6_flow);
 	return 0;
+}
+
+static int w6_tx_eapol(const uint8_t *eapol, uint32_t len)
+{
+	return w6_tx_frame(w6_aa, 0x888eu, eapol, len);
 }
 
 static void w6_tx_poll(void)
@@ -4494,6 +4667,64 @@ static void w6_service(void)
 		}
 	}
 	w6_tx_poll();
+}
+
+/* ---- W7: DHCP over the keyed link (dhcp.h, host-tested): DISCOVER -> OFFER -> REQUEST -> ACK. First test of data frames in both directions. ---- */
+static uint32_t w7_word(const volatile uint8_t *p) { return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3]; }
+
+static int w7_exchange(int send_type, int want_type, const uint8_t *want_ip, const uint8_t *server)
+{
+	static uint8_t pkt[640];
+	static const uint8_t bcast[6] = { 0xff, 0xff, 0xff, 0xff, 0xff, 0xff };
+	uint32_t try, t, n;
+	int rc;
+
+	for (try = 0; try < 5; try++) {
+		n = dhcp_build(pkt, send_type, w6_mac, w7_xid, want_ip, server);
+		w7_got = 0;
+		rc = w6_tx_frame(bcast, 0x0800u, pkt, n);
+		w2_k("W7: DHCP message posted (type << 32 | result, 0 = ok)", ((uint64_t)(uint32_t)send_type << 32) | (uint32_t)rc);
+		for (t = 0; t < 1500; t += 100) {
+			w4_pump(100);
+			w5_rx_poll();
+			w6_service();
+			if (w7_got == want_type || w7_got == DHCP_NAK)
+				return w7_got;
+		}
+	}
+	return 0;
+}
+
+static void w7_dhcp(void)
+{
+	uint8_t ip[4], srv[4];
+	uint32_t i;
+	int got;
+
+	w7_xid = (uint32_t)w2_ticks() | 1u;
+	w7_wait = 1;
+	got = w7_exchange(DHCP_DISCOVER, DHCP_OFFER, 0, 0);
+	w2_k("W7: reply to DISCOVER (2 = offer, 0 = none)", (uint32_t)got);
+	if (got == DHCP_OFFER) {
+		for (i = 0; i < 4; i++) {
+			ip[i] = w7_rep.yiaddr[i];
+			srv[i] = w7_rep.server[i];
+		}
+		got = w7_exchange(DHCP_REQUEST, DHCP_ACK, ip, srv);
+		w2_k("W7: reply to REQUEST (5 = ack, 6 = nak, 0 = none)", (uint32_t)got);
+		if (got == DHCP_ACK) {
+			w2_k("W7: our address", w7_word(w7_rep.yiaddr));
+			w2_k("W7: netmask", w7_word(w7_rep.mask));
+			w2_k("W7: router", w7_word(w7_rep.router));
+			w2_k("W7: dns", w7_word(w7_rep.dns));
+			w2_k("W7: lease seconds", w7_rep.lease);
+		}
+	}
+	w7_wait = 0;
+	w6_tx_poll();
+	w2_k("W7: rx frames seen so far", w5_rx_seen);
+	w2_k("W7: rx complete ring: chip write index", w2_t16(w2_rg[4].widx));
+	w2_k("W7: deauth/disassoc events so far", w4_down);
 }
 
 void wifi_w4(void (*kv)(const char *, uint64_t), void (*out)(const char *), void (*flush)(void), const char *cmdline);
@@ -4629,6 +4860,8 @@ void wifi_w4(void (*kv)(const char *, uint64_t), void (*out)(const char *), void
 			}
 			kv("W6: handshake state (0 no message 1, 1 message 2 sent, 2 keys installed)", (uint32_t)w6_state);
 			kv("W6: deauth/disassoc events so far", w4_down);
+			if (w6_state == 2)
+				w7_dhcp();
 		}
 		for (i = 0; i < 16; i++)	/* every WLC event type seen so far (type << 32 | count) */
 			if (w3_evt_cnt[i])

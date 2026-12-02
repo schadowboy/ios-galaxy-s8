@@ -407,6 +407,7 @@ static uint32_t w2_typecnt[64];			/* D2H control message types seen (index = msg
 static uint32_t w2_rep_pktid, w2_rep_off;	/* response buffer to re-post before the next request (DHD re-posts after each completion) */
 static int w2_ready;				/* set by wifi_w2 once rings and host-ready are done: wifi_w3 needs it */
 static uint32_t w2_cons;			/* firmware console address */
+static uint32_t w2_rxoff;			/* pcie_shared dma_rxoffset: where a received frame starts in its buffer when the completion says 0 */
 
 /* one ioctl round trip: command cmd, 'incopy' bytes of payload copied to the request buffer, input_buf_len = inlen,
  * output_buf_len = outlen (reply goes to a posted response buffer, <= 8192); waits up to timeout_ms */
@@ -635,6 +636,7 @@ void wifi_w2_at(void (*kv)(const char *, uint64_t), void (*out)(const char *), v
 	kv("W2:   fwid", sh[SH_FWID / 4]);
 	kv("W2:   max_host_rxbufs (u16) | total_lfrag (u16)", sh[SH_MAXRXBUFS / 4]);
 	kv("W2:   dma_rxoffset", sh[SH_DMA_RXOFF / 4]);
+	w2_rxoff = sh[SH_DMA_RXOFF / 4];
 	kv("W2:   h2d_mb_data_ptr", sh[SH_H2D_MB / 4]);
 	kv("W2:   d2h_mb_data_ptr", sh[SH_D2H_MB / 4]);
 	kv("W2:   rings_info_ptr", sh[SH_RINGINFO / 4]);

@@ -152,6 +152,10 @@ static void w4_pump(uint32_t ms)
 #define MT_RX_CMPLT	0x12
 
 static uint32_t w5_rx_seen, w5_eapol;
+static uint8_t w7_rx[640];		/* one received IPv4 packet for the DHCP client (W7) */
+static uint32_t w7_xid;
+static struct dhcp_reply w7_rep;
+static int w7_wait, w7_got;		/* w7_wait: a DHCP exchange is running; w7_got: the reply type that arrived */
 
 static uint32_t w5_resp_word(const struct w2_resp *rs, uint32_t off)
 {
@@ -203,15 +207,29 @@ static void w5_rx_poll(void)
 		uint32_t type = w2_rd(d) & 0xff, pktid = w2_rd(d + 4);
 
 		if (type == MT_RX_CMPLT && pktid - PKTID_RX0 < W5_RX_BUFS) {
-			uint32_t idx = pktid - PKTID_RX0, w = w2_rd(d + 20), len = w & 0xffff, off = (w >> 16) & 0xffff;
-			uintptr_t b = W5_RX_BASE + (uintptr_t)idx * W5_RX_SZ + off;
-			uint32_t et = ((uint32_t)w3_b(b + 12) << 8) | w3_b(b + 13);
+			/* host_rxbuf_cmpl_t: metadata_len @12, data_len @14, data_offset @16, flags @18 (up to gl105 this read @20 = rx_status) */
+			uint32_t idx = pktid - PKTID_RX0, len = w2_rd(d + 12) >> 16, off = w2_rd(d + 16) & 0xffff, et;
+			uintptr_t b;
 
+			if (!off)
+				off = w2_rxoff;
+			if (off > W5_RX_SZ - 64 || len > W5_RX_SZ - off)
+				len = off = 0;
+			b = W5_RX_BASE + (uintptr_t)idx * W5_RX_SZ + off;
+			et = ((uint32_t)w3_b(b + 12) << 8) | w3_b(b + 13);
 			w5_rx_seen++;
 			if (w5_rx_seen <= 12)
-				w2_k("W5: rx frame (length << 32 | ethertype)", ((uint64_t)len << 32) | et);
+				w2_k("W5: rx frame (offset << 48 | length << 32 | ethertype)", ((uint64_t)off << 48) | ((uint64_t)len << 32) | et);
 			if (et == 0x888e)
 				w5_eapol++;
+			if (et == 0x0800 && w7_wait && len > 14 && len - 14 <= sizeof(w7_rx)) {
+				uint32_t i;
+
+				for (i = 0; i < len - 14; i++)
+					w7_rx[i] = w3_b(b + 14 + i);
+				if (dhcp_parse(w7_rx, len - 14, w7_xid, &w7_rep) == 0)
+					w7_got = w7_rep.type;
+			}
 			(void)w5_rx_post_one(idx);	/* give the buffer back */
 		} else {
 			w2_k("W5: other item on the rx completion ring, type", type);
@@ -346,7 +364,8 @@ static int w6_flow_create(void)
 	return -3;
 }
 
-static int w6_tx_eapol(const uint8_t *eapol, uint32_t len)
+/* one Ethernet frame to the AP's flow ring: destination, ethertype, payload (without the 14 byte header) */
+static int w6_tx_frame(const uint8_t *da, uint32_t ethertype, const uint8_t *data, uint32_t len)
 {
 	uint32_t i = w6_tx_next++ % W6_TX_BUFS, j;
 	uintptr_t b = W6_TX_BASE + (uintptr_t)i * 2048, it;
@@ -354,20 +373,25 @@ static int w6_tx_eapol(const uint8_t *eapol, uint32_t len)
 	if (!w6_flow_ok)
 		return -1;
 	for (j = 0; j < len; j++)
-		*(volatile uint8_t *)W2_VA(b + j) = eapol[j];
+		*(volatile uint8_t *)W2_VA(b + j) = data[j];
 	it = w2_h2d_begin(&w6_flow, MT_TX_POST);
 	if (!it)
 		return -2;
 	w2_wr(it + 4, 0x4000 + i);						/* request_id = packet id */
-	w2_wr(it + 8, w6_le32(w6_aa));						/* txhdr[14]: da, sa, ethertype 0x888e */
-	w2_wr(it + 12, (uint32_t)w6_aa[4] | ((uint32_t)w6_aa[5] << 8) | ((uint32_t)w6_mac[0] << 16) | ((uint32_t)w6_mac[1] << 24));
+	w2_wr(it + 8, w6_le32(da));						/* txhdr[14]: da, sa, ethertype */
+	w2_wr(it + 12, (uint32_t)da[4] | ((uint32_t)da[5] << 8) | ((uint32_t)w6_mac[0] << 16) | ((uint32_t)w6_mac[1] << 24));
 	w2_wr(it + 16, w6_le32(w6_mac + 2));
-	w2_wr(it + 20, 0x88u | (0x8eu << 8) | (1u << 16) | (1u << 24));	/* ethertype bytes 20,21; flags = 802.3 frame @22; seg_cnt 1 @23 */
+	w2_wr(it + 20, (ethertype >> 8) | ((ethertype & 0xff) << 8) | (1u << 16) | (1u << 24));	/* ethertype bytes 20,21; flags = 802.3 frame @22; seg_cnt 1 @23 */
 	w2_wr(it + 32, (uint32_t)b);						/* data buffer: the payload without the 14 byte header */
 	w2_wr(it + 36, (uint32_t)(b >> 32));
 	w2_wr(it + 40, len << 16);						/* metadata_buf_len 0 | data_len @42 */
 	w2_h2d_commit(&w6_flow);
 	return 0;
+}
+
+static int w6_tx_eapol(const uint8_t *eapol, uint32_t len)
+{
+	return w6_tx_frame(w6_aa, 0x888eu, eapol, len);
 }
 
 static void w6_tx_poll(void)
@@ -463,6 +487,64 @@ static void w6_service(void)
 		}
 	}
 	w6_tx_poll();
+}
+
+/* ---- W7: DHCP over the keyed link (dhcp.h, host-tested): DISCOVER -> OFFER -> REQUEST -> ACK. First test of data frames in both directions. ---- */
+static uint32_t w7_word(const volatile uint8_t *p) { return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3]; }
+
+static int w7_exchange(int send_type, int want_type, const uint8_t *want_ip, const uint8_t *server)
+{
+	static uint8_t pkt[640];
+	static const uint8_t bcast[6] = { 0xff, 0xff, 0xff, 0xff, 0xff, 0xff };
+	uint32_t try, t, n;
+	int rc;
+
+	for (try = 0; try < 5; try++) {
+		n = dhcp_build(pkt, send_type, w6_mac, w7_xid, want_ip, server);
+		w7_got = 0;
+		rc = w6_tx_frame(bcast, 0x0800u, pkt, n);
+		w2_k("W7: DHCP message posted (type << 32 | result, 0 = ok)", ((uint64_t)(uint32_t)send_type << 32) | (uint32_t)rc);
+		for (t = 0; t < 1500; t += 100) {
+			w4_pump(100);
+			w5_rx_poll();
+			w6_service();
+			if (w7_got == want_type || w7_got == DHCP_NAK)
+				return w7_got;
+		}
+	}
+	return 0;
+}
+
+static void w7_dhcp(void)
+{
+	uint8_t ip[4], srv[4];
+	uint32_t i;
+	int got;
+
+	w7_xid = (uint32_t)w2_ticks() | 1u;
+	w7_wait = 1;
+	got = w7_exchange(DHCP_DISCOVER, DHCP_OFFER, 0, 0);
+	w2_k("W7: reply to DISCOVER (2 = offer, 0 = none)", (uint32_t)got);
+	if (got == DHCP_OFFER) {
+		for (i = 0; i < 4; i++) {
+			ip[i] = w7_rep.yiaddr[i];
+			srv[i] = w7_rep.server[i];
+		}
+		got = w7_exchange(DHCP_REQUEST, DHCP_ACK, ip, srv);
+		w2_k("W7: reply to REQUEST (5 = ack, 6 = nak, 0 = none)", (uint32_t)got);
+		if (got == DHCP_ACK) {
+			w2_k("W7: our address", w7_word(w7_rep.yiaddr));
+			w2_k("W7: netmask", w7_word(w7_rep.mask));
+			w2_k("W7: router", w7_word(w7_rep.router));
+			w2_k("W7: dns", w7_word(w7_rep.dns));
+			w2_k("W7: lease seconds", w7_rep.lease);
+		}
+	}
+	w7_wait = 0;
+	w6_tx_poll();
+	w2_k("W7: rx frames seen so far", w5_rx_seen);
+	w2_k("W7: rx complete ring: chip write index", w2_t16(w2_rg[4].widx));
+	w2_k("W7: deauth/disassoc events so far", w4_down);
 }
 
 void wifi_w4(void (*kv)(const char *, uint64_t), void (*out)(const char *), void (*flush)(void), const char *cmdline);
@@ -598,6 +680,8 @@ void wifi_w4(void (*kv)(const char *, uint64_t), void (*out)(const char *), void
 			}
 			kv("W6: handshake state (0 no message 1, 1 message 2 sent, 2 keys installed)", (uint32_t)w6_state);
 			kv("W6: deauth/disassoc events so far", w4_down);
+			if (w6_state == 2)
+				w7_dhcp();
 		}
 		for (i = 0; i < 16; i++)	/* every WLC event type seen so far (type << 32 | count) */
 			if (w3_evt_cnt[i])

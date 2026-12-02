@@ -9,7 +9,7 @@ fi
 {
   echo "/* ==== BEGIN wifi_w2.c (copy of tools/wifi-w2/wifi_w2.c + wifi_w3.c; edit THERE and re-run tools/wifi-w2/_append.sh) ==== */"
   cat $W/tools/wifi-w2/wifi_w2.c $W/tools/wifi-w2/wifi_w3.c
-  sed -e "/^#include/d" $W/tools/wifi-w2/wpa_crypto.h $W/tools/wifi-w2/wpa_sup.h
+  sed -e "/^#include/d" $W/tools/wifi-w2/wpa_crypto.h $W/tools/wifi-w2/wpa_sup.h $W/tools/wifi-w2/dhcp.h
   cat $W/tools/wifi-w2/wifi_w4.c
   echo "/* ==== END wifi_w2.c ==== */"
 } >> "$F"
