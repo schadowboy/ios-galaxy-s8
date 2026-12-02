@@ -1,0 +1,19 @@
+--- a/bsd/dev/s8_wifi.c
++++ b/bsd/dev/s8_wifi.c
+@@ -2670,6 +2670,7 @@
+ 
+ 	while ((d = w2_d2h_peek(r)) != 0) {
+ 		w2_k("W6: tx status item (type << 32 | status word @8)", ((uint64_t)(w2_rd(d) & 0xff) << 32) | w2_rd(d + 8));
++		w2_k("W6:   metadata_len | tx_status << 16 (tx_status 0 = acked on air)", w2_rd(d + 12));
+ 		w2_d2h_done(r);
+ 	}
+ }
+@@ -2718,6 +2719,8 @@
+ 			uint8_t sn[32];
+ 
+ 			w6_snonce(sn);
++			for (int i = 0; i < 6; i++)	/* gl104: this was missing, the PTK was derived with an all zero AP address and the AP ignored message 2 */
++				w6_sup.aa[i] = w6_aa[i];
+ 			rc = wpa_sup_m1(&w6_sup, w6_f1, w6_f1len, sn, w6_rsn, sizeof(w6_rsn), w6_m2, &w6_m2len);
+ 			w2_k("W6: message 1 parsed, PTK derived (0 = ok)", (uint32_t)rc);
+ 			if (rc == 0) {
