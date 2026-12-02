@@ -107,3 +107,13 @@ attaching to the running dongle, ioctl channel only, logging the firmware versio
 - gl114 (0247/0248): link re-reported after naming; en0 flags stay 0x8822 (not UP, not RUNNING), 0 IPv4 addresses, iOS sends nothing. So configd names the
   interface but nothing brings it up. Next: read what iOS stored for it (preferences.plist / NetworkInterfaces.plist on the phone's root:
   images\pull-root-changes.ps1 + assemble-root.sh, read-only) and IPConfiguration's rules for starting a service on an Ethernet interface.
+
+## Why iOS does not switch en0 on (read-only look at the phone's root after gl114, 2026-12-02 23:20)
+- NetworkInterfaces.plist (written 22:56:57, ~30 s into that boot): en0 recorded, IOBuiltin, Ethernet, path IOService:/IOResources/S8WiFiNet/en0. So
+  InterfaceNamer ran to "registry quiet".
+- preferences.plist is untouched since 2026-11-23: no CurrentSet, no NetworkServices. configd's PreferencesMonitor should create the first configuration
+  (default set + a service per interface) when the namer reports quiet (open source configd-1241.140.6, Plugins/PreferencesMonitor/prefsmon.c,
+  storeCallback -> establishNewPreferences -> SCNetworkSetEstablishDefaultConfiguration; on iOS InterfaceNamer itself does not do it). Without a
+  service IPConfiguration never brings en0 up. => not the driver: that step does not happen or does not get written on this port.
+- Next: find why (kernel-side only): log configd's sandbox/privilege denials and file errors around /var/preferences/SystemConfiguration (the port's
+  Sandbox stand-in already logs "privilege denied" for mDNSResponder), or read the persisted unified log for "network configuration" messages.
