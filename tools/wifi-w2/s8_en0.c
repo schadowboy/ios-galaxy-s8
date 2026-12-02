@@ -331,6 +331,33 @@ s8en_ping_poll(void)
 	}
 }
 
+/* what the network stack says about en0: interface flags (0x1 up, 0x40 running) and the IPv4 addresses the system set */
+static void
+s8en_state(void)
+{
+	ifnet_t i = NULL;
+	ifaddr_t *list = NULL;
+	struct sockaddr_in sin;
+	uint32_t k, n = 0;
+
+	if (ifnet_find_by_name("en0", &i) != 0) {
+		printf("S8NET: the network stack has no en0\n");
+		return;
+	}
+	if (ifnet_get_address_list_family(i, &list, AF_INET) == 0) {
+		for (k = 0; list[k] != NULL; k++) {
+			bzero(&sin, sizeof(sin));
+			if (ifaddr_address(list[k], (struct sockaddr *)&sin, sizeof(sin)) == 0) {
+				n++;
+				printf("S8NET: en0 IPv4 address 0x%08x\n", (unsigned)ntohl(sin.sin_addr.s_addr));
+			}
+		}
+		ifnet_free_address_list(list);
+	}
+	printf("S8NET: en0 flags 0x%x, IPv4 addresses %u\n", (unsigned)ifnet_flags(i), n);
+	ifnet_release(i);
+}
+
 /* never returns. io = 0: the plain BSD interface, configured here and pinged; io = 1: the IOKit driver, configured by the system */
 static void
 s8en_run(int io)
@@ -411,6 +438,7 @@ s8en_run(int io)
 			if (io) {
 				printf("S8NET: sent by the system: ARP %u, IPv4 %u (DHCP %u), IPv6 %u\n", s8io_tx_arp, s8io_tx_ip4, s8io_tx_dhcp, s8io_tx_ip6);
 				s8net_status();
+				s8en_state();
 			}
 		}
 		if (n == 0) {

@@ -96,3 +96,11 @@ attaching to the running dongle, ioctl channel only, logging the firmware versio
   IOResourceMatch IOBSD); (2) a small IOEthernetController subclass for our link (getHardwareAddress, outputPacket -> w6_tx_frame, input from the
   data-path thread, medium + link status) replacing s8_en0.c's ifnet; (3) then configd names en0 and IPConfiguration runs DHCP itself (needs BPF, which
   IONetworkInterface provides). IO80211 (the Wi-Fi settings UI) stays a later, separate step.
+
+## 2026-12-02 late: iOS names the interface (gl111, patches 0241-0246, s8wifi=6 s8iokitquiet=1)
+- Root cause of "never named": macOS-style kernel holds IOKit busy for kextd (IOStartIOKit.cpp); with s8iokitquiet=1 the registry gets quiet, configd (pid 33)
+  talks to IONetworkStack, en0 attaches to BSD (interface state 3). The user saw iOS create an "Ethernet" entry in Settings.
+- Still: iOS never enabled the interface (no enable(), nothing sent) in 110+ s. Next build (0247/0248): report the link down/up after naming; log en0
+  flags and IPv4 addresses.
+- Boot 2 of 3: association failed (AUTH status 2 then no SET_SSID, weak signal): the join needs a retry.
+- Test files with the credentials deleted after each run; clean image gl73 on the phone.

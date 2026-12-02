@@ -29,6 +29,9 @@ class S8WiFiNet : public IOEthernetController
 
 public:
 	IOEthernetInterface *netif;
+	IONetworkMedium *med;
+	bool relinked;		/* the link was reported again after the interface got its BSD side */
+	void relink(void);
 	volatile bool up;	/* between enable() and disable(): only then does the interface have its BSD side (gl108: inputPacket before that panics, "_backingIfnet") */
 	uint32_t early;		/* frames dropped because the system had not enabled the interface yet */
 
@@ -72,12 +75,24 @@ S8WiFiNet::start(IOService *provider)
 	}
 	netif->setProperty("IOBuiltin", kOSBooleanTrue);
 	setLinkStatus(kIONetworkLinkValid | kIONetworkLinkActive, medium, S8NET_SPEED);
-	medium->release();
+	med = medium;		/* kept for relink() */
 	media->release();
 	netif->registerService();
 	registerService();
 	IOLog("S8NET: controller and Ethernet interface registered, link active\n");
 	return true;
+}
+
+/* The link was set active before the system had attached the interface to its network stack: report down and up again once it has a name, so that
+ * the link events reach whoever listens there (gl113: named en0, never enabled). */
+void
+S8WiFiNet::relink(void)
+{
+	relinked = true;
+	setLinkStatus(kIONetworkLinkValid, med, 0);
+	IOSleep(500);
+	setLinkStatus(kIONetworkLinkValid | kIONetworkLinkActive, med, S8NET_SPEED);
+	IOLog("S8NET: link reported down and up again\n");
 }
 
 IOReturn
@@ -197,6 +212,9 @@ s8net_status(void)
 	}
 	o = gS8Net->netif->copyProperty("BSD Name");
 	name = OSDynamicCast(OSString, o);
+	if (name && !gS8Net->relinked) {
+		gS8Net->relink();
+	}
 	IOLog("S8NET: BSD name %s, unit %u, interface state 0x%x, enabled %d, frames dropped before that %u\n", name ? name->getCStringNoCopy() : "(not named yet)",
 	    (unsigned)gS8Net->netif->getUnitNumber(), (unsigned)gS8Net->netif->getInterfaceState(), (int)gS8Net->up, gS8Net->early);
 	{
