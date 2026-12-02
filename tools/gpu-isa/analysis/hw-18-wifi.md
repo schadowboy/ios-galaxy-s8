@@ -77,3 +77,12 @@ attaching to the running dongle, ioctl channel only, logging the firmware versio
 - "W4: JOIN OK=0" in the log is stale (it expects the in-dongle supplicant's PSK_SUP event): judge by "W6: handshake state=2" and the W7 lines.
 - Test images use s8recov=180. Mac builds: a push run can appear minutes late and then cancels a hand-dispatched one (concurrency); tmp waitsha.sh handles it.
 - Next: en0 (ifnet in the kernel, rx thread, output path), then what iOS needs to see it (IOKit network stack / IO80211 stand-in).
+
+## PASS 2026-12-02: en0 in the kernel (gl107, patch 0240, boot-arg s8wifi=5, tools/wifi-w2/s8_en0.c)
+- ifnet_allocate/attach ok, SIOCPROTOATTACH / SIOCAIFADDR with the W7 lease ok, default route ok; 5/5 ICMP echo replies from the router through the socket
+  layer (ARP, output, input, route); 110 s: rx 9 tx 8, nothing dropped, no deauth, no panic. iOS boots on (configd, mDNSResponder exec).
+- NOT yet: iOS userland does not configure or report en0: configd finds interfaces through IOKit (IONetworkInterface / IOEthernetInterface and the
+  controller's properties), which this kernel does not publish. Next: kext stand-in method on configd's InterfaceNamer / SCNetworkInterface + IPConfiguration,
+  then IOKit stand-in classes; later IO80211 for the Wi-Fi UI. Also open: group key rekey (EAPOL group handshake is ignored), DHCP renewal, no MSI/IRQ (the
+  thread polls every 2 ms), join only from boot-args.
+- Local kernel compile check: tmp kcc.sh (xnu-cc.py + the CI buildtree + log, distro clang-21); symbols checked with llvm-nm on the previous kernel.
