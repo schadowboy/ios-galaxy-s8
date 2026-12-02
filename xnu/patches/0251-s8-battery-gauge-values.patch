@@ -1,0 +1,136 @@
+--- a/bsd/dev/a5xelte_touch.c
++++ b/bsd/dev/a5xelte_touch.c
+@@ -966,6 +966,39 @@
+ }
+ 
+ /*
++ * Item #15: the rest of what the MAX77865 fuel gauge knows, read only (Samsung max77865_fuelgauge.c): TEMPERATURE 0x08 signed 1/256 C (on Samsung
++ * boards the host may have to write it from the pack thermistor, so it is only believed when plausible), FULLCAPREP 0x10 and DESIGNCAP 0x18 in
++ * 0.5 mAh (10 mOhm sense), TTE 0x11 in 5.625 s, CYCLES 0x17 in 1/100 cycle. 0 = all words read. The raw words are printed on the first call.
++ */
++int dreamlte_battery_extra(int *temp_c100, unsigned *cycles, unsigned *full_mah, unsigned *design_mah, int *tte_min);
++int
++dreamlte_battery_extra(int *temp_c100, unsigned *cycles, unsigned *full_mah, unsigned *design_mah, int *tte_min)
++{
++	static int shown;
++	uint16_t t = 0, fc = 0, dc = 0, tte = 0, cy = 0;
++	int ok;
++
++	lck_mtx_lock(&s8bus_lock);
++	ok = s8bat_i2c != 0 && s8bat_read16(S8BAT_FG, 0x08, &t) && s8bat_read16(S8BAT_FG, 0x10, &fc) && s8bat_read16(S8BAT_FG, 0x18, &dc) &&
++	    s8bat_read16(S8BAT_FG, 0x11, &tte) && s8bat_read16(S8BAT_FG, 0x17, &cy);
++	lck_mtx_unlock(&s8bus_lock);
++	if (!ok) {
++		return -1;
++	}
++	*temp_c100 = (int)((int16_t)t) * 100 / 256;
++	*full_mah = (unsigned)fc / 2u;
++	*design_mah = (unsigned)dc / 2u;
++	*cycles = (unsigned)cy / 100u;
++	*tte_min = tte == 0xffffu ? -1 : (int)((uint32_t)tte * 5625u / 60000u);
++	if (!shown) {
++		shown = 1;
++		printf("S8BAT: raw temp 0x%04x fullcap 0x%04x designcap 0x%04x tte 0x%04x cycles 0x%04x -> %d c-C, %u/%u mAh, %u cycles, %d min\n",
++		    t, fc, dc, tte, cy, *temp_c100, *full_mah, *design_mah, *cycles, *tte_min);
++	}
++	return 0;
++}
++
++/*
+  * Haptics (patch 0187, item #13): the vibration motor is an LRA behind the haptic block of the MAX77865 (I2C 0x66, same bus as the fuel
+  * gauge), fed by PWM timer 1 (block 0x104c0000, 20.48 kHz, the chip divides by 128 = 160 Hz drive, duty above 50% = amplitude, pin gpd0-5
+  * function 2). The sequence is the one Samsung's max77865_haptic.c uses and the one that buzzed from the loader (log loader-gl66.txt,
+--- a/iokit/Kernel/arm/SweetBattery.cpp
++++ b/iokit/Kernel/arm/SweetBattery.cpp
+@@ -16,6 +16,11 @@
+ /* Galaxy S8: MAX77865 fuel gauge (bsd/dev/a5xelte_touch.c). */
+ extern "C" int dreamlte_battery_read(unsigned *percent, unsigned *mv, int *ma,
+     int *external, int *charging, int *full);
++extern "C" int dreamlte_battery_extra(int *temp_c100, unsigned *cycles, unsigned *full_mah, unsigned *design_mah, int *tte_min);
++/* the last plausible extra values from the gauge; the defaults are the previous placeholders */
++static int s8x_temp = 2500, s8x_tte = -1;
++static unsigned s8x_cycles, s8x_full = 3000u, s8x_design = 3000u;
++static bool s8x_temp_real;
+ static inline int sweet_spmi_init(void) { return -1; }
+ static inline int sweet_spmi_read(unsigned, unsigned, uint8_t *) { return -1; }
+ #define SWEET_BAT_MAH 3000u
+@@ -112,10 +117,21 @@
+     bool capable, bool charging, bool full, bool measured, bool currentValid)
+ {
+ 	/* Use consistent mAh units (DT nominal=5020). powerd computes C*100/M. */
+-	const unsigned capacity = (SWEET_BAT_MAH * percent + 50u) / 100u;
++#if defined(ARM64_BOARD_CONFIG_A5XELTE)
++	const unsigned fullmah = s8x_full, designmah = s8x_design;
++	const int temp = s8x_temp, tte = (!external && measured) ? s8x_tte : -1;
++	const unsigned cycles = s8x_cycles;
++	const bool tempreal = s8x_temp_real;
++#else
++	const unsigned fullmah = SWEET_BAT_MAH, designmah = SWEET_BAT_MAH;
++	const int temp = 2500, tte = -1;
++	const unsigned cycles = 0;
++	const bool tempreal = false;
++#endif
++	const unsigned capacity = (fullmah * percent + 50u) / 100u;
+ 	setBatteryInstalled(true);
+ 	setCurrentCapacity(capacity);
+-	setMaxCapacity(SWEET_BAT_MAH);
++	setMaxCapacity(fullmah);
+ 	setExternalConnected(external);
+ 	setExternalChargeCapable(capable);
+ 	setIsCharging(charging);
+@@ -124,20 +140,20 @@
+ 	setAtCriticalLevel(false);
+ 	setVoltage(mv);
+ 	setAmperage(ma);
+-	setTimeRemaining(-1); /* Unknown; never publish zero minutes on error. */
+-	setCycleCount(0);     /* Placeholder: cycle learning is not implemented. */
++	setTimeRemaining(tte > 0 ? tte : -1); /* -1 = unknown; never publish zero minutes on error. */
++	setCycleCount(cycles);
+ 	putBool("FullyCharged", full);
+ 	putBool("AppleRawExternalConnected", external);
+ 	putNumber("AppleRawCurrentCapacity", capacity);
+-	putNumber("AppleRawMaxCapacity", SWEET_BAT_MAH);
+-	putNumber("DesignCapacity", SWEET_BAT_MAH);
++	putNumber("AppleRawMaxCapacity", fullmah);
++	putNumber("DesignCapacity", designmah);
+ 	putNumber("InstantAmperage", (UInt32)ma);
+-	/* iOS battery convention: centidegrees C; fixed 25 C, NOT measured. */
+-	putNumber("Temperature", 2500);
++	/* iOS battery convention: centidegrees C. From the gauge when its value is plausible, else the placeholder 25 C. */
++	putNumber("Temperature", (UInt32)temp);
+ 	putBool("SweetBatteryHardwareSampleValid", measured);
+ 	putBool("SweetBatteryCurrentValid", currentValid);
+ 	putBool("SweetBatterySOCEstimated", measured);
+-	putBool("SweetBatteryTemperatureEstimated", true);
++	putBool("SweetBatteryTemperatureEstimated", !tempreal);
+ 	putBool("SweetBatteryFallback", !measured);
+ 	putNumber("SweetBatteryPercent", percent);
+ 
+@@ -147,7 +163,7 @@
+ 		const char *keys[] = {kIOBatteryCurrentChargeKey, kIOBatteryCapacityKey,
+ 		    kIOBatteryVoltageKey, kIOBatteryAmperageKey, kIOBatteryCycleCountKey,
+ 		    kIOBatteryFlagsKey};
+-		UInt32 values[] = {capacity, SWEET_BAT_MAH, mv, (UInt32)ma, 0,
++		UInt32 values[] = {capacity, fullmah, mv, (UInt32)ma, cycles,
+ 		    (UInt32)(kIOBatteryInstalled | (external ? kIOBatteryChargerConnect : 0) |
+ 		    (charging ? kIOBatteryCharge : 0))};
+ 		for (unsigned i = 0; i < sizeof(values) / sizeof(values[0]); ++i) {
+@@ -220,6 +236,18 @@
+ 	unsigned pct = 0, s8mv = 0;
+ 	int s8ma = 0, ext = 0, chg = 0, full = 0;
+ 	if (fReal && dreamlte_battery_read(&pct, &s8mv, &s8ma, &ext, &chg, &full) == 0) {
++		int t = 0, tte = -1;
++		unsigned cy = 0, fc = 0, dc = 0;
++
++		if (dreamlte_battery_extra(&t, &cy, &fc, &dc, &tte) == 0) {
++			/* the S8 pack is 3000 mAh: anything far from that is an unset register, not a capacity */
++			s8x_full = (fc >= 1800u && fc <= 3400u) ? fc : 3000u;
++			s8x_design = (dc >= 2500u && dc <= 3400u) ? dc : 3000u;
++			s8x_cycles = cy < 600u ? cy : 0u;
++			s8x_temp_real = t > 500 && t < 6500;	/* 5 .. 65 C; an exact 0 or a wild value is an unwritten register */
++			s8x_temp = s8x_temp_real ? t : 2500;
++			s8x_tte = (tte > 0 && tte < 3000) ? tte : -1;
++		}
+ 		publish(full ? 100 : pct, s8mv, s8ma, ext != 0, ext != 0, chg != 0, full != 0, true, true);
+ 	} else {
+ 		publish(100, 4200, 0, true, true, false, true, false, false);
