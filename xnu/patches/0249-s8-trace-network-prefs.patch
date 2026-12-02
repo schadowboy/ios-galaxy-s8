@@ -1,0 +1,76 @@
+--- a/bsd/vfs/vfs_lookup.c
++++ b/bsd/vfs/vfs_lookup.c
+@@ -96,6 +96,8 @@
+ #include <os/atomic_private.h>
+ 
+ #include <sys/paths.h>
++#include <pexpert/pexpert.h>
++#include <libkern/libkern.h>
+ 
+ #if NAMEDRSRCFORK
+ #include <sys/xattr.h>
+@@ -162,9 +164,36 @@
+  *		lookup: ???
+  *		VNOP_READLINK:???
+  */
++/* S8 (boot-arg s8nctrace=1): which process looks up what in a network settings folder, and with what result (why does configd never write
++ * preferences.plist for the Wi-Fi interface?) */
++static int s8nc_on = -1;
++static int s8nc_lines;
++
++static int
++s8nc_match(const char *path, int nameiop)
++{
++	char name[32];
++
++	if (s8nc_on < 0) {
++		int v = 0;
++
++		(void)PE_parse_boot_argn("s8nctrace", &v, sizeof(v));
++		s8nc_on = v;
++	}
++	if (s8nc_on == 0 || s8nc_lines >= 400 || strnstr(__DECONST(char *, path), "SystemConfiguration/", MAXPATHLEN) == NULL ||
++	    strnstr(__DECONST(char *, path), "/System/Library/", MAXPATHLEN) != NULL) {
++		return 0;
++	}
++	s8nc_lines++;
++	proc_selfname(name, sizeof(name));
++	printf("S8NC: #%d %s(%d) op %d %s\n", s8nc_lines, name, proc_selfpid(), nameiop, path);
++	return s8nc_lines;
++}
++
+ int
+ namei(struct nameidata *ndp)
+ {
++	int s8nc = 0;
+ 	struct vnode *dp;       /* the directory we are searching */
+ 	struct vnode *usedvp = ndp->ni_dvp;  /* store pointer to vp in case we must loop due to
+ 	                                      *                                          heavy vnode pressure */
+@@ -269,6 +298,7 @@
+ 	assert(bytes_copied <= MAXPATHLEN);
+ 	ndp->ni_pathlen = (u_int)bytes_copied;
+ 	bytes_copied = 0;
++	s8nc = s8nc_match(cnp->cn_pnbuf, (int)cnp->cn_nameiop);
+ 
+ 	/*
+ 	 * Since the name cache may contain positive entries of
+@@ -493,6 +523,9 @@
+ 				}
+ 			}
+ 
++			if (s8nc) {
++				printf("S8NC: #%d -> ok%s\n", s8nc, ndp->ni_vp ? "" : " (no such file yet)");
++			}
+ 			return 0;
+ 		}
+ 
+@@ -600,6 +633,9 @@
+ 	}
+ 
+ 
++	if (s8nc) {
++		printf("S8NC: #%d -> error %d\n", s8nc, error);
++	}
+ 	return error;
+ }
+ 
