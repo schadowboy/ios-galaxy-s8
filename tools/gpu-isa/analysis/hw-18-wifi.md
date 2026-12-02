@@ -117,3 +117,12 @@ attaching to the running dongle, ioctl channel only, logging the firmware versio
   service IPConfiguration never brings en0 up. => not the driver: that step does not happen or does not get written on this port.
 - Next: find why (kernel-side only): log configd's sandbox/privilege denials and file errors around /var/preferences/SystemConfiguration (the port's
   Sandbox stand-in already logs "privilege denied" for mDNSResponder), or read the persisted unified log for "network configuration" messages.
+
+## gl115 trace (0249, s8nctrace=1): what configd does with its settings
+- configd opens preferences.plist, once creates preferences.plist-lock BEFORE en0 exists, reads, deletes the lock without writing (no preferences.plist-new).
+- After IONetworkStack attaches en0 it rewrites NetworkInterfaces.plist (lock, -new, rename: file writing works), but never locks or writes
+  preferences.plist again. So no sandbox/file error blocks the write: PreferencesMonitor never attempts the initial configuration after the quiet report.
+- Next: decompile the iOS configd (RE workspace: bash /root/work/re/tools/decomp.sh /usr/libexec/configd <fn>) for PreferencesMonitor's store callback
+  and its "haveConfiguration" conditions on iOS 16 (open source 1241.140.6 is the macOS 13.5 set and may differ), and the InterfaceNamer quiet/timeout
+  key publication; then decide what kernel-side fact it is waiting for.
+- Handover state: clean gl73 on the phone; test images/logs deleted.
