@@ -61,3 +61,10 @@ attaching to the running dongle, ioctl channel only, logging the firmware versio
   without them the kernel died within seconds, silently (gl87-gl91). (4) after adb reboot the phone is still listed as "recovery" for a few seconds: wait for it to go down first
   (tmp waitrec2.sh) or you read the PREVIOUS run's log. (5) the 16 MiB payload window was full: mkpayload.py --lz4 (S8_LZ4=1) + loader lz4dec.h: payload 16.78 MB -> 7.57 MB.
 - Credentials never go in git/logs: they live only in the private build script (job tmp dir); the join test images and logs that held them were deleted/scrubbed 2026-12-01.
+
+## Handoff 2026-12-02 (host supplicant stage)
+- Patch 0237 (commit c0c9b77) wires the host WPA2 supplicant into the join: PBKDF2 PMK on the host, flow ring create (id 2, ring 0x8c050000), TX_POST of message 2/4, WLC_SET_KEY pairwise + GTK, WLC_SCB_AUTHORIZE. NOT yet run on the phone.
+- Its Mac build (run 46774789592) failed only because the Mac runner went offline mid-build, not because of the code (the loader build of the same sources compiles). Rerun the run once the runner is online, then build the join image with the private build-gl93.sh <name> 480 <out-vNNN>.
+- Pass criteria: "W6: message 1 parsed ... (0 = ok)", "message 3 check (0 = ...)", both WLC_SET_KEY and WLC_SCB_AUTHORIZE status 0, handshake state 2, no deauth within ~3 s.
+- Next after a pass: DHCP over the same TX path (tools/wifi-w2/dhcp.h, host-tested by tools/dhcp-test.c, 17 checks), then en0 (ifnet), then the IO80211 stand-in.
+- Phone state: clean image gl73 flashed and verified.
