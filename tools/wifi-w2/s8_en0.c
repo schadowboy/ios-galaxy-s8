@@ -26,6 +26,20 @@ extern void IOSleep(unsigned int milliseconds);
 
 #define S8EN_QLEN	32
 #define S8EN_FRAME	1600
+#define S8EN_FRAME_MAX	S8EN_FRAME
+
+/* s8wifi=6: the IOKit driver on top of the same data path (S8WiFiNet.cpp) instead of the plain ifnet below */
+extern int s8net_start(void);
+extern void s8net_input(const unsigned char *frame, unsigned int len);
+extern void s8net_status(void);
+void s8wl_mac(unsigned char *mac);
+int s8wl_tx_mbuf(mbuf_t m);
+
+#define S8IO_QLEN	16
+static int s8en_io;				/* 1: frames go to the IOKit driver */
+static uint8_t s8io_q[S8IO_QLEN][S8EN_FRAME_MAX];
+static uint16_t s8io_len[S8IO_QLEN];
+static uint32_t s8io_tx_arp, s8io_tx_ip4, s8io_tx_ip6, s8io_tx_dhcp;	/* what the system itself sends: the evidence that iOS uses the interface */
 
 static ifnet_t s8en_if;
 static lck_grp_t *s8en_grp;
@@ -42,6 +56,17 @@ s8en_sink(uintptr_t b, uint32_t len)
 	unsigned int chunks = 1;
 	uint32_t i;
 
+	if (s8en_io) {
+		if (len < 14 || len > S8EN_FRAME || s8en_nq >= S8IO_QLEN) {
+			s8en_rxdrop++;
+			return;
+		}
+		for (i = 0; i < len; i++) {
+			s8io_q[s8en_nq][i] = w3_b(b + i);
+		}
+		s8io_len[s8en_nq++] = (uint16_t)len;
+		return;
+	}
 	if (len < 14 || len > S8EN_FRAME || s8en_nq >= S8EN_QLEN) {
 		s8en_rxdrop++;
 		return;
@@ -66,15 +91,34 @@ s8en_sink(uintptr_t b, uint32_t len)
 	s8en_q[s8en_nq++] = m;
 }
 
-static errno_t
-s8en_output(ifnet_t ifp, mbuf_t m)
+void
+s8wl_mac(unsigned char *mac)
+{
+	bcopy(w6_mac, mac, 6);
+}
+
+/* one outgoing Ethernet frame (either front end); does not free m */
+int
+s8wl_tx_mbuf(mbuf_t m)
 {
 	size_t len = mbuf_pkthdr_len(m);
 	int rc = -1, tries;
+	uint32_t et;
 
 	if (len >= 14 && len <= S8EN_FRAME) {
 		lck_mtx_lock(s8en_lock);
 		if (mbuf_copydata(m, 0, len, s8en_txb) == 0) {
+			et = ((uint32_t)s8en_txb[12] << 8) | s8en_txb[13];
+			if (et == 0x0806) {
+				s8io_tx_arp++;
+			} else if (et == 0x86dd) {
+				s8io_tx_ip6++;
+			} else if (et == 0x0800) {
+				s8io_tx_ip4++;
+				if (len > 42 && s8en_txb[23] == 17 && s8en_txb[36] == 0 && s8en_txb[37] == 67) {
+					s8io_tx_dhcp++;
+				}
+			}
 			for (tries = 0; tries < 200; tries++) {
 				w6_tx_poll();
 				rc = w6_tx_frame(s8en_txb, ((uint32_t)s8en_txb[12] << 8) | s8en_txb[13], s8en_txb + 14, (uint32_t)len - 14);
@@ -91,7 +135,16 @@ s8en_output(ifnet_t ifp, mbuf_t m)
 		}
 		lck_mtx_unlock(s8en_lock);
 	}
-	ifnet_stat_increment_out(ifp, rc == 0 ? 1 : 0, rc == 0 ? (u_int32_t)len : 0, rc == 0 ? 0 : 1);
+	return rc;
+}
+
+static errno_t
+s8en_output(ifnet_t ifp, mbuf_t m)
+{
+	u_int32_t len = (u_int32_t)mbuf_pkthdr_len(m);
+	int rc = s8wl_tx_mbuf(m);
+
+	ifnet_stat_increment_out(ifp, rc == 0 ? 1 : 0, rc == 0 ? len : 0, rc == 0 ? 0 : 1);
 	mbuf_freem(m);
 	return 0;
 }
@@ -117,8 +170,6 @@ s8en_attach(void)
 	struct sockaddr_dl sdl;
 	errno_t e;
 
-	s8en_grp = lck_grp_alloc_init("s8wifi", LCK_GRP_ATTR_NULL);
-	s8en_lock = lck_mtx_alloc_init(s8en_grp, LCK_ATTR_NULL);
 	bzero(&p, sizeof(p));
 	p.ver = IFNET_INIT_CURRENT_VERSION;
 	p.len = sizeof(p);
@@ -280,23 +331,38 @@ s8en_ping_poll(void)
 	}
 }
 
-/* never returns */
+/* never returns. io = 0: the plain BSD interface, configured here and pinged; io = 1: the IOKit driver, configured by the system */
 static void
-s8en_run(void)
+s8en_run(int io)
 {
 	uint64_t t_start, t_last = 0;
 	uint32_t n, i, pings = 0;
 	mbuf_t q[S8EN_QLEN];
 	uintptr_t d;
+	int rc;
 
 	IOSleep(5000);			/* the network stack is long up by now; this thread started during IOKit matching */
-	if (s8en_attach() != 0) {
-		return;
+	s8en_io = io;
+	s8en_grp = lck_grp_alloc_init("s8wifi", LCK_GRP_ATTR_NULL);
+	s8en_lock = lck_mtx_alloc_init(s8en_grp, LCK_ATTR_NULL);
+	if (io) {
+		w6_quiet = 1;
+		s8wk_quiet = 1;
+		w5_sink = s8en_sink;
+		rc = s8net_start();
+		printf("S8NET: driver start %d\n", rc);
+		if (rc != 0) {
+			return;
+		}
+	} else {
+		if (s8en_attach() != 0) {
+			return;
+		}
+		w6_quiet = 1;
+		s8wk_quiet = 1;
+		w5_sink = s8en_sink;
+		s8en_config();
 	}
-	w6_quiet = 1;
-	s8wk_quiet = 1;
-	w5_sink = s8en_sink;
-	s8en_config();
 	t_start = w2_ticks();
 	for (;;) {
 		lck_mtx_lock(s8en_lock);
@@ -309,12 +375,21 @@ s8en_run(void)
 		w5_rx_poll();
 		w6_service();
 		n = s8en_nq;
-		for (i = 0; i < n; i++) {
-			q[i] = s8en_q[i];
+		if (!io) {
+			for (i = 0; i < n; i++) {
+				q[i] = s8en_q[i];
+			}
+			s8en_nq = 0;
 		}
-		s8en_nq = 0;
 		lck_mtx_unlock(s8en_lock);
-		for (i = 0; i < n; i++) {	/* outside the lock: the stack may transmit from inside ifnet_input */
+		if (io) {		/* only this thread fills the frame queue (s8en_sink runs from w5_rx_poll above): safe to read it unlocked */
+			for (i = 0; i < n; i++) {
+				s8net_input(s8io_q[i], s8io_len[i]);
+				s8en_rx++;
+			}
+			s8en_nq = 0;
+		}
+		for (i = 0; !io && i < n; i++) {	/* outside the lock: the stack may transmit from inside ifnet_input */
 			u_int32_t l = (u_int32_t)mbuf_pkthdr_len(q[i]);
 
 			if (ifnet_input(s8en_if, q[i], NULL) == 0) {
@@ -324,7 +399,7 @@ s8en_run(void)
 				s8en_rxdrop++;
 			}
 		}
-		if (pings < 5 && w2_ms_since(t_start) > 2000u + pings * 1000u) {
+		if (!io && pings < 5 && w2_ms_since(t_start) > 2000u + pings * 1000u) {
 			pings++;
 			s8en_ping_send();
 		}
@@ -333,6 +408,10 @@ s8en_run(void)
 			t_last = w2_ms_since(t_start);
 			printf("S8EN0: %llu s: rx %u (dropped %u) tx %u (dropped %u) ping %u/%u deauth %u\n", t_last / 1000, s8en_rx, s8en_rxdrop,
 			    s8en_tx, s8en_txdrop, s8en_ping_got, s8en_ping_sent, w4_down);
+			if (io) {
+				printf("S8NET: sent by the system: ARP %u, IPv4 %u (DHCP %u), IPv6 %u\n", s8io_tx_arp, s8io_tx_ip4, s8io_tx_dhcp, s8io_tx_ip6);
+				s8net_status();
+			}
 		}
 		if (n == 0) {
 			IOSleep(2);

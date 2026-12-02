@@ -1,0 +1,207 @@
+--- a/iokit/conf/files
++++ b/iokit/conf/files
+@@ -162,3 +162,4 @@
+ iokit/IOKit/network/IONetworkUserClient.cpp		optional iokitcpp
+ iokit/IOKit/network/IOOutputQueue.cpp		optional iokitcpp
+ iokit/IOKit/network/IOPacketQueue.cpp		optional iokitcpp
++iokit/IOKit/network/S8WiFiNet.cpp		optional iokitcpp
+--- /dev/null
++++ b/iokit/IOKit/network/S8WiFiNet.cpp
+@@ -0,0 +1,197 @@
++/* SPDX-License-Identifier: GPL-2.0-only
++ *
++ * S8WiFiNet: an IOEthernetController (Apple's IONetworkingFamily, built into this kernel) over the kernel's own Wi-Fi data path (bsd/dev/s8_wifi.c,
++ * boot-arg s8wifi=6). This is what makes the link visible to iOS: configd finds the IOEthernetInterface in the registry, names it (en0) through
++ * IONetworkStack and configures it itself (IPConfiguration: DHCP over BPF). The join (WPA2, keys) has already happened when this starts.
++ * Added to the kernel as iokit/IOKit/network/S8WiFiNet.cpp by xnu/patches/0242.
++ */
++#include "s8_ionet_prefix.h"
++#include <IOKit/IOLib.h>
++#include <IOKit/network/IOEthernetController.h>
++#include <IOKit/network/IOEthernetInterface.h>
++#include <IOKit/network/IONetworkMedium.h>
++#include <IOKit/network/IOOutputQueue.h>
++#include <sys/kpi_mbuf.h>
++
++extern "C" {
++void s8wl_mac(unsigned char *mac);			/* s8_wifi.c: our station address */
++int s8wl_tx_mbuf(mbuf_t m);				/* s8_wifi.c: one Ethernet frame to the access point; 0 = queued; does not free m */
++int s8net_start(void);
++void s8net_input(const unsigned char *frame, unsigned int len);
++void s8net_status(void);
++}
++
++#define S8NET_SPEED	(100ULL * 1000000ULL)
++
++class S8WiFiNet : public IOEthernetController
++{
++	OSDeclareDefaultStructors(S8WiFiNet)
++
++public:
++	IOEthernetInterface *netif;
++
++	virtual bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++	virtual IOReturn getHardwareAddress(IOEthernetAddress *addr) APPLE_KEXT_OVERRIDE;
++	virtual IOReturn enable(IONetworkInterface *interface) APPLE_KEXT_OVERRIDE;
++	virtual IOReturn disable(IONetworkInterface *interface) APPLE_KEXT_OVERRIDE;
++	virtual UInt32 outputPacket(mbuf_t m, void *param) APPLE_KEXT_OVERRIDE;
++	virtual IOReturn setPromiscuousMode(bool active) APPLE_KEXT_OVERRIDE;
++	virtual IOReturn setMulticastMode(bool active) APPLE_KEXT_OVERRIDE;
++	virtual IOReturn setMulticastList(IOEthernetAddress *addrs, UInt32 count) APPLE_KEXT_OVERRIDE;
++	virtual const OSString *newVendorString() const APPLE_KEXT_OVERRIDE;
++	virtual const OSString *newModelString() const APPLE_KEXT_OVERRIDE;
++};
++
++OSDefineMetaClassAndStructors(S8WiFiNet, IOEthernetController)
++
++static S8WiFiNet *gS8Net;
++
++bool
++S8WiFiNet::start(IOService *provider)
++{
++	OSDictionary *media;
++	IONetworkMedium *medium;
++
++	if (!IOEthernetController::start(provider)) {
++		IOLog("S8NET: IOEthernetController::start failed\n");
++		return false;
++	}
++	media = OSDictionary::withCapacity(1);
++	medium = IONetworkMedium::medium(kIOMediumEthernetAuto, S8NET_SPEED);
++	if (media == NULL || medium == NULL) {
++		return false;
++	}
++	IONetworkMedium::addMedium(media, medium);
++	publishMediumDictionary(media);
++	setCurrentMedium(medium);
++	if (!attachInterface((IONetworkInterface **)&netif, false)) {
++		IOLog("S8NET: attachInterface failed\n");
++		return false;
++	}
++	netif->setProperty("IOBuiltin", kOSBooleanTrue);
++	setLinkStatus(kIONetworkLinkValid | kIONetworkLinkActive, medium, S8NET_SPEED);
++	medium->release();
++	media->release();
++	netif->registerService();
++	registerService();
++	IOLog("S8NET: controller and Ethernet interface registered, link active\n");
++	return true;
++}
++
++IOReturn
++S8WiFiNet::getHardwareAddress(IOEthernetAddress *addr)
++{
++	s8wl_mac(addr->bytes);
++	return kIOReturnSuccess;
++}
++
++IOReturn
++S8WiFiNet::enable(IONetworkInterface *interface)
++{
++	IOLog("S8NET: interface enabled by the system\n");
++	return kIOReturnSuccess;
++}
++
++IOReturn
++S8WiFiNet::disable(IONetworkInterface *interface)
++{
++	IOLog("S8NET: interface disabled by the system\n");
++	return kIOReturnSuccess;
++}
++
++UInt32
++S8WiFiNet::outputPacket(mbuf_t m, void *param)
++{
++	int rc = s8wl_tx_mbuf(m);
++
++	freePacket(m);
++	return rc == 0 ? kIOReturnOutputSuccess : kIOReturnOutputDropped;
++}
++
++IOReturn
++S8WiFiNet::setPromiscuousMode(bool active)
++{
++	return kIOReturnSuccess;
++}
++
++IOReturn
++S8WiFiNet::setMulticastMode(bool active)
++{
++	return kIOReturnSuccess;
++}
++
++IOReturn
++S8WiFiNet::setMulticastList(IOEthernetAddress *addrs, UInt32 count)
++{
++	return kIOReturnSuccess;
++}
++
++const OSString *
++S8WiFiNet::newVendorString() const
++{
++	return OSString::withCString("Broadcom");
++}
++
++const OSString *
++S8WiFiNet::newModelString() const
++{
++	return OSString::withCString("BCM4361 (S8 kernel Wi-Fi)");
++}
++
++int
++s8net_start(void)
++{
++	IOService *res = IOService::getResourceService();
++	S8WiFiNet *c = new S8WiFiNet;
++
++	if (c == NULL || res == NULL || !c->init((OSDictionary *)NULL)) {
++		return -1;
++	}
++	if (!c->attach(res)) {
++		return -2;
++	}
++	if (!c->start(res)) {
++		c->detach(res);
++		return -3;
++	}
++	gS8Net = c;
++	return 0;
++}
++
++void
++s8net_input(const unsigned char *frame, unsigned int len)
++{
++	mbuf_t m;
++
++	if (gS8Net == NULL || gS8Net->netif == NULL) {
++		return;
++	}
++	m = gS8Net->allocatePacket(len);
++	if (m == NULL) {
++		return;
++	}
++	if (mbuf_len(m) < len) {
++		gS8Net->freePacket(m);
++		return;
++	}
++	memcpy(mbuf_data(m), frame, len);
++	gS8Net->netif->inputPacket(m, len);
++}
++
++void
++s8net_status(void)
++{
++	OSObject *o;
++	OSString *name;
++
++	if (gS8Net == NULL || gS8Net->netif == NULL) {
++		return;
++	}
++	o = gS8Net->netif->copyProperty("BSD Name");
++	name = OSDynamicCast(OSString, o);
++	IOLog("S8NET: BSD name %s, unit %u, interface state 0x%x\n", name ? name->getCStringNoCopy() : "(not named yet)",
++	    (unsigned)gS8Net->netif->getUnitNumber(), (unsigned)gS8Net->netif->getInterfaceState());
++	if (o) {
++		o->release();
++	}
++}

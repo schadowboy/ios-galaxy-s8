@@ -147,7 +147,7 @@ s8wifi_run(int mode)
 		wifi_w4(s8wk_kv, s8wk_out, s8wk_flush, PE_boot_args());
 	}
 	if (mode >= 5 && w7_ok) {
-		s8en_run();             /* en0: attaches the interface and keeps the data path running (does not return) */
+		s8en_run(mode >= 6);    /* en0 (5: plain BSD interface, 6: IOKit driver); keeps the data path running, does not return */
 	}
 	return 0;
 }
