@@ -104,3 +104,6 @@ attaching to the running dongle, ioctl channel only, logging the firmware versio
   flags and IPv4 addresses.
 - Boot 2 of 3: association failed (AUTH status 2 then no SET_SSID, weak signal): the join needs a retry.
 - Test files with the credentials deleted after each run; clean image gl73 on the phone.
+- gl114 (0247/0248): link re-reported after naming; en0 flags stay 0x8822 (not UP, not RUNNING), 0 IPv4 addresses, iOS sends nothing. So configd names the
+  interface but nothing brings it up. Next: read what iOS stored for it (preferences.plist / NetworkInterfaces.plist on the phone's root:
+  images\pull-root-changes.ps1 + assemble-root.sh, read-only) and IPConfiguration's rules for starting a service on an Ethernet interface.
