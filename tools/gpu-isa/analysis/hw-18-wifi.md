@@ -68,3 +68,12 @@ attaching to the running dongle, ioctl channel only, logging the firmware versio
 - Pass criteria: "W6: message 1 parsed ... (0 = ok)", "message 3 check (0 = ...)", both WLC_SET_KEY and WLC_SCB_AUTHORIZE status 0, handshake state 2, no deauth within ~3 s.
 - Next after a pass: DHCP over the same TX path (tools/wifi-w2/dhcp.h, host-tested by tools/dhcp-test.c, 17 checks), then en0 (ifnet), then the IO80211 stand-in.
 - Phone state: clean image gl73 flashed and verified.
+
+## PASS 2026-12-02: WPA2 join + DHCP from the kernel (gl105, gl106; patches 0238, 0239)
+- gl104 (0237): message 2 was ignored: the supplicant's AP address (aa) was never set, PTK derived with zeros (the host test set it itself). Fixed in 0238.
+- gl105 (0238): full 4-way handshake, TK + GTK installed (WLC_SET_KEY), WLC_SCB_AUTHORIZE ok, no deauth.
+- gl106 (0239): DHCP DISCOVER/OFFER/REQUEST/ACK over the TX flow ring and the RX completion ring; address, mask, router, DNS, lease received. 2 rx frames,
+  frame at data_offset 0x32 of the posted buffer, completion layout: metadata_len @12, data_len @14, data_offset @16 (was read at @20 before).
+- "W4: JOIN OK=0" in the log is stale (it expects the in-dongle supplicant's PSK_SUP event): judge by "W6: handshake state=2" and the W7 lines.
+- Test images use s8recov=180. Mac builds: a push run can appear minutes late and then cancels a hand-dispatched one (concurrency); tmp waitsha.sh handles it.
+- Next: en0 (ifnet in the kernel, rx thread, output path), then what iOS needs to see it (IOKit network stack / IO80211 stand-in).
