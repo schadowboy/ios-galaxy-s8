@@ -86,3 +86,13 @@ attaching to the running dongle, ioctl channel only, logging the firmware versio
   then IOKit stand-in classes; later IO80211 for the Wi-Fi UI. Also open: group key rekey (EAPOL group handshake is ignored), DHCP renewal, no MSI/IRQ (the
   thread polls every 2 ms), join only from boot-args.
 - Local kernel compile check: tmp kcc.sh (xnu-cc.py + the CI buildtree + log, distro clang-21); symbols checked with llvm-nm on the previous kernel.
+
+## iOS visibility: build Apple's open-source IONetworkingFamily into the kernel (feasibility PASS 2026-12-02)
+- configd/InterfaceNamer finds interfaces through IOKit (IONetworkInterface, IONetworkStack user client). IONetworkingFamily is APSL open source:
+  github.com/apple-oss-distributions/IONetworkingFamily tag IONetworkingFamily-170.140.2 (the macOS 13.5 release set, matches our xnu-8796).
+- All 12 .cpp files compile against our CI build tree and need NO symbol our kernel lacks. Needed options: -D__PRIVATE_SPI__, headers as IOKit/network/,
+  -I xnu/bsd (net/classq/classq.h), a TargetConditionals.h stand-in (arm64 iPhoneOS), forced includes libkern/c++/OSMetaClass.h and kern/startup.h.
+- Plan: (1) patch adds the family under iokit/ + conf/files + the IONetworkStack personality in KernelConfigTables (IOProviderClass IOResources,
+  IOResourceMatch IOBSD); (2) a small IOEthernetController subclass for our link (getHardwareAddress, outputPacket -> w6_tx_frame, input from the
+  data-path thread, medium + link status) replacing s8_en0.c's ifnet; (3) then configd names en0 and IPConfiguration runs DHCP itself (needs BPF, which
+  IONetworkInterface provides). IO80211 (the Wi-Fi settings UI) stays a later, separate step.
