@@ -126,3 +126,10 @@ attaching to the running dongle, ioctl channel only, logging the firmware versio
   and its "haveConfiguration" conditions on iOS 16 (open source 1241.140.6 is the macOS 13.5 set and may differ), and the InterfaceNamer quiet/timeout
   key publication; then decide what kernel-side fact it is waiting for.
 - Handover state: clean gl73 on the phone; test images/logs deleted.
+
+## Root cause of "no network service" (iOS configd decompile, FUN_100054db4 / FUN_100056d50 = open source prefsmon.c)
+- PreferencesMonitor creates the first configuration only once, at the first "registry quiet" (haveConfiguration = 1 afterwards); if there is nothing to add,
+  SCNetworkSetEstablishDefaultConfiguration returns FALSE and nothing is written (the lock/unlock in the gl115 trace). With s8iokitquiet=1 the registry got
+  quiet ~30 s before en0 existed.
+- Fix 0250: boot WITHOUT s8iokitquiet; S8WiFiNet calls IOService::iokitDaemonLaunched() right after registering the interface, releasing the original
+  hold: the first quiet then includes en0. (If the join fails, the hold stays: same as before 0246.)

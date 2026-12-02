@@ -7,6 +7,7 @@
  */
 #include "s8_ionet_prefix.h"
 #include <IOKit/IOLib.h>
+#include <pexpert/pexpert.h>
 #include <IOKit/network/IOEthernetController.h>
 #include <IOKit/network/IOEthernetInterface.h>
 #include <IOKit/network/IONetworkMedium.h>
@@ -174,6 +175,17 @@ s8net_start(void)
 		return -3;
 	}
 	gS8Net = c;
+	{
+		/* This macOS-style kernel keeps the registry "busy" until an IOKit daemon reports in, which iOS never does. Release that hold here, now
+		 * that the Ethernet interface exists: iOS's configd creates its first network configuration exactly once, when the registry first becomes
+		 * quiet (gl115: with the registry quiet before the interface existed it found nothing to add and never tried again). */
+		int q = 0;
+
+		if (!(PE_parse_boot_argn("s8iokitquiet", &q, sizeof(q)) && q)) {
+			IOService::iokitDaemonLaunched();
+			IOLog("S8NET: registry hold released (the interface is registered: the system may now see a quiet registry)\n");
+		}
+	}
 	return 0;
 }
 
