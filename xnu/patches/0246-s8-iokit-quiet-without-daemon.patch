@@ -1,0 +1,18 @@
+--- a/iokit/Kernel/IOStartIOKit.cpp
++++ b/iokit/Kernel/IOStartIOKit.cpp
+@@ -188,7 +188,14 @@
+ 	}
+ 
+ #if !NO_KEXTD
+-	if (OSKext::iokitDaemonAvailable()) {
++	int s8quiet = 0;
++#if defined(ARM64_BOARD_CONFIG_A5XELTE)
++	/* S8: this kernel is a macOS-style build, but the system on it is iOS, which has no IOKit daemon that would ever drop the busy count taken
++	 * below: the registry then never becomes quiet (gl110: only the platform root stayed busy) and e.g. configd never names the Ethernet
++	 * interface. iOS kernels (NO_KEXTD) take no such count. Opt in with s8iokitquiet=1. */
++	(void)PE_parse_boot_argn("s8iokitquiet", &s8quiet, sizeof(s8quiet));
++#endif
++	if (!s8quiet && OSKext::iokitDaemonAvailable()) {
+ 		/* Add a busy count to keep the registry busy until the IOKit daemon has
+ 		 * completely finished launching. This is decremented when the IOKit daemon
+ 		 * messages the kernel after the in-kernel linker has been
