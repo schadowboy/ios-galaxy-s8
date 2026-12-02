@@ -114,3 +114,16 @@ Verified so far: only that bt_probe.c compiles with the loader flags. Nothing ab
   plists exist in /System/Library/LaunchDaemons (bluetoothd RunAtLoad). So no iOS process has opened the device yet. Adding them to the cache is a
   root edit (tools/job-add.py is the pattern) - waiting for the user's decision (it enables Apple's own daemons, no binary change).
 - Limits: polled RX; 460800 baud and up (BlueTool upgrades to 3 Mbaud on real devices) need the UART interrupt (SPI 389) and a faster UART clock.
+
+## 2026-12-03: Apple's Bluetooth jobs restored to launchd's cache (user approved) and first boot (bt1)
+- tools/root-bt-jobs.sh (mode add/remove): 243 -> 251 cache jobs (bluetoothd, BlueTool, BTServer.le/avrcp/map/pbap, bluetoothuserd, bluetoothuiservice),
+  taken verbatim from /System/Library/LaunchDaemons (_PanicOnCrash renamed like every job of this port). The phone's root is now v52
+  (base /root/work/ios16-phone-v52.img, images/ios16-root-v52.json); backup of the old cache: images/launchd-before-v52.plist.
+- bt1 (kernel with 0251, loader btprobe=5, s8bt=2): iOS starts bluetoothd (12 execs in 180 s, bluetoothuserd once): it keeps exiting (no signal
+  crash logged), BlueTool is not started, nothing is read or written on /dev/uart.bluetooth. Next: why it exits: kernel trace of exit status and of the
+  files / IOKit services bluetoothd looks for (it may need the ADT uart1/bluetooth nodes or an IOKit service instead of just the tty).
+- Gotcha for root edits: run the manifest only after the loop device has finished writing back (sync + wait), else chunk 0 is hashed stale (the flash
+  script refused it). "fsck -n" says "Volume header needs minor repair" on the known good base too; trust the repair pass's "appears to be OK".
+
+## Battery #15 (patch 0251, bt1): real gauge values reach iOS: 25.5 C, full 2881 mAh / design 2967 mAh, time to empty 1077 min, cycles register 0.79
+(published as 0); one failed sample right at the end of the run, before the reset.
