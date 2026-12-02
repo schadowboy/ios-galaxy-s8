@@ -53,6 +53,10 @@ cat > $T/b/iokit/net/classq/classq.h <<'EOF'
 /* <net/classq/classq.h> is not among the headers exported to IOKit: bsd/net/dlil.h, which the networking family includes, needs it */
 #include "../../../bsd/net/classq/classq.h"
 EOF
+cat > $T/b/iokit/net/flowadv.h <<'EOF'
+/* <net/flowadv.h>: the same (bsd/net/dlil.h includes it) */
+#include "../../bsd/net/flowadv.h"
+EOF
 # build list
 cp $X/iokit/conf/files $T/a/iokit/conf/files
 cp $X/iokit/conf/files $T/b/iokit/conf/files

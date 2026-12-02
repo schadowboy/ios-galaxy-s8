@@ -24118,3 +24118,8 @@
 @@ -0,0 +1,2 @@
 +/* <net/classq/classq.h> is not among the headers exported to IOKit: bsd/net/dlil.h, which the networking family includes, needs it */
 +#include "../../../bsd/net/classq/classq.h"
+--- /dev/null
++++ b/iokit/net/flowadv.h
+@@ -0,0 +1,2 @@
++/* <net/flowadv.h>: the same (bsd/net/dlil.h includes it) */
++#include "../../bsd/net/flowadv.h"
