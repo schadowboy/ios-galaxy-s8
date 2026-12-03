@@ -53,6 +53,7 @@ void s8wl_leave(void);
 /* S8WiFiNet.cpp */
 void s8net_event(unsigned int code);                    /* an APPLE80211_M_ event for en0 */
 void s8net_relink(void);                                /* link down and up again: the system starts its address configuration anew */
+void s8net_link(int active);                            /* patch 0282: en0's link follows the association; the system configures addresses on "up" */
 #ifdef __cplusplus
 }
 #endif

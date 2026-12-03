@@ -88,6 +88,8 @@ public:
 	IONetworkMedium *med;
 	bool relinked;		/* the link was reported again after the interface got its BSD side */
 	void relink(void);
+	bool active;		/* patch 0282: what en0 reports now, following the association */
+	void link(bool on);
 	volatile bool up;	/* between enable() and disable(): only then does the interface have its BSD side (gl108: inputPacket before that panics, "_backingIfnet") */
 	uint32_t early;		/* frames dropped because the system had not enabled the interface yet */
 
@@ -135,12 +137,12 @@ S8WiFiNet::start(IOService *provider)
 	/* how wifid and IO80211.framework find the Wi-Fi interface (matching on these two); the first built-in Ethernet interface becomes en0 */
 	netif->setProperty("IO80211InterfaceRole", "Infrastructure");
 	netif->setProperty("IOInterfaceName", "en0");
-	setLinkStatus(kIONetworkLinkValid | kIONetworkLinkActive, medium, S8NET_SPEED);
-	med = medium;		/* kept for relink() */
+	setLinkStatus(kIONetworkLinkValid, medium, 0);		/* no link until the radio reports an association */
+	med = medium;		/* kept for link() and relink() */
 	media->release();
 	netif->registerService();
 	registerService();
-	IOLog("S8NET: controller and Ethernet interface registered, link active\n");
+	IOLog("S8NET: controller and Ethernet interface registered, link down until associated\n");
 	return true;
 }
 
@@ -152,8 +154,21 @@ S8WiFiNet::relink(void)
 	relinked = true;
 	setLinkStatus(kIONetworkLinkValid, med, 0);
 	IOSleep(500);
-	setLinkStatus(kIONetworkLinkValid | kIONetworkLinkActive, med, S8NET_SPEED);
-	IOLog("S8NET: link reported down and up again\n");
+	if (active) {
+		setLinkStatus(kIONetworkLinkValid | kIONetworkLinkActive, med, S8NET_SPEED);
+	}
+	IOLog("S8NET: link reported again (%s)\n", active ? "up" : "down");
+}
+
+void
+S8WiFiNet::link(bool on)
+{
+	if (on == active) {
+		return;
+	}
+	active = on;
+	setLinkStatus(on ? kIONetworkLinkValid | kIONetworkLinkActive : kIONetworkLinkValid, med, on ? S8NET_SPEED : 0);
+	IOLog("S8NET: link %s\n", on ? "up" : "down");
 }
 
 IOReturn
@@ -290,6 +305,14 @@ s8net_relink(void)
 {
 	if (gS8Net != NULL && gS8Net->netif != NULL) {
 		gS8Net->relink();
+	}
+}
+
+void
+s8net_link(int on)
+{
+	if (gS8Net != NULL && gS8Net->netif != NULL) {
+		gS8Net->link(on != 0);
 	}
 }
 
