@@ -1,0 +1,21 @@
+--- a/iokit/IOKit/network/S8WiFiNet.cpp
++++ b/iokit/IOKit/network/S8WiFiNet.cpp
+@@ -16,6 +16,9 @@
+ #include <sys/kern_event.h>
+ #include "s8_apple80211.h"
+ 
++/* kern_event.h declares kev_post_msg (the form allowed to post under Apple's vendor code) without C linkage: name the C symbol here */
++extern "C" int s8_kev_post(struct kev_msg *event) __asm__("_kev_post_msg");
++
+ /* An Apple80211 event for en0 (patch 0273): IO80211.framework reads them from a kernel event socket (vendor Apple, class IEEE 802.11, subclass 1);
+  * after the header: the interface name, 16 bytes. */
+ extern "C" void
+@@ -34,7 +37,7 @@
+ 	m.dv[0].data_ptr = ifname;
+ 	m.dv[1].data_length = sizeof(status);
+ 	m.dv[1].data_ptr = &status;
+-	IOLog("S8NET: Apple80211 event %u posted -> %d\n", code, kev_post_msg(&m));
++	IOLog("S8NET: Apple80211 event %u posted -> %d\n", code, s8_kev_post(&m));
+ }
+ 
+ /* en0 with the Apple80211 request interface in front of the ordinary Ethernet one (item #18, native Wi-Fi; patch 0269). */
