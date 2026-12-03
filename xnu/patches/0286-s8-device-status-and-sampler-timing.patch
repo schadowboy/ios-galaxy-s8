@@ -1,0 +1,192 @@
+--- a/bsd/dev/a5xelte_touch.c
++++ b/bsd/dev/a5xelte_touch.c
+@@ -650,6 +650,14 @@
+ static bool s8ts_down[S8TS_FINGERS];
+ static uint16_t s8ts_x[S8TS_FINGERS], s8ts_y[S8TS_FINGERS];
+ 
++/* Patch 0286: counters for the periodic device status lines (s8dev_status, boot-arg s8status). Each is written by one thread and read
++ * without a lock by the status thread. */
++static uint32_t s8st_ts_batches, s8st_ts_errors, s8st_ts_overflows, s8st_ts_maxqueue, s8st_ts_downs, s8st_ts_ups;
++static uint32_t s8st_bt_to_chip, s8st_bt_from_chip;           /* bytes between iOS and the radio */
++static uint32_t s8st_bat_ok, s8st_bat_failed;
++static unsigned s8st_bat_pct, s8st_bat_mv;
++static int s8st_bat_ma, s8st_bat_ext, s8st_bat_chg;
++
+ /* i2c-exynos5.c: reset, Exynos8895 fast-mode timing, master auto mode. */
+ static void
+ s8i2c_reset(vm_offset_t bus)
+@@ -819,6 +827,9 @@
+ 				printf("S8 TOUCH: t=%llu down id=%u active=%u\n", s8ts_ms(), tid, s8ts_nactive() + 1);
+ 			}
+ 		}
++		if (!s8ts_down[tid]) {
++			s8st_ts_downs++;
++		}
+ 		s8ts_down[tid] = true;
+ 		s8ts_x[tid] = (uint16_t)x;
+ 		s8ts_y[tid] = (uint16_t)y;
+@@ -827,6 +838,7 @@
+ 		}
+ 	} else if (state == 3 && s8ts_down[tid]) { /* release */
+ 		s8ts_down[tid] = false;
++		s8st_ts_ups++;
+ 		if (s8ts_v2 == 2) {
+ 			printf("S8 TOUCH: t=%llu up id=%u active=%u\n", s8ts_ms(), tid, s8ts_nactive());
+ 		}
+@@ -861,6 +873,7 @@
+ 			continue;
+ 		}
+ 		if (!s8ts_cmd_read(0x60, buf, 8)) {         /* READ_ONE_EVENT */
++			s8st_ts_errors++;
+ 			if (++errors <= 8 || !(errors & 255)) {
+ 				printf("S8 TOUCH: event read failed (%u)\n", errors);
+ 			}
+@@ -873,7 +886,14 @@
+ 		 * the loop below still walked it: stack memory was parsed as contacts, one of which never lifted, and the system ignored all
+ 		 * further touches (hand3: touched during boot). Take what fits; the rest stays queued for the next round.
+ 		 */
++		s8st_ts_batches++;
++		if (left > s8st_ts_maxqueue) {
++			s8st_ts_maxqueue = left;
++		}
+ 		if (left > sizeof(buf) / 8 - 1) {
++			if (++s8st_ts_overflows <= 8) {
++				printf("S8 TOUCH: %u events queued, taking %u this round\n", left + 1, (unsigned)(sizeof(buf) / 8));
++			}
+ 			left = sizeof(buf) / 8 - 1;
+ 		}
+ 		if (!buf[0] || (left && !s8ts_cmd_read(0x61, buf + 8, left * 8))) {   /* READ_ALL_EVENT */
+@@ -1080,6 +1100,16 @@
+ 
+ 	lck_mtx_lock(&s8bus_lock);
+ 	rc = s8bat_sample(percent, mv, ma, external, charging, full);
++	if (rc == 0) {
++		s8st_bat_ok++;
++		s8st_bat_pct = *percent;
++		s8st_bat_mv = *mv;
++		s8st_bat_ma = *ma;
++		s8st_bat_ext = *external;
++		s8st_bat_chg = *charging;
++	} else {
++		s8st_bat_failed++;
++	}
+ 	lck_mtx_unlock(&s8bus_lock);
+ 	return rc;
+ }
+@@ -1553,6 +1583,7 @@
+ 		}
+ 		s8bt_wr(BTR_UTXH, p[i]);
+ 	}
++	s8st_bt_to_chip += (uint32_t)n;
+ 	return 0;
+ }
+ 
+@@ -1610,6 +1641,7 @@
+ static void
+ s8bt_to_host(uint32_t unit, const uint8_t *p, size_t n)
+ {
++	s8st_bt_from_chip += (uint32_t)n;
+ 	if (s8sk_active()) {
+ 		s8sk_deliver(p, n);
+ 	} else if (ctl_enqueuedata(s8kc_ref, unit, __DECONST(void *, p), n, 0) != 0) {
+@@ -2406,8 +2438,30 @@
+ 		printf("S8 TOUCH: thread start failed\n");
+ 	}
+ }
++
++/* Patch 0286: one line per device that has no periodic line of its own (display, GPU, clocks, storage and Wi-Fi have one). Software
++ * counters only: no hardware register is touched from here. */
++static void
++s8dev_status_dreamlte(void)
++{
++	printf("S8STAT touch: %u batches, %u down, %u up, %u down now, longest queue %u, %u overflows, %u read errors\n",
++	    s8st_ts_batches, s8st_ts_downs, s8st_ts_ups, s8ts_nactive(), s8st_ts_maxqueue, s8st_ts_overflows, s8st_ts_errors);
++	printf("S8STAT bluetooth: port unit %u, %u bytes to the chip, %u from it, %u dropped, %u LE reports\n",
++	    (unsigned)s8kc_unit, s8st_bt_to_chip, s8st_bt_from_chip, s8kc_dropped, s8hci_le_meta);
++	printf("S8STAT battery: %u samples (%u failed), %u%% %u mV %d mA, external %d, charging %d\n",
++	    s8st_bat_ok, s8st_bat_failed, s8st_bat_pct, s8st_bat_mv, s8st_bat_ma, s8st_bat_ext, s8st_bat_chg);
++}
+ #endif /* DREAMLTE */
+ 
++void s8dev_status(void);
++void
++s8dev_status(void)
++{
++#if defined(DREAMLTE)
++	s8dev_status_dreamlte();
++#endif
++}
++
+ void
+ a5xelte_touch_probe(void)
+ {
+--- a/bsd/dev/sweet_sample.c
++++ b/bsd/dev/sweet_sample.c
+@@ -12,6 +12,10 @@
+  * syscall stub in pc and its caller in lr/bt.
+  *
+  * First sample 90 s after start, then every 120 s, 40 samples at most.
++ * Patch 0286: boot-args sweetsample_first, sweetsample_every (seconds) and
++ * sweetsample_max change that (a hang in a short test needs samples every
++ * few seconds). Boot-arg s8status=<seconds> prints the S8STAT device lines
++ * (s8dev_status) at that interval.
+  */
+ #include <sys/param.h>
+ #include <sys/systm.h>
+@@ -71,14 +75,39 @@
+ 	if (sweet_sample_names[0] == '-') {
+ 		return;
+ 	}
+-	(void)tsleep(&chan, PZERO, "sweetsmp", 90 * hz);
+-	for (int i = 0; i < 40; i++) {
++	int first = 90, every = 120, max = 40;
++	(void)PE_parse_boot_argn("sweetsample_first", &first, sizeof(first));
++	(void)PE_parse_boot_argn("sweetsample_every", &every, sizeof(every));
++	(void)PE_parse_boot_argn("sweetsample_max", &max, sizeof(max));
++	if (first < 1) {
++		first = 1;
++	}
++	if (every < 2) {
++		every = 2;
++	}
++	(void)tsleep(&chan, PZERO, "sweetsmp", first * hz);
++	for (int i = 0; i < max; i++) {
+ 		printf("SMP --- sample %d\n", i);
+ 		proc_iterate(PROC_ALLPROCLIST, sweet_sample_proc, NULL, NULL, NULL);
+-		(void)tsleep(&chan, PZERO, "sweetsmp", 120 * hz);
++		(void)tsleep(&chan, PZERO, "sweetsmp", every * hz);
+ 	}
+ }
+ 
++#if defined(ARM64_BOARD_CONFIG_A5XELTE)
++extern void s8dev_status(void);
++
++static void
++s8status_thread(void *arg, __unused wait_result_t wr)
++{
++	static int chan;
++	int every = (int)(uintptr_t)arg;
++	for (;;) {
++		(void)tsleep(&chan, PZERO, "s8status", every * hz);
++		s8dev_status();
++	}
++}
++#endif
++
+ void
+ sweet_sample_start(void)
+ {
+@@ -86,6 +115,13 @@
+ 	if (kernel_thread_start(sweet_sample_thread, NULL, &thread) == KERN_SUCCESS) {
+ 		thread_deallocate(thread);
+ 	}
++#if defined(ARM64_BOARD_CONFIG_A5XELTE)
++	int every = 0;
++	if (PE_parse_boot_argn("s8status", &every, sizeof(every)) && every > 0 &&
++	    kernel_thread_start(s8status_thread, (void *)(uintptr_t)every, &thread) == KERN_SUCCESS) {
++		thread_deallocate(thread);
++	}
++#endif
+ }
+ 
+ #endif /* ARM64_BOARD_CONFIG_SWEET */
