@@ -1,0 +1,18 @@
+--- a/bsd/kern/kern_exit.c
++++ b/bsd/kern/kern_exit.c
+@@ -1489,6 +1489,15 @@
+ 		printf("S8EXIT: %s[%d] exit code %d signal %d, reason ns %u code 0x%llx\n", p->p_comm, proc_getpid(p), (rv >> 8) & 0xff, rv & 0x7f,
+ 		    exit_reason != OS_REASON_NULL ? (unsigned)exit_reason->osr_namespace : 0u,
+ 		    exit_reason != OS_REASON_NULL ? (unsigned long long)exit_reason->osr_code : 0ull);
++		if (rv != 0 && p == current_proc()) {   /* who gave up: the user call chain (return addresses, ASLR slide included) */
++			uintptr_t s8bt[14];
++			struct backtrace_user_info s8info = BTUINFO_INIT;
++			unsigned int n = backtrace_user(s8bt, 14, NULL, &s8info);
++
++			for (unsigned int i = 0; i < n; i++) {
++				printf("S8EXITBT: %s[%d] %u 0x%lx\n", p->p_comm, proc_getpid(p), i, (unsigned long)s8bt[i]);
++			}
++		}
+ 	}
+ 
+ 	/*

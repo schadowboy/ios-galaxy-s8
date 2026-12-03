@@ -139,3 +139,5 @@ Verified so far: only that bt_probe.c compiles with the loader flags. Nothing ab
 - bt5 (0254): the address check passes (first life exit 0, 13 later lives exit 1). The daemon now looks up /dev/cu.bluetooth, opens AppleKeyStore, reads
   IODeviceTree:/product, opens its LE device databases, then exits 1 without ever opening the serial port. Which of its exit paths: unknown. 0255 logs what
   the daemon writes to stdout/stderr (S8ERR lines, s8nctrace=2).
+- bt6 (0255): stderr shows no message for the exit-1 lives (the printed lines are only the address check, "Got local-mac-address"). So it is not an errx;
+  the daemon logs the reason to os_log only. 0256 prints the user call chain at such an exit (S8EXITBT).
