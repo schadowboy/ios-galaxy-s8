@@ -1,0 +1,35 @@
+--- a/bsd/dev/s8_wifi.c
++++ b/bsd/dev/s8_wifi.c
+@@ -3298,8 +3298,9 @@
+ 		}
+ 	}
+ 	lines++;
+-	printf("S8DHCP: %s op %u type %u xid %02x%02x%02x%02x yiaddr %u.%u.%u.%u asked 0x%08x server 0x%08x%s, to %s, %u bytes\n", dir, p[0], type, p[4],
+-	    p[5], p[6], p[7], p[16], p[17], p[18], p[19], req, srv, own ? " (sent from our own address)" : "", f[0] == 0xff ? "broadcast" : "us or one host", len);
++	printf("S8DHCP: %s op %u type %u xid %02x%02x%02x%02x yiaddr %u.%u.%u.%u asked 0x%08x server 0x%08x from %02x:%02x:%02x:%02x:%02x:%02x ip %u.%u.%u.%u%s, to %s, %u bytes\n",
++	    dir, p[0], type, p[4], p[5], p[6], p[7], p[16], p[17], p[18], p[19], req, srv, f[6], f[7], f[8], f[9], f[10], f[11], f[26], f[27], f[28], f[29],
++	    own ? " (sent from our own address)" : "", f[0] == 0xff ? "broadcast" : "us or one host", len);
+ }
+ 
+ static void
+@@ -3672,6 +3673,8 @@
+ 	bzero(&l, sizeof(l));
+ 	b = s8en_wlc(23u /* WLC_GET_BSSID */, z, 8, 8, 8, NULL);
+ 	if (b != 0) {
++		static uint8_t logged[6];
++
+ 		l.valid = 1;
+ 		for (i = 0; i < 6; i++) {
+ 			l.bssid[i] = w3_b(b + i);
+@@ -3680,6 +3683,11 @@
+ 		l.rssi = s8en_wlc_int(127u /* WLC_GET_RSSI */, -60);
+ 		l.noise = s8en_wlc_int(135u /* WLC_GET_PHY_NOISE */, -92);
+ 		l.rate_mbps = s8en_wlc_int(12u /* WLC_GET_RATE, 500 kbit/s */, 0) / 2;
++		if (bcmp(logged, l.bssid, 6) != 0) {   /* patch 0281: which access point carries the network name we joined */
++			bcopy(l.bssid, logged, 6);
++			printf("S8WIFI: associated with access point %02x:%02x:%02x:%02x:%02x:%02x, channel %d, signal %d dBm\n", l.bssid[0], l.bssid[1],
++			    l.bssid[2], l.bssid[3], l.bssid[4], l.bssid[5], (int)l.channel, (int)l.rssi);
++		}
+ 		{
+ 			static const uint8_t z36[36];
+ 			uintptr_t s = s8en_wlc(25u /* WLC_GET_SSID: u32 length, 32 bytes */, z36, 36, 36, 36, NULL);

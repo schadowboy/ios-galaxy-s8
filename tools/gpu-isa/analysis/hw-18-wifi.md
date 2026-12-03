@@ -178,3 +178,6 @@ attaching to the running dongle, ioctl channel only, logging the firmware versio
   0280 logs every DHCP frame in both directions.
 - User on the phone (full2 boot): Settings listed the surrounding networks. Entering the password failed: the keyboard did not switch to the
   number layout. The kernel log shows the presses delivered on the 123 key's position (and shift, delete, globe); cause not yet known.
+- join2 (0280): after the join on request, DHCP runs fully: offers arrive for the main LAN's range, and every request for the offered address is
+  answered with a refusal. Boots with the join at startup got a lease in a different (guest) range. The network name is broadcast by two access
+  points. 0281 logs which one we join and which station sends each DHCP answer.
