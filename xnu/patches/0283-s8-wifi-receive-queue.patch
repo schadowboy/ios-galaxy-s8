@@ -1,0 +1,32 @@
+--- a/bsd/dev/s8_wifi.c
++++ b/bsd/dev/s8_wifi.c
+@@ -3233,7 +3233,8 @@
+ void s8wl_mac(unsigned char *mac);
+ int s8wl_tx_mbuf(mbuf_t m);
+ 
+-#define S8IO_QLEN	16
++#define S8IO_QLEN	96		/* patch 0283: three times the chip's 32 receive buffers (16 filled up in one poll under load) */
++static uint32_t s8io_full, s8io_odd;		/* receive drops by cause: queue full / impossible length */
+ static int s8en_io;				/* 1: frames go to the IOKit driver */
+ static uint8_t s8io_q[S8IO_QLEN][S8EN_FRAME_MAX];
+ static uint16_t s8io_len[S8IO_QLEN];
+@@ -3312,6 +3313,11 @@
+ 
+ 	if (s8en_io) {
+ 		if (len < 14 || len > S8EN_FRAME || s8en_nq >= S8IO_QLEN) {
++			if (len < 14 || len > S8EN_FRAME) {
++				s8io_odd++;
++			} else {
++				s8io_full++;
++			}
+ 			s8en_rxdrop++;
+ 			return;
+ 		}
+@@ -4120,6 +4126,7 @@
+ 			    s8en_tx, s8en_txdrop, s8en_ping_got, s8en_ping_sent, w4_down);
+ 			if (io) {
+ 				printf("S8NET: sent by the system: ARP %u, IPv4 %u (DHCP %u), IPv6 %u\n", s8io_tx_arp, s8io_tx_ip4, s8io_tx_dhcp, s8io_tx_ip6);
++				printf("S8NET: receive drops: queue full %u, bad length %u\n", s8io_full, s8io_odd);
+ 				s8net_status();
+ 				s8en_state();
+ 			}
