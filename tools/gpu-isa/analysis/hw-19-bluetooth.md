@@ -180,3 +180,10 @@ Verified so far: only that bt_probe.c compiles with the loader flags. Nothing ab
   (04 0e 0c 01 01 10 00 09 71 01 09 0f 00 1a 41: HCI 9, manufacturer 0x000f, LMP subversion 0x411a). fc18 / fc2e answered by the kernel. Then
   "bcm -W returned -1": the firmware for -W is looked up by chip name (from the subversion; 0x411a -> "BCM", no entry) -> nothing to download.
 - 0263: the kernel reports subversion 0x420e (BCM4357B1) in that one answer; the download records (fc4c) are answered by the kernel and counted.
+- bt15 (0263): BlueTool's whole boot script runs. 835 patch records kept from the chip; Write BD_ADDR (fc01), Write Local Name (0c13), fd98 and
+  fc27 (sleep mode) all answered with status 0 by the BCM4361. Then bluetoothd aborts, "Bluetooth fatal error - crashing { reason=1201 }": its
+  serial driver (POSIX, FUN_100066bdc) connects "com.apple.uart.sk.bluetooth" and drives it as a Skywalk channel (setsockopt
+  IOAOSSKYSETCHANNELSPEC 0x800c5414, 12 bytes; getsockopt IOAOSSKYGETCHANNELUUID 0x40105412, 16 bytes; then os_channel). Transport H4 comes
+  from our transport-encoding; the classic control is used only with BT_HCI_TRANSPORT="H4:POSIX:com.apple.uart.bluetooth,115200".
+- Skywalk is compiled into this kernel, so the proper stand-in (sk control + a nexus the daemon opens) is possible. 0264 is a temporary,
+  boot-arg gated (s8btposix=1) test aid that sets that variable for bluetoothd, only to see what comes after the port is open.

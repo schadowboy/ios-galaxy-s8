@@ -1,0 +1,50 @@
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -5670,6 +5670,28 @@
+ 	}
+ 	return any;
+ }
++
++/*
++ * Patch 0264, TEMPORARY test aid (boot-arg s8btposix=1, off by default): bluetoothd's H4 driver opens the serial line as a Skywalk channel
++ * ("com.apple.uart.sk.bluetooth"), which has no stand-in yet. Its own override variable selects the classic serial control that exists, to find
++ * out what the daemon needs after the port is open. To be removed once the channel stand-in is there.
++ */
++static const char exec_bt_posix_env[] = "BT_HCI_TRANSPORT=H4:POSIX:com.apple.uart.bluetooth,115200";
++
++static bool
++exec_inject_bt_posix(struct image_params *imgp)
++{
++	uint32_t on = 0;
++
++	if (imgp->ip_ndp == NULL || !PE_parse_boot_argn("s8btposix", &on, sizeof(on)) || !on) {
++		return false;
++	}
++	if (imgp->ip_ndp->ni_cnd.cn_namelen != 10 || strncmp(imgp->ip_ndp->ni_cnd.cn_nameptr, "bluetoothd", 10) != 0) {
++		return false;
++	}
++	printf("S8BTPOSIX: test aid: bluetoothd started with %s\n", exec_bt_posix_env);
++	return true;
++}
+ #endif /* ARM64_BOARD_CONFIG_A5XELTE */
+ 
+ __attribute__((noinline))
+@@ -5855,6 +5877,18 @@
+ 		if (error) {
+ 			goto bad;
+ 		}
++		if (imgp->ip_argspace < new_ptr_size) {
++			error = E2BIG;
++			goto bad;
++		}
++		imgp->ip_argspace -= new_ptr_size;
++		imgp->ip_envc++;
++	}
++	if (exec_inject_bt_posix(imgp)) {
++		error = exec_add_user_string(imgp, CAST_USER_ADDR_T(exec_bt_posix_env), UIO_SYSSPACE, TRUE);
++		if (error) {
++			goto bad;
++		}
+ 		if (imgp->ip_argspace < new_ptr_size) {
+ 			error = E2BIG;
+ 			goto bad;
