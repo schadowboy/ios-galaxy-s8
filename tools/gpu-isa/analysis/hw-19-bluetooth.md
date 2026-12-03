@@ -187,3 +187,9 @@ Verified so far: only that bt_probe.c compiles with the loader flags. Nothing ab
   from our transport-encoding; the classic control is used only with BT_HCI_TRANSPORT="H4:POSIX:com.apple.uart.bluetooth,115200".
 - Skywalk is compiled into this kernel, so the proper stand-in (sk control + a nexus the daemon opens) is possible. 0264 is a temporary,
   boot-arg gated (s8btposix=1) test aid that sets that variable for bluetoothd, only to see what comes after the port is open.
+- bt16 (0264, s8btposix=1): bluetoothd opens com.apple.uart.bluetooth and initialises the whole stack on the BCM4361, no crash until the 180 s reset:
+  ~78 commands, all answered with status 0 except fd4e twice (status 01, unknown command). Read BD_ADDR returns the stand-in address written by
+  BlueTool. Ends with LE Set Scan Parameters (passive) + LE Set Scan Enable, both status 0. NO LE advertising report was seen afterwards: radio
+  reception unproven.
+- Next: the proper port stand-in (kernel control com.apple.uart.sk.bluetooth + a Skywalk nexus: setsockopt 0x800c5414 {slot 1024, tx 63, rx 63},
+  getsockopt 0x40105412 returns the nexus instance uuid, then os_channel_create(uuid, port 0), kqueue on the channel fd).
