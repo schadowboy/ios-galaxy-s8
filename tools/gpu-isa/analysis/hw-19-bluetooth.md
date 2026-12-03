@@ -153,3 +153,10 @@ Verified so far: only that bt_probe.c compiles with the loader flags. Nothing ab
   an older kernel (gl73) cannot unwrap them (it could not wrap or unwrap anything before either).
 - bt9 (sweetiolog=BlueTool): BlueTool looks up "marconi-bt" (none), "bluetooth" (found), IODeviceTree:/product, and waits on IOProviderClass
   AppleOLYHAL (5 lookups per run, never found), then exits. Next: decompile BlueTool.
+- BlueTool decompiled (usr_sbin_BlueTool). Daemon mode (-R) runs: "device -D", "hci reset", "bcm -s ...", "quit".
+  * Transport = CFData "transport-encoding" of the "marconi-bt" else "bluetooth" entry. bluetoothd's switch names the values: 0 USB, 1 H4, 2 H4DS,
+    3 H4BC, 4 H5, 5 BCSP, 6 APPLEBT, 7 PCIE. Without the property BlueTool took the PCIe path (waits on AppleOLYHAL, opens nothing, "Device not open yet").
+  * H4/UART path: "device -D" opens a PF_SYSTEM stream socket to the kernel control "com.apple.uart.bluetooth" (env BT_UART overrides the name), not a
+    tty; line settings are TIOCGETA/TIOCSETA as SYSPROTO_CONTROL socket options (72-byte termios, c_cflag 0x38b00, 115200 by default);
+    "device -D -S" takes the speed from "transport-speed" (must be >= 115712 >> 9 test, else 2400000).
+- 0258: that kernel control (one client, polled UART, bytes go to it instead of the tty while connected) and transport-encoding=1, transport-speed=115200.

@@ -70,6 +70,21 @@ s8bt_publish(void)
 			a->release();
 		}
 	}
+	{	/* BlueTool and bluetoothd pick their driver from "transport-encoding" (0 USB, 1 H4, 4 H5, 6 AppleBT, 7 PCIe, from bluetoothd's own switch);
+		 * without it BlueTool took the PCIe path and waited for AppleOLYHAL (bt9). "transport-speed" is what "device -D -S" configures. */
+		static const uint32_t encoding = 1, speed = 115200;
+		OSData *e = OSData::withBytes(&encoding, sizeof(encoding));
+		OSData *s = OSData::withBytes(&speed, sizeof(speed));
+
+		if (e) {
+			n->setProperty("transport-encoding", e);
+			e->release();
+		}
+		if (s) {
+			n->setProperty("transport-speed", s);
+			s->release();
+		}
+	}
 	if (!n->attach(IOService::getResourceService())) {
 		IOLog("S8BTNUB: attach failed\n");
 		return;

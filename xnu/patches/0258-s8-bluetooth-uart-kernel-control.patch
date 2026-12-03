@@ -1,0 +1,250 @@
+--- a/bsd/dev/a5xelte_touch.c
++++ b/bsd/dev/a5xelte_touch.c
+@@ -1168,6 +1168,8 @@
+ #include <kern/locks.h>
+ #include <kern/clock.h>
+ #include <pexpert/pexpert.h>
++#include <sys/kern_control.h>
++#include <sys/kpi_mbuf.h>
+ 
+ extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+ extern int proc_selfpid(void);
+@@ -1292,13 +1294,205 @@
+ 	ttwwakeup(tp);
+ }
+ 
++/*
++ * Patch 0258: the kernel control "com.apple.uart.bluetooth". On iOS the Bluetooth tools do not open the tty: BlueTool ("device -D") and
++ * bluetoothd's H4 transport open a PF_SYSTEM stream socket to this control (provided by AppleOnboardSerial on real devices), configure the line
++ * with TIOCGETA / TIOCSETA passed as socket options, and read()/write() the raw bytes. One client at a time; while it is connected the received
++ * bytes go to it and not to the tty.
++ */
++static kern_ctl_ref s8kc_ref;
++static volatile uint32_t s8kc_unit;      /* 0 = nobody connected */
++static struct termios s8kc_termios;
++static unsigned s8kc_logged, s8kc_dropped;
++
++_Static_assert(sizeof(struct termios) == 72, "userland passes a 72-byte struct termios");
++
++static void
++s8kc_default_termios(void)
++{
++	bzero(&s8kc_termios, sizeof(s8kc_termios));
++	s8kc_termios.c_cflag = CS8 | CREAD | CLOCAL;
++	s8kc_termios.c_ispeed = s8kc_termios.c_ospeed = 115200;
++}
++
++static int
++s8kc_apply(const struct termios *t)
++{
++	unsigned speed = (unsigned)t->c_ospeed;
++
++	if (speed == 0) {
++		speed = 115200;
++	}
++	if (speed > S8BT_MAX_BAUD || t->c_ispeed > S8BT_MAX_BAUD || (t->c_cflag & CSIZE) != CS8) {
++		printf("S8BTKC: refused line settings: speed %lu/%lu cflag %#lx\n", (unsigned long)t->c_ispeed, (unsigned long)t->c_ospeed,
++		    (unsigned long)t->c_cflag);
++		return EINVAL;
++	}
++	s8bt_set_baud(speed);
++	s8bt_wr(BTR_ULCON, 0x3 | ((t->c_cflag & CSTOPB) ? 0x4 : 0) | ((t->c_cflag & PARENB) ? ((t->c_cflag & PARODD) ? 0x20 : 0x28) : 0));
++	/* RTS always asserted (bit0), as for the tty; automatic flow control (bit4) when asked for */
++	s8bt_wr(BTR_UMCON, 1u | ((t->c_cflag & CRTSCTS) ? (1u << 4) : 0));
++	s8kc_termios = *t;
++	printf("S8BTKC: line set to %u baud, cflag %#lx\n", speed, (unsigned long)t->c_cflag);
++	return 0;
++}
++
++static errno_t
++s8kc_connect(__unused kern_ctl_ref ref, struct sockaddr_ctl *sac, void **unitinfo)
++{
++	char name[32] = "?";
++
++	proc_selfname(name, sizeof(name));
++	if (s8kc_unit != 0) {
++		printf("S8BTKC: %s[%d] refused, already connected\n", name, proc_selfpid());
++		return EBUSY;
++	}
++	*unitinfo = NULL;
++	s8kc_default_termios();
++	s8bt_wr(BTR_UFCON, 0x7);              /* FIFO mode, reset RX and TX FIFOs */
++	(void)s8kc_apply(&s8kc_termios);
++	s8kc_unit = sac->sc_unit;
++	printf("S8BTKC: %s[%d] connected (unit %u)\n", name, proc_selfpid(), sac->sc_unit);
++	return 0;
++}
++
++static errno_t
++s8kc_disconnect(__unused kern_ctl_ref ref, u_int32_t unit, __unused void *unitinfo)
++{
++	if (s8kc_unit == unit) {
++		s8kc_unit = 0;
++		printf("S8BTKC: disconnected (unit %u, %u received bytes dropped so far)\n", unit, s8kc_dropped);
++	}
++	return 0;
++}
++
++static errno_t
++s8kc_send(__unused kern_ctl_ref ref, __unused u_int32_t unit, __unused void *unitinfo, mbuf_t m, __unused int flags)
++{
++	size_t len = mbuf_pkthdr_len(m), off = 0;
++	errno_t err = 0;
++	uint8_t chunk[64];
++
++	while (off < len && err == 0) {
++		size_t n = len - off < sizeof(chunk) ? len - off : sizeof(chunk);
++
++		if (mbuf_copydata(m, off, n, chunk) != 0) {
++			err = EINVAL;
++			break;
++		}
++		for (size_t i = 0; i < n; i++) {
++			unsigned spins = 0;
++
++			while (!(s8bt_rd(BTR_UTRSTAT) & 2)) {        /* transmit buffer empty */
++				if (++spins > 100000) {
++					printf("S8BTKC: tx timeout (chip not reading? flow control?)\n");
++					err = EIO;
++					break;
++				}
++			}
++			if (err) {
++				break;
++			}
++			s8bt_wr(BTR_UTXH, chunk[i]);
++			if (s8kc_logged < 192 && s8bt_log) {
++				printf("S8BTKC: tx %02x\n", chunk[i]);
++				s8kc_logged++;
++			}
++		}
++		off += n;
++	}
++	mbuf_freem(m);
++	return err;
++}
++
++static errno_t
++s8kc_getopt(__unused kern_ctl_ref ref, __unused u_int32_t unit, __unused void *unitinfo, int opt, void *data, size_t *len)
++{
++	if ((u_long)(uint32_t)opt == TIOCGETA) {
++		if (data != NULL) {
++			if (*len < sizeof(s8kc_termios)) {
++				return EINVAL;
++			}
++			memcpy(data, &s8kc_termios, sizeof(s8kc_termios));
++		}
++		*len = sizeof(s8kc_termios);
++		return 0;
++	}
++	if ((u_long)(uint32_t)opt == TIOCMGET && data != NULL && *len >= sizeof(int)) {
++		*(int *)data = TIOCM_CAR | TIOCM_RTS | TIOCM_CTS | TIOCM_DTR | TIOCM_DSR;
++		*len = sizeof(int);
++		return 0;
++	}
++	printf("S8BTKC: unknown getsockopt %#x (len %zu)\n", (unsigned)opt, *len);
++	return ENOPROTOOPT;
++}
++
++static errno_t
++s8kc_setopt(__unused kern_ctl_ref ref, __unused u_int32_t unit, __unused void *unitinfo, int opt, void *data, size_t len)
++{
++	u_long o = (u_long)(uint32_t)opt;
++
++	if (o == TIOCSETA || o == TIOCSETAW || o == TIOCSETAF) {
++		if (data == NULL || len < sizeof(struct termios)) {
++			return EINVAL;
++		}
++		return s8kc_apply((const struct termios *)data);
++	}
++	printf("S8BTKC: unknown setsockopt %#x (len %zu)\n", (unsigned)opt, len);
++	return ENOPROTOOPT;
++}
++
++static void
++s8kc_register(void)
++{
++	struct kern_ctl_reg reg;
++	errno_t err;
++
++	bzero(&reg, sizeof(reg));
++	strlcpy(reg.ctl_name, "com.apple.uart.bluetooth", sizeof(reg.ctl_name));
++	reg.ctl_flags = CTL_FLAG_REG_SOCK_STREAM;        /* not privileged: BlueTool runs as "mobile" */
++	reg.ctl_sendsize = 16 * 1024;
++	reg.ctl_recvsize = 16 * 1024;
++	reg.ctl_connect = s8kc_connect;
++	reg.ctl_disconnect = s8kc_disconnect;
++	reg.ctl_send = s8kc_send;
++	reg.ctl_getopt = s8kc_getopt;
++	reg.ctl_setopt = s8kc_setopt;
++	err = ctl_register(&reg, &s8kc_ref);
++	printf("S8BTKC: register com.apple.uart.bluetooth -> %d\n", err);
++}
++
++/* Move what the chip sent to the connected control socket. */
++static void
++s8kc_receive(uint32_t unit)
++{
++	uint8_t buf[256];
++	size_t n = 0;
++
++	while ((s8bt_rd(BTR_UTRSTAT) & 1) && n < sizeof(buf)) {
++		buf[n] = (uint8_t)(s8bt_rd(BTR_URXH) & 0xff);
++		if (s8kc_logged < 192 && s8bt_log) {
++			printf("S8BTKC: rx %02x\n", buf[n]);
++			s8kc_logged++;
++		}
++		n++;
++	}
++	if (n != 0 && ctl_enqueuedata(s8kc_ref, unit, buf, n, 0) != 0) {
++		s8kc_dropped += (unsigned)n;
++	}
++}
++
+ static void
+ s8bt_rx_thread(void *arg, wait_result_t wr)
+ {
+ 	(void)arg;
+ 	(void)wr;
+ 	for (;;) {
+-		if (s8bt_opens > 0) {
++		uint32_t unit = s8kc_unit;
++
++		if (unit != 0) {
++			s8kc_receive(unit);
++		} else if (s8bt_opens > 0) {
+ 			struct tty *tp = s8bt_tp;
+ 			unsigned n = 0;
+ 
+@@ -1543,6 +1737,7 @@
+ 	(void)devfs_make_node(makedev(s8bt_major, 1), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0666, "cu.bluetooth");
+ 	printf("S8BT: /dev/uart.bluetooth and /dev/cu.bluetooth ready (major %d, UTRSTAT %#x UMCON %#x)\n", s8bt_major,
+ 	    s8bt_rd(BTR_UTRSTAT), s8bt_rd(BTR_UMCON));
++	s8kc_register();                /* before the registry entry: the daemons start once they see it */
+ 	{	/* iokit/Kernel/arm/S8Bluetooth.cpp: the registry entry bluetoothd looks for before it will use the port */
+ 		extern void s8bt_publish(void);
+ 
+--- a/iokit/Kernel/arm/S8Bluetooth.cpp
++++ b/iokit/Kernel/arm/S8Bluetooth.cpp
+@@ -70,6 +70,21 @@
+ 			a->release();
+ 		}
+ 	}
++	{	/* BlueTool and bluetoothd pick their driver from "transport-encoding" (0 USB, 1 H4, 4 H5, 6 AppleBT, 7 PCIe, from bluetoothd's own switch);
++		 * without it BlueTool took the PCIe path and waited for AppleOLYHAL (bt9). "transport-speed" is what "device -D -S" configures. */
++		static const uint32_t encoding = 1, speed = 115200;
++		OSData *e = OSData::withBytes(&encoding, sizeof(encoding));
++		OSData *s = OSData::withBytes(&speed, sizeof(speed));
++
++		if (e) {
++			n->setProperty("transport-encoding", e);
++			e->release();
++		}
++		if (s) {
++			n->setProperty("transport-speed", s);
++			s->release();
++		}
++	}
+ 	if (!n->attach(IOService::getResourceService())) {
+ 		IOLog("S8BTNUB: attach failed\n");
+ 		return;
