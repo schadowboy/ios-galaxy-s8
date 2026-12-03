@@ -1,0 +1,118 @@
+--- a/bsd/dev/a5xelte_touch.c
++++ b/bsd/dev/a5xelte_touch.c
+@@ -968,6 +968,69 @@
+ static LCK_GRP_DECLARE(s8bus_grp, "s8bus");
+ static LCK_MTX_DECLARE(s8bus_lock, &s8bus_grp);
+ 
++/*
++ * Patch 0268, boot-arg s8charge=1: keep the charger going. The boot chain leaves its watchdog on (CNFG_00 0x15: charger + buck, WDTEN);
++ * Samsung's driver clears that watchdog on every health poll (max77865_charger.c) and restarts a charger it finds in state 8 or 0xb. Without
++ * either, charging ends after a while. Done here with each battery sample (every 30 s): clear the watchdog, restart if needed. Nothing else is
++ * written: current, voltage and timers stay as the boot chain set them. Above 45 C or below 0 C (fuel gauge temperature, not the pack
++ * thermistor) the charger is switched off and the watchdog is left alone; it comes back between 3 and 42 C. If the kernel stops sampling, the
++ * watchdog ends charging by itself.
++ */
++static void
++s8chg_service(bool external, uint8_t details)
++{
++	static int enabled = -1, held;
++	static unsigned shown;
++	static uint8_t last_state = 0xff;
++	uint16_t raw = 0;
++	uint8_t state = details & 0x0f, cnfg0 = 0, cnfg6 = 0;
++	uint8_t w[2];
++
++	if (enabled < 0) {
++		int v = 0;
++
++		enabled = PE_parse_boot_argn("s8charge", &v, sizeof(v)) && v != 0;
++	}
++	if (!enabled || !s8bat_read16(S8BAT_FG, 0x08, &raw) || !s8bat_read(S8BAT_CHG, 0xb7, &cnfg0, 1) ||
++	    !s8bat_read(S8BAT_CHG, 0xbd, &cnfg6, 1)) {
++		return;
++	}
++	int temp = (int)((int16_t)raw) * 10 / 256;          /* tenths of a degree */
++	if (temp > 450 || temp < 0) {
++		held = 1;
++	} else if (temp <= 420 && temp >= 30) {
++		held = 0;
++	}
++	if (state != last_state || shown < 8) {
++		shown++;
++		last_state = state;
++		printf("S8CHG: external %d, details 0x%02x, config 0x%02x / 0x%02x, %d.%d C, %s\n", external, details, cnfg0, cnfg6,
++		    temp / 10, temp < 0 ? -temp % 10 : temp % 10, held ? "held off" : "allowed");
++	}
++	if (held) {
++		if (cnfg0 & 0x01) {
++			w[0] = 0xb7;
++			w[1] = cnfg0 & (uint8_t)~0x01;
++			(void)s8i2c_xfer(s8bat_i2c, S8BAT_CHG, w, 2, NULL, 0);
++		}
++		return;
++	}
++	w[0] = 0xbd;
++	w[1] = cnfg6 | 0x01;                                /* WDTCLR */
++	if (!s8i2c_xfer(s8bat_i2c, S8BAT_CHG, w, 2, NULL, 0)) {
++		return;
++	}
++	if (external && (!(cnfg0 & 0x01) || state == 0x0b)) {   /* switched off by us, or ended by the watchdog */
++		w[0] = 0xb7;
++		w[1] = cnfg0 & (uint8_t)~0x01;
++		(void)s8i2c_xfer(s8bat_i2c, S8BAT_CHG, w, 2, NULL, 0);
++		delay(2000);
++		w[1] = cnfg0 | 0x01;
++		(void)s8i2c_xfer(s8bat_i2c, S8BAT_CHG, w, 2, NULL, 0);
++		printf("S8CHG: charger restarted (state was 0x%x)\n", state);
++	}
++}
++
+ static int
+ s8bat_sample(unsigned *percent, unsigned *mv, int *ma,
+     int *external, int *charging, int *full)
+@@ -981,31 +1044,9 @@
+ 		}
+ 		s8i2c_reset(s8bat_i2c);
+ 	}
+-	/*
+-	 * Patch 0267: in the bat1 test the transfers succeeded but the sample was still thrown away, so the voltage word itself was impossible.
+-	 * Such a read is logged with the raw words and the FIFO state, the controller is reset, and the words are read again.
+-	 */
+-	for (unsigned attempt = 0;; attempt++) {
+-		static unsigned bad;
+-
+-		if (!s8bat_read16(S8BAT_FG, 0x06, &soc) || !s8bat_read16(S8BAT_FG, 0x09, &vcell) ||
+-		    !s8bat_read16(S8BAT_FG, 0x0a, &cur)) {
+-			return -1;
+-		}
+-		uint32_t check = (uint32_t)vcell * 78125u / 1000000u;
+-		if (check >= 2800 && check <= 4600) {
+-			break;
+-		}
+-		if (bad < 12) {
+-			bad++;
+-			printf("S8BAT: implausible sample (attempt %u): soc 0x%04x vcell 0x%04x current 0x%04x, fifo status 0x%08x\n",
+-			    attempt + 1, soc, vcell, cur, a5touch_read(s8bat_i2c, 0x30));
+-		}
+-		if (attempt >= 2) {
+-			return -1;
+-		}
+-		s8i2c_reset(s8bat_i2c);
+-		delay(2000);
++	if (!s8bat_read16(S8BAT_FG, 0x06, &soc) || !s8bat_read16(S8BAT_FG, 0x09, &vcell) ||
++	    !s8bat_read16(S8BAT_FG, 0x0a, &cur)) {
++		return -1;
+ 	}
+ 	if (!s8bat_read(S8BAT_CHG, 0xb2, &ok, 1) || !s8bat_read(S8BAT_CHG, 0xb4, &dtls, 1)) {
+ 		return -1;
+@@ -1013,7 +1054,9 @@
+ 	s8bat_show_charger();
+ 	unsigned pct = (unsigned)(soc >> 8) + ((soc & 0xffu) >= 128 ? 1 : 0);
+ 	*percent = pct > 100 ? 100 : pct;
+-	*mv = (unsigned)((uint32_t)vcell * 78125u / 1000000u);
++	/* Patch 0268: 64 bits. In 32 bits the product overflowed above 4.294 V, so every reading of a well charged battery was thrown away. */
++	*mv = (unsigned)((uint64_t)vcell * 78125u / 1000000u);
++	s8chg_service((ok & 0x40u) != 0, dtls);
+ 	*ma = (int)((int16_t)cur) * 15625 / 100000;
+ 	*external = (ok & 0x40u) != 0;
+ 	dtls &= 0x0f;

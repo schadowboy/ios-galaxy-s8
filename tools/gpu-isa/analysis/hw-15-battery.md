@@ -7,3 +7,10 @@
   Samples still fail in runs of 11-12 with NO "unreadable" message: the transfers succeed and the voltage word is implausible. 0267 logs the raw
   words and re-reads after a controller reset.
 - Open: cause of the implausible words; charger control; a software temperature cut-off for charging (Samsung does it in the kernel).
+- bat2 (0267) ROOT CAUSE of the lost samples (the earlier guess about the bus was wrong): vcell 0xd8aa..0xd914 = 4.33..4.35 V, and vcell * 78125
+  overflowed 32 bits above 4.294 V. Fixed in 0268 (64 bits), the 0267 re-read loop removed.
+- Same logs: charger CNFG_00 = 0x15 (charger + buck + watchdog enabled). DETAILS_01 was 0x33 (top-off) early in bat1 and 0x3b (charger state 0xb)
+  late in bat2. Samsung's max77865_charger.c clears the watchdog (CNFG_06 bit 0) on each health poll and restarts a charger in state 8 / 0xb.
+  Reading: nobody serves the watchdog under our kernel, so charging stops after a while. 0268, boot-arg s8charge=1 (default off): clear the
+  watchdog with each sample, restart if needed, switch off outside 0..45 C (fuel gauge temperature, NOT the pack thermistor). Currents and voltage
+  are left as the boot chain set them. Not yet run.
