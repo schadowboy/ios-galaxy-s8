@@ -208,3 +208,13 @@ Verified so far: only that bt_probe.c compiles with the loader flags. Nothing ab
   (Classic inquiry: Inquiry_Complete only, no results; nothing nearby may have been discoverable.)
 - btk1 / btk2 (boot-arg s8hcikeep): keeping fce9 / fce2 with a plain reply makes bluetoothd exit (they return data); keeping fd98 + fc27 alone
   does not restore reception (scan on for many seconds, no advertising event). 0272 adds a kernel radio test before iOS and after its setup.
+- btt1 (0272, s8bttest=1): the kernel's radio test heard 83 LE meta events in 8 s before iOS opened the port and 0 after iOS's setup and scan.
+  Kernel and hardware receive; the state iOS leaves the chip in does not.
+- full1 (0275/0276, s8btfull=1 s8logenv=bluetoothd,BlueTool,wifid): complete HCI capture and iOS's own logs. BlueTool reports no calibration
+  data, sends a 210-byte regulatory power table (fd98) and sleep mode (fc27); bluetoothd then sends Apple vendor commands (fce9, fce2, fd47,
+  fd48, fd4e, fd1b).
+- rpl1 / rpl2 (loader btprobe=7: replay of the 87 commands iOS sends, listening after each; rpl1 lost its results to the patch download's log
+  lines): CAUSE FOUND. Exactly one command ends reception: fce9 with the 14-byte parameters 05 00 00 00 00 00 00 00 02 04 00 00 00 00
+  (steps 69 and 82). Advertising reports stop completely (also with a longer second look) and return after an HCI_Reset. The other 85 commands
+  leave reception intact. Fix (0277): the kernel answers fce9 05 00 itself with the chip's reply (04 0e 06 01 e9 fc 00 05 00). Not yet verified
+  inside iOS.

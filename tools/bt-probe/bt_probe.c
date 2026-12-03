@@ -271,7 +271,9 @@ static int bt_patchram(bt_kv_t kv, bt_out_t out)
 			kv("BT: hcd record overruns file at", off);
 			return -2;
 		}
-		if (bt_xfer(kv, "BT: record status", op, bt_hcd + off + 3, len, rsp, sizeof rsp, &rl, 1000) != 0) {
+		/* quiet: a line per record filled the loader's log before anything after it could be written */
+		bt_flush_rx();
+		if (bt_cmd(op, bt_hcd + off + 3, len) || bt_wait_cc(op, rsp, sizeof rsp, &rl, 1000) != 0) {
 			kv("BT: record failed, index", n);
 			kv("BT: record opcode", op);
 			return -3;
@@ -356,6 +358,98 @@ static void bt_radio_test(bt_kv_t kv, bt_out_t out, void (*flush)(void))
 	if (flush)
 		flush();
 }
+
+/*
+ * btprobe=7: which of iOS's commands stops reception? Replays a captured command list (bt_replay.h: [op_lo op_hi len data...] records,
+ * generated from a boot log, kept out of git) and listens for advertising reports after every command. When reception stops, an
+ * HCI_Reset follows, to tell whether a reset brings it back.
+ */
+#if defined(__has_include)
+#if __has_include("bt_replay.h")
+#include "bt_replay.h"
+#define BT_HAVE_REPLAY 1
+#endif
+#endif
+
+#ifdef BT_HAVE_REPLAY
+/* our own full-time active scan for 'ms'; returns the number of LE meta events */
+static uint32_t bt_le_window(uint32_t ms)
+{
+	static const uint8_t evmask[8] = { 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x3f };
+	static const uint8_t lemask[8] = { 0x1f, 0, 0, 0, 0, 0, 0, 0 };
+	static const uint8_t scanpar[7] = { 1, 0x10, 0, 0x10, 0, 0, 0 };
+	static const uint8_t scanon[2] = { 1, 0 }, scanoff[2] = { 0, 0 };
+	uint8_t rsp[8];
+	unsigned rl;
+	uint32_t le = 0;
+
+	bt_flush_rx();
+	(void)(bt_cmd(0x200c, scanoff, 2) || bt_wait_cc(0x200c, rsp, sizeof rsp, &rl, 200));
+	(void)(bt_cmd(0x0c01, evmask, 8) || bt_wait_cc(0x0c01, rsp, sizeof rsp, &rl, 200));
+	(void)(bt_cmd(0x2001, lemask, 8) || bt_wait_cc(0x2001, rsp, sizeof rsp, &rl, 200));
+	(void)(bt_cmd(0x200b, scanpar, 7) || bt_wait_cc(0x200b, rsp, sizeof rsp, &rl, 200));
+	if (bt_cmd(0x200c, scanon, 2))
+		return 0;
+	uint64_t end = bt_ticks() + (uint64_t)ms * (BT_TIMER_HZ / 1000);
+	while ((int64_t)(bt_ticks() - end) < 0) {
+		if (bt_getc(50) != 0x04)
+			continue;
+		int ev = bt_getc(50), len = bt_getc(50);
+		if (ev < 0 || len < 0)
+			continue;
+		for (int i = 0; i < len; i++)
+			if (bt_getc(50) < 0)
+				break;
+		if (ev == 0x3e)
+			le++;
+	}
+	(void)(bt_cmd(0x200c, scanoff, 2) || bt_wait_cc(0x200c, rsp, sizeof rsp, &rl, 200));
+	return le;
+}
+
+static void bt_replay_test(bt_kv_t kv, bt_out_t out, void (*flush)(void))
+{
+	uint32_t off = 0, idx = 0, before;
+
+	bt_wr(BT_UART + UFCON, 0x7);
+	before = bt_le_window(1500);
+	kv("BT: replay: LE events before the first command", before);
+	while (off + 3 <= sizeof bt_replay) {
+		uint16_t op = (uint16_t)(bt_replay[off] | (bt_replay[off + 1] << 8));
+		unsigned len = bt_replay[off + 2];
+		uint8_t rsp[16];
+		unsigned rl;
+		int rc = -3;
+
+		if (off + 3 + len > sizeof bt_replay)
+			break;
+		bt_flush_rx();
+		if (!bt_cmd(op, bt_replay + off + 3, len))
+			rc = bt_wait_cc(op, rsp, sizeof rsp, &rl, 500);
+		bt_us(30000);
+		uint32_t le = bt_le_window(900);
+		if (!le && before)
+			le = bt_le_window(2000);	/* a second, longer look before calling it stopped */
+		/* index << 48 | opcode << 32 | status << 24 | LE events in the window after it */
+		kv("BT: replay: step", ((uint64_t)idx << 48) | ((uint64_t)op << 32) | ((uint64_t)(rc & 0xff) << 24) | (le & 0xffffff));
+		if (!le && before) {
+			(void)bt_xfer(kv, "BT: replay: reception stopped, HCI_Reset status", 0x0c03, 0, 0, rsp, sizeof rsp, &rl, 1000);
+			bt_us(100000);
+			le = bt_le_window(1500);
+			kv("BT: replay: LE events after that reset", le);
+		}
+		before = le;
+		off += 3 + len;
+		idx++;
+		if (flush && !(idx & 7))
+			flush();
+	}
+	kv("BT: replay: commands replayed", idx);
+	if (flush)
+		flush();
+	out("BT: replay done\n");
+}
+#endif
 
 /*
  * stage: 1..4, see top. Returns 0 if the chip answered an HCI_Reset.
@@ -449,6 +543,10 @@ done:
 	}
 	if (stage == 6 && ok == 0)
 		bt_radio_test(kv, out, flush);
+#ifdef BT_HAVE_REPLAY
+	if (stage == 7 && ok == 0)
+		bt_replay_test(kv, out, flush);
+#endif
 	bt_power_off(kv);	/* leave the chip off: XNU brings it up itself */
 	return ok == 0 ? 0 : -1;
 }

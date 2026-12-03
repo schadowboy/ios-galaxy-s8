@@ -28,7 +28,7 @@ enum {
 	S8A_IOC_RATE = 8, S8A_IOC_BSSID = 9, S8A_IOC_SCAN_REQ = 10, S8A_IOC_SCAN_RESULT = 11, S8A_IOC_CARD_CAPABILITIES = 12, S8A_IOC_STATE = 13,
 	S8A_IOC_PHY_MODE = 14, S8A_IOC_OP_MODE = 15, S8A_IOC_RSSI = 16, S8A_IOC_NOISE = 17, S8A_IOC_INT_MIT = 18, S8A_IOC_POWER = 19,
 	S8A_IOC_ASSOCIATE = 20, S8A_IOC_HOST_AP_MODE = 25, S8A_IOC_SUPPORTED_CHANNELS = 27, S8A_IOC_DRIVER_VERSION = 43,
-	S8A_IOC_HARDWARE_VERSION = 44, S8A_IOC_MCS = 57, S8A_IOC_CURRENT_NETWORK = 103, S8A_IOC_DISPLAY_STATE = 365, S8A_IOC_SET_PROPERTY = 383,
+	S8A_IOC_HARDWARE_VERSION = 44, S8A_IOC_COUNTRY_CODE = 51, S8A_IOC_HW_SUPPORTED_CHANNELS = 254, S8A_IOC_MCS = 57, S8A_IOC_CURRENT_NETWORK = 103, S8A_IOC_DISPLAY_STATE = 365, S8A_IOC_SET_PROPERTY = 383,
 };
 
 static unsigned s8a_logged;
@@ -178,15 +178,25 @@ s8a_get(int type, uint8_t *buf)
 		w[1] = 1;
 		w[2] = 1;                       /* on */
 		return 8 + 4 * 4;
-	case S8A_IOC_SUPPORTED_CHANNELS: {      /* version, count, {version, channel, flags} */
-		w[1] = 13;
-		for (unsigned i = 0; i < 13; i++) {
-			w[2 + 3 * i] = S8A_VERSION;
-			w[3 + 3 * i] = i + 1;
-			w[4 + 3 * i] = 0x8a;    /* 2.4 GHz, 20 MHz, active scan */
+	case S8A_IOC_SUPPORTED_CHANNELS:
+	case S8A_IOC_HW_SUPPORTED_CHANNELS: {
+		/* version, count, {version, channel, flags}: the same layout for both (patch 0277; read from _Apple80211GetWithIOCTL, request 254) */
+		static const uint8_t ch5[] = { 36, 40, 44, 48, 52, 56, 60, 64, 100, 104, 108, 112, 116, 132, 136, 140, 149, 153, 157, 161, 165 };
+		unsigned n = 0;
+
+		for (unsigned i = 0; i < 13 + sizeof(ch5); i++, n++) {
+			int ch = i < 13 ? (int)i + 1 : ch5[i - 13];
+
+			w[2 + 3 * n] = S8A_VERSION;
+			w[3 + 3 * n] = (uint32_t)ch;
+			w[4 + 3 * n] = s8a_chan_flags(ch);
 		}
-		return 8 + 13 * 12;
+		w[1] = n;
+		return 8 + n * 12;
 	}
+	case S8A_IOC_COUNTRY_CODE:                      /* callers pass the three characters alone */
+		memcpy(buf, "DE", 3);
+		return 3;
 	case S8A_IOC_DRIVER_VERSION:
 	case S8A_IOC_HARDWARE_VERSION: {        /* version, u16 length, characters */
 		const char *s = type == S8A_IOC_DRIVER_VERSION ? "S8 kernel Wi-Fi 1.0" : "BCM4361 B2";

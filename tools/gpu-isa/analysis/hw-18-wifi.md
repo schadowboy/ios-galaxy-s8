@@ -161,3 +161,6 @@ attaching to the running dongle, ioctl channel only, logging the firmware versio
 - nat3 (0274): the join succeeded (keys installed) but the router answered the kernel's own DHCP request with NAK, and the code then created no
   interface at all. 0276: in s8wifi=6 the IOKit en0 exists whenever the firmware is up and the kernel runs no DHCP client; state/SSID follow the link.
 - 0275: full logs for analysis: s8logenv=NAMES (iOS's log on stderr into the kernel log; libsystem_trace needs the AMFI policy bit 0x100).
+- full1 (0276 + wifid's own log): en0 up with an address, wifid creates its WiFiDevice. Failures it names: APPLE80211_IOC_HW_SUPPORTED_CHANNELS
+  (254) err -3903, which stops auto-join ("FAILED to get supported channels"); CHANNELS_INFO (207) err -3903; SystemConfiguration reports en0
+  as type Ethernet, not IEEE80211. 0277 answers 254 (same layout as 4, read from _Apple80211GetWithIOCTL) and COUNTRY_CODE (51).
