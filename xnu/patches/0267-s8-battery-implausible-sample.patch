@@ -1,0 +1,37 @@
+--- a/bsd/dev/a5xelte_touch.c
++++ b/bsd/dev/a5xelte_touch.c
+@@ -981,9 +981,31 @@
+ 		}
+ 		s8i2c_reset(s8bat_i2c);
+ 	}
+-	if (!s8bat_read16(S8BAT_FG, 0x06, &soc) || !s8bat_read16(S8BAT_FG, 0x09, &vcell) ||
+-	    !s8bat_read16(S8BAT_FG, 0x0a, &cur)) {
+-		return -1;
++	/*
++	 * Patch 0267: in the bat1 test the transfers succeeded but the sample was still thrown away, so the voltage word itself was impossible.
++	 * Such a read is logged with the raw words and the FIFO state, the controller is reset, and the words are read again.
++	 */
++	for (unsigned attempt = 0;; attempt++) {
++		static unsigned bad;
++
++		if (!s8bat_read16(S8BAT_FG, 0x06, &soc) || !s8bat_read16(S8BAT_FG, 0x09, &vcell) ||
++		    !s8bat_read16(S8BAT_FG, 0x0a, &cur)) {
++			return -1;
++		}
++		uint32_t check = (uint32_t)vcell * 78125u / 1000000u;
++		if (check >= 2800 && check <= 4600) {
++			break;
++		}
++		if (bad < 12) {
++			bad++;
++			printf("S8BAT: implausible sample (attempt %u): soc 0x%04x vcell 0x%04x current 0x%04x, fifo status 0x%08x\n",
++			    attempt + 1, soc, vcell, cur, a5touch_read(s8bat_i2c, 0x30));
++		}
++		if (attempt >= 2) {
++			return -1;
++		}
++		s8i2c_reset(s8bat_i2c);
++		delay(2000);
+ 	}
+ 	if (!s8bat_read(S8BAT_CHG, 0xb2, &ok, 1) || !s8bat_read(S8BAT_CHG, 0xb4, &dtls, 1)) {
+ 		return -1;
