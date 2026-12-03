@@ -290,6 +290,74 @@ static int bt_patchram(bt_kv_t kv, bt_out_t out)
 #endif
 
 /*
+ * btprobe=6: can the radio hear anything with nothing but Samsung's patch RAM? (bluetoothd's passive scan never produced an event.)
+ * Counts every event for 'ms': LE meta (0x3e, advertising reports), inquiry results (0x02 / 0x22 / 0x2f) and the rest. Addresses and names
+ * are not logged.
+ */
+static void bt_listen(bt_kv_t kv, uint32_t ms)
+{
+	uint64_t end = bt_ticks() + (uint64_t)ms * (BT_TIMER_HZ / 1000);
+	uint32_t le = 0, inq = 0, other = 0, junk = 0, lastother = 0;
+
+	while ((int64_t)(bt_ticks() - end) < 0) {
+		int t = bt_getc(100);
+		if (t < 0)
+			continue;
+		if (t != 0x04) {
+			junk++;
+			continue;
+		}
+		int ev = bt_getc(100), len = bt_getc(100);
+		if (ev < 0 || len < 0)
+			continue;
+		for (int i = 0; i < len; i++)
+			if (bt_getc(100) < 0)
+				break;
+		if (ev == 0x3e)
+			le++;
+		else if (ev == 0x02 || ev == 0x22 || ev == 0x2f)
+			inq++;
+		else {
+			other++;
+			lastother = (uint32_t)ev;
+		}
+	}
+	kv("BT: listen: LE meta events (advertising)", le);
+	kv("BT: listen: inquiry result events", inq);
+	kv("BT: listen: other events", other);
+	kv("BT: listen: last other event code", lastother);
+	kv("BT: listen: bytes outside events", junk);
+}
+
+static void bt_radio_test(bt_kv_t kv, bt_out_t out, void (*flush)(void))
+{
+	static const uint8_t evmask[8] = { 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x3f };
+	static const uint8_t lemask[8] = { 0x1f, 0, 0, 0, 0, 0, 0, 0 };
+	/* active scan, interval = window = 10 ms (listen all the time), public address, accept everything */
+	static const uint8_t scanpar[7] = { 1, 0x10, 0, 0x10, 0, 0, 0 };
+	static const uint8_t scanon[2] = { 1, 0 }, scanoff[2] = { 0, 0 };
+	/* general inquiry access code, 8 * 1.28 s, unlimited answers */
+	static const uint8_t inquiry[5] = { 0x33, 0x8b, 0x9e, 8, 0 };
+	uint8_t rsp[16];
+	unsigned rl;
+
+	bt_wr(BT_UART + UFCON, 0x7);	/* FIFOs on: reports come in bursts */
+	(void)bt_xfer(kv, "BT: Set_Event_Mask status", 0x0c01, evmask, 8, rsp, sizeof rsp, &rl, 500);
+	(void)bt_xfer(kv, "BT: LE_Set_Event_Mask status", 0x2001, lemask, 8, rsp, sizeof rsp, &rl, 500);
+	(void)bt_xfer(kv, "BT: LE_Set_Scan_Parameters status", 0x200b, scanpar, 7, rsp, sizeof rsp, &rl, 500);
+	if (bt_xfer(kv, "BT: LE_Set_Scan_Enable status", 0x200c, scanon, 2, rsp, sizeof rsp, &rl, 500) == 0)
+		bt_listen(kv, 8000);
+	(void)bt_xfer(kv, "BT: LE scan off status", 0x200c, scanoff, 2, rsp, sizeof rsp, &rl, 500);
+	if (flush)
+		flush();
+	out("BT: classic inquiry\n");
+	if (bt_xfer(kv, "BT: Inquiry status", 0x0401, inquiry, 5, rsp, sizeof rsp, &rl, 1000) == 0)
+		bt_listen(kv, 12000);
+	if (flush)
+		flush();
+}
+
+/*
  * stage: 1..4, see top. Returns 0 if the chip answered an HCI_Reset.
  */
 int bt_probe(bt_kv_t kv, bt_out_t out, void (*flush)(void), unsigned stage)
@@ -379,6 +447,8 @@ done:
 		out("BT: left powered for the kernel\n");
 		return 0;
 	}
+	if (stage == 6 && ok == 0)
+		bt_radio_test(kv, out, flush);
 	bt_power_off(kv);	/* leave the chip off: XNU brings it up itself */
 	return ok == 0 ? 0 : -1;
 }

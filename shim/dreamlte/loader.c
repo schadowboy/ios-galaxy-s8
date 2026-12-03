@@ -619,7 +619,7 @@ uint64_t dl_main(uintptr_t dtb, uint64_t el, uint64_t sctlr)
 			if (k[m] || (i && p->cmdline[i - 1] != ' '))
 				continue;
 			char d = p->cmdline[i + 8];
-			if (d >= '1' && d <= '5')	/* 3-5 download the patch RAM (bt_fw.S, local firmware); 5 leaves the chip powered for the kernel */
+			if (d >= '1' && d <= '6')	/* 3-6 download the patch RAM (bt_fw.S, local firmware); 5 leaves the chip powered for the kernel; 6 listens */
 				(void)bt_probe(kv, out, gpu0_flush, (unsigned)(d - '0'));
 			break;
 		}

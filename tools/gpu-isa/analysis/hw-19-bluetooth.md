@@ -203,3 +203,6 @@ Verified so far: only that bt_probe.c compiles with the loader flags. Nothing ab
   (c) not tested together with Wi-Fi (s8wifi) in one boot; (d) line stays at 115200 baud, polled.
 - both1 (kernel out-v265, Wi-Fi s8wifi=6 + Bluetooth s8bt=2 in one boot): both work together: en0 gets its address and passes ~2000 frames each way
   in 110 s (rx drops ~15 %, the known queue limit), bluetoothd runs its Skywalk channel, no panic.
+- btl1 (loader btprobe=6, listens with only Samsung's patch RAM): LE scan 8 s -> 141 advertising report events. The radio, antenna path and patch
+  receive. The silence in bt16 / bt17 therefore comes from what happens after: iOS's own commands (vendor tables) or the way the kernel serves them.
+  (Classic inquiry: Inquiry_Complete only, no results; nothing nearby may have been discoverable.)
