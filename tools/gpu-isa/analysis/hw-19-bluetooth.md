@@ -195,3 +195,9 @@ Verified so far: only that bt_probe.c compiles with the loader flags. Nothing ab
   getsockopt 0x40105412 returns the nexus instance uuid, then os_channel_create(uuid, port 0), kqueue on the channel fd).
 - 0265: Skywalk form of the port (tools/bt-probe/s8_bt_skywalk.c): control com.apple.uart.sk.bluetooth + a kernel pipe nexus (anonymous, 64 slots,
   2 KiB buffers; slots filled to 1024) wired to the same HCI code as the classic control. The 0264 test aid is removed again. Not yet run.
+- bt17 (0265) PASS on the phone: bluetoothd connects com.apple.uart.sk.bluetooth (spec 1024 / 63 / 63), opens the nexus channel and initialises the
+  chip through it: 79 commands, 79 replies, only fd4e (twice) fails with status 01 (unknown command). It enables / disables / re-enables LE passive
+  scan. No crash or panic until the 180 s reset. This is without the 0264 test aid.
+  Open: (a) NO advertising report or other event was ever received, so radio reception is unproven (suspects: iPhone RF / coexistence tables sent
+  by fd98 / fce2 / fce9; WLAN side of the combo chip); (b) TIOCGETA / TIOCSETA arrive on the sk control too and return ENOPROTOOPT (harmless so far);
+  (c) not tested together with Wi-Fi (s8wifi) in one boot; (d) line stays at 115200 baud, polled.
