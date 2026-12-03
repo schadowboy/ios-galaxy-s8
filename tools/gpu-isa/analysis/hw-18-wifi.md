@@ -154,3 +154,7 @@ attaching to the running dongle, ioctl channel only, logging the firmware versio
 - nat1 (0269): wifid watches IOPropertyMatch {IO80211InterfaceRole: Infrastructure} but sent no request. Its callback (decompiled FUN_10006e64c)
   reads IOInterfaceName and takes the interface only when ioctl SIOCGIFMEDIA reports an IEEE 802.11 medium (ifm_current & 0xe0 == 0x80).
   0271: en0 publishes kIOMediumIEEE80211Auto instead of the Ethernet medium.
+- nat2 (0271): wifid takes en0 and sends 109 requests (power, capabilities, SSID, state, op mode answered; BSSID, current network, RSSI, noise,
+  PHY mode, properties, hardware channels and others refused). DHCP by the system still works.
+- 0273: BSSID, channel, RSSI, noise, PHY mode, rate, auth type, current network from the firmware; scan request -> firmware scan, results one per
+  request, APPLE80211_M_SCAN_DONE as a kernel event (IO80211.framework reads vendor 1, class 6, subclass 1 from a PF_SYSTEM socket).

@@ -1,0 +1,560 @@
+--- a/bsd/dev/s8_wifi.c
++++ b/bsd/dev/s8_wifi.c
+@@ -3205,6 +3205,7 @@
+ #include <netinet/in.h>
+ #include <netinet/in_var.h>
+ #include <kern/locks.h>
++#include "../../iokit/IOKit/network/s8_wifi_info.h"
+ 
+ extern void IOSleep(unsigned int milliseconds);
+ 
+@@ -3542,6 +3543,214 @@
+ 	ifnet_release(i);
+ }
+ 
++/*
++ * Patch 0273: link data and scans for the Apple80211 request interface (S8WiFiNet.cpp). All chip traffic stays on this thread, which owns the
++ * rings; the request side only reads the copies below and sets the scan flag (s8en_info_lock).
++ */
++static lck_mtx_t *s8en_info_lock;
++static struct s8wl_link s8en_link;
++static struct s8wl_bss s8en_bss[S8WL_SCAN_MAX], s8en_bss_new[S8WL_SCAN_MAX];
++static unsigned s8en_nbss;
++static volatile int s8en_scan_wanted = 1;       /* one scan at the start, so the current network has its information elements */
++
++static void s8en_mute_kv(const char *n, uint64_t v) { (void)n; (void)v; }
++static void s8en_mute_out(const char *s) { (void)s; }
++
++/* one firmware request from the data path thread, without the bring-up chatter; the reply data starts at the returned address (0 = failed) */
++static uintptr_t
++s8en_wlc(uint32_t cmd, const uint8_t *in, uint32_t incopy, uint32_t inlen, uint32_t outlen, uint32_t *len)
++{
++	void (*kv)(const char *, uint64_t) = w2_kv;
++	void (*out)(const char *) = w2_out;
++	void (*hook)(uintptr_t) = w2_evhook;
++	struct w2_resp rs;
++	int rc;
++
++	w2_kv = s8en_mute_kv;
++	w2_out = s8en_mute_out;
++	w2_evhook = w4_on_event;
++	rc = w2_ioctl(cmd, "s8en", in, incopy, inlen, outlen, 800, &rs);
++	w2_kv = kv;
++	w2_out = out;
++	w2_evhook = hook;
++	if (rc != 0 || !rs.cmplt || rs.status != 0) {
++		return 0;
++	}
++	if (len != NULL) {
++		*len = rs.resp_len > RESP_SZ ? RESP_SZ : rs.resp_len;
++	}
++	return w3_resp(&rs);
++}
++
++static int
++s8en_wlc_int(uint32_t cmd, int fallback)
++{
++	static const uint8_t z[12];
++	uintptr_t b = s8en_wlc(cmd, z, sizeof(z), sizeof(z), sizeof(z), NULL);
++
++	return b != 0 ? (int)w3_u32(b) : fallback;
++}
++
++static void
++s8en_link_poll(void)
++{
++	static const uint8_t z[8];
++	struct s8wl_link l;
++	uintptr_t b;
++	unsigned i;
++
++	bzero(&l, sizeof(l));
++	b = s8en_wlc(23u /* WLC_GET_BSSID */, z, 8, 8, 8, NULL);
++	if (b != 0) {
++		l.valid = 1;
++		for (i = 0; i < 6; i++) {
++			l.bssid[i] = w3_b(b + i);
++		}
++		l.channel = s8en_wlc_int(29u /* WLC_GET_CHANNEL: hardware channel first */, 0);
++		l.rssi = s8en_wlc_int(127u /* WLC_GET_RSSI */, -60);
++		l.noise = s8en_wlc_int(135u /* WLC_GET_PHY_NOISE */, -92);
++		l.rate_mbps = s8en_wlc_int(12u /* WLC_GET_RATE, 500 kbit/s */, 0) / 2;
++	}
++	lck_mtx_lock(s8en_info_lock);
++	s8en_link = l;
++	lck_mtx_unlock(s8en_info_lock);
++}
++
++/* wl_bss_info version 109 records after the 12-byte wl_scan_results header (the offsets of w3_bss_line) */
++static void
++s8en_scan_collect(void)
++{
++	static const uint8_t rq[16] = { 0, 0x20 };      /* buflen 8192 */
++	uint32_t dl = 0, off = 12, count, n, got = 0;
++	uintptr_t b = s8en_wlc(WLC_SCAN_RESULTS, rq, sizeof(rq), 2008, 8192, &dl);
++
++	if (b == 0 || dl < 12) {
++		printf("S8WIFI: scan results not available\n");
++		return;
++	}
++	count = w3_u32(b + 8);
++	for (n = 0; n < count && got < S8WL_SCAN_MAX && off + 124 <= dl; n++) {
++		uintptr_t r = b + off;
++		uint32_t len = w3_u32(r + 4), ieo, iel, i;
++		struct s8wl_bss *e = &s8en_bss_new[got];
++
++		if (len < 124 || off + len > dl) {
++			break;
++		}
++		bzero(e, sizeof(*e));
++		for (i = 0; i < 6; i++) {
++			e->bssid[i] = w3_b(r + 8 + i);
++		}
++		e->beacon = (uint16_t)w3_u16(r + 14);
++		e->cap = (uint16_t)w3_u16(r + 16);
++		e->ssid_len = w3_b(r + 18) > 32 ? 32 : w3_b(r + 18);
++		for (i = 0; i < e->ssid_len; i++) {
++			e->ssid[i] = w3_b(r + 19 + i);
++		}
++		e->nrates = w3_u32(r + 52) > 15 ? 15 : (uint8_t)w3_u32(r + 52);
++		for (i = 0; i < e->nrates; i++) {
++			e->rates[i] = w3_b(r + 56 + i);
++		}
++		e->rssi = (int16_t)w3_u16(r + 78);
++		e->noise = (int8_t)w3_b(r + 80);
++		e->channel = w3_b(r + 88) != 0 ? w3_b(r + 88) : (uint8_t)(w3_u16(r + 72) & 0xff);
++		ieo = w3_u16(r + 116);
++		iel = w3_u32(r + 120);
++		if (ieo > len) {
++			ieo = len;
++		}
++		if (iel > len - ieo) {
++			iel = len - ieo;
++		}
++		if (iel > S8WL_IE_MAX) {
++			iel = S8WL_IE_MAX;
++		}
++		e->ie_len = (uint16_t)iel;
++		for (i = 0; i < iel; i++) {
++			e->ie[i] = w3_b(r + ieo + i);
++		}
++		off += len;
++		got++;
++	}
++	lck_mtx_lock(s8en_info_lock);
++	memcpy(s8en_bss, s8en_bss_new, got * sizeof(s8en_bss[0]));
++	s8en_nbss = got;
++	lck_mtx_unlock(s8en_info_lock);
++	printf("S8WIFI: scan finished, %u networks (%u reported)\n", got, count);
++}
++
++/* called once per round of the data path loop (s8en_lock not held) */
++static void
++s8en_info_service(uint64_t ms)
++{
++	static uint64_t link_at, scan_started;
++
++	if (ms >= link_at) {
++		link_at = ms + 5000;
++		lck_mtx_lock(s8en_lock);
++		s8en_link_poll();
++		lck_mtx_unlock(s8en_lock);
++	}
++	if (s8en_scan_wanted && scan_started == 0) {
++		uint8_t sp[64];
++		uintptr_t b;
++
++		s8en_scan_wanted = 0;
++		w3_scan_params(sp, 0);
++		lck_mtx_lock(s8en_lock);
++		b = s8en_wlc(WLC_SCAN, sp, sizeof(sp), sizeof(sp), sizeof(sp), NULL);
++		lck_mtx_unlock(s8en_lock);
++		printf("S8WIFI: scan started (%s)\n", b != 0 ? "accepted" : "refused");
++		scan_started = ms + 1;
++	}
++	if (scan_started != 0 && ms >= scan_started + 3500) {
++		scan_started = 0;
++		lck_mtx_lock(s8en_lock);
++		s8en_scan_collect();
++		lck_mtx_unlock(s8en_lock);
++		s8net_event(10);                /* APPLE80211_M_SCAN_DONE */
++	}
++}
++
++void
++s8wl_link_get(struct s8wl_link *out)
++{
++	bzero(out, sizeof(*out));
++	if (s8en_info_lock != NULL) {
++		lck_mtx_lock(s8en_info_lock);
++		*out = s8en_link;
++		lck_mtx_unlock(s8en_info_lock);
++	}
++}
++
++void
++s8wl_scan_request(void)
++{
++	s8en_scan_wanted = 1;
++}
++
++unsigned
++s8wl_scan_count(void)
++{
++	return s8en_nbss;
++}
++
++int
++s8wl_scan_get(unsigned i, struct s8wl_bss *out)
++{
++	int rc = -1;
++
++	if (s8en_info_lock != NULL) {
++		lck_mtx_lock(s8en_info_lock);
++		if (i < s8en_nbss) {
++			*out = s8en_bss[i];
++			rc = 0;
++		}
++		lck_mtx_unlock(s8en_info_lock);
++	}
++	return rc;
++}
++
+ /* never returns. io = 0: the plain BSD interface, configured here and pinged; io = 1: the IOKit driver, configured by the system */
+ static void
+ s8en_run(int io)
+@@ -3556,6 +3765,7 @@
+ 	s8en_io = io;
+ 	s8en_grp = lck_grp_alloc_init("s8wifi", LCK_GRP_ATTR_NULL);
+ 	s8en_lock = lck_mtx_alloc_init(s8en_grp, LCK_ATTR_NULL);
++	s8en_info_lock = lck_mtx_alloc_init(s8en_grp, LCK_ATTR_NULL);
+ 	if (io) {
+ 		w6_quiet = 1;
+ 		s8wk_quiet = 1;
+@@ -3615,6 +3825,9 @@
+ 			s8en_ping_send();
+ 		}
+ 		s8en_ping_poll();
++		if (io) {
++			s8en_info_service(w2_ms_since(t_start));
++		}
+ 		if (w2_ms_since(t_start) > t_last + 10000u) {
+ 			t_last = w2_ms_since(t_start);
+ 			printf("S8EN0: %llu s: rx %u (dropped %u) tx %u (dropped %u) ping %u/%u deauth %u\n", t_last / 1000, s8en_rx, s8en_rxdrop,
+--- a/iokit/IOKit/network/S8WiFiNet.cpp
++++ b/iokit/IOKit/network/S8WiFiNet.cpp
+@@ -13,8 +13,30 @@
+ #include <IOKit/network/IONetworkMedium.h>
+ #include <IOKit/network/IOOutputQueue.h>
+ #include <sys/kpi_mbuf.h>
++#include <sys/kern_event.h>
+ #include "s8_apple80211.h"
+ 
++/* An Apple80211 event for en0 (patch 0273): IO80211.framework reads them from a kernel event socket (vendor Apple, class IEEE 802.11, subclass 1);
++ * after the header: the interface name, 16 bytes. */
++extern "C" void
++s8net_event(unsigned int code)
++{
++	static char ifname[16] = "en0";
++	static uint32_t status;
++	struct kev_msg m;
++
++	bzero(&m, sizeof(m));
++	m.vendor_code = KEV_VENDOR_APPLE;
++	m.kev_class = KEV_IEEE80211_CLASS;
++	m.kev_subclass = 1;
++	m.event_code = code;
++	m.dv[0].data_length = sizeof(ifname);
++	m.dv[0].data_ptr = ifname;
++	m.dv[1].data_length = sizeof(status);
++	m.dv[1].data_ptr = &status;
++	IOLog("S8NET: Apple80211 event %u posted -> %d\n", code, kev_post_msg(&m));
++}
++
+ /* en0 with the Apple80211 request interface in front of the ordinary Ethernet one (item #18, native Wi-Fi; patch 0269). */
+ class S8WiFiInterface : public IOEthernetInterface
+ {
+--- a/iokit/IOKit/network/s8_apple80211.h
++++ b/iokit/IOKit/network/s8_apple80211.h
+@@ -8,6 +8,7 @@
+  */
+ #include <sys/errno.h>
+ #include <sys/systm.h>
++#include "s8_wifi_info.h"
+ 
+ #define S8A_GET         0xc02869c9UL
+ #define S8A_SET         0x802869c8UL
+@@ -23,11 +24,102 @@
+ };
+ 
+ enum {
+-	S8A_IOC_SSID = 1, S8A_IOC_CIPHER_KEY = 3, S8A_IOC_CHANNEL = 4, S8A_IOC_CARD_CAPABILITIES = 12, S8A_IOC_STATE = 13, S8A_IOC_OP_MODE = 15,
+-	S8A_IOC_POWER = 19, S8A_IOC_ASSOCIATE = 20, S8A_IOC_SUPPORTED_CHANNELS = 27, S8A_IOC_DRIVER_VERSION = 43, S8A_IOC_HARDWARE_VERSION = 44,
++	S8A_IOC_SSID = 1, S8A_IOC_AUTH_TYPE = 2, S8A_IOC_CIPHER_KEY = 3, S8A_IOC_CHANNEL = 4, S8A_IOC_POWERSAVE = 5, S8A_IOC_PROTMODE = 6,
++	S8A_IOC_RATE = 8, S8A_IOC_BSSID = 9, S8A_IOC_SCAN_REQ = 10, S8A_IOC_SCAN_RESULT = 11, S8A_IOC_CARD_CAPABILITIES = 12, S8A_IOC_STATE = 13,
++	S8A_IOC_PHY_MODE = 14, S8A_IOC_OP_MODE = 15, S8A_IOC_RSSI = 16, S8A_IOC_NOISE = 17, S8A_IOC_INT_MIT = 18, S8A_IOC_POWER = 19,
++	S8A_IOC_ASSOCIATE = 20, S8A_IOC_HOST_AP_MODE = 25, S8A_IOC_SUPPORTED_CHANNELS = 27, S8A_IOC_DRIVER_VERSION = 43,
++	S8A_IOC_HARDWARE_VERSION = 44, S8A_IOC_MCS = 57, S8A_IOC_CURRENT_NETWORK = 103, S8A_IOC_DISPLAY_STATE = 365, S8A_IOC_SET_PROPERTY = 383,
+ };
+ 
+ static unsigned s8a_logged;
++static unsigned s8a_scan_next;          /* next network handed out by SCAN_RESULT */
++#define S8A_SCAN_RESULT_LEN 1164        /* apple80211_scan_result with 1024 bytes of information elements */
++
++static void
++s8a_put16(uint8_t *p, int v)
++{
++	p[0] = (uint8_t)v;
++	p[1] = (uint8_t)(v >> 8);
++}
++
++static void
++s8a_put32(uint8_t *p, uint32_t v)
++{
++	s8a_put16(p, (int)(v & 0xffff));
++	s8a_put16(p + 2, (int)(v >> 16));
++}
++
++static uint32_t
++s8a_chan_flags(int ch)
++{
++	return (ch > 14 ? 0x10u : 0x8u) | 0x2u | 0x80u;         /* band, 20 MHz, active scan */
++}
++
++/* apple80211_scan_result (published layout, packed) from a scan record */
++static unsigned
++s8a_scan_result(const struct s8wl_bss *b, uint8_t *o)
++{
++	bzero(o, S8A_SCAN_RESULT_LEN);
++	s8a_put32(o, S8A_VERSION);
++	s8a_put32(o + 4, S8A_VERSION);                          /* apple80211_channel */
++	s8a_put32(o + 8, b->channel);
++	s8a_put32(o + 12, s8a_chan_flags(b->channel));
++	s8a_put16(o + 18, b->noise);
++	s8a_put16(o + 20, b->rssi - b->noise);
++	s8a_put16(o + 22, b->rssi);
++	s8a_put16(o + 24, b->beacon);
++	s8a_put16(o + 26, b->cap);
++	memcpy(o + 28, b->bssid, 6);
++	o[34] = b->nrates;
++	for (unsigned i = 0; i < b->nrates && i < 15; i++) {
++		s8a_put32(o + 36 + 4 * i, (b->rates[i] & 0x7f) / 2);
++	}
++	o[96] = b->ssid_len;
++	memcpy(o + 97, b->ssid, b->ssid_len);
++	s8a_put16(o + 138, b->ie_len);
++	memcpy(o + 140, b->ie, b->ie_len);
++	return S8A_SCAN_RESULT_LEN;
++}
++
++/* The network we are on: its scan record if the last scan saw it, otherwise one made from the link data (WPA2-PSK, CCMP). */
++static int
++s8a_current_bss(struct s8wl_bss *b)
++{
++	static const uint8_t rsn[] = { 0x30, 0x14, 1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 2, 0, 0 };
++	struct s8wl_link l;
++	char raw[100];
++
++	s8wl_link_get(&l);
++	if (!l.valid) {
++		return -1;
++	}
++	for (unsigned i = 0; s8wl_scan_get(i, b) == 0; i++) {
++		if (memcmp(b->bssid, l.bssid, 6) == 0) {
++			b->rssi = (int16_t)l.rssi;
++			return 0;
++		}
++	}
++	bzero(b, sizeof(*b));
++	memcpy(b->bssid, l.bssid, 6);
++	b->channel = (uint8_t)l.channel;
++	b->rssi = (int16_t)l.rssi;
++	b->noise = (int16_t)l.noise;
++	b->beacon = 100;
++	b->cap = 0x0411;
++	if (PE_parse_boot_arg_str("wifissid", raw, sizeof(raw))) {
++		for (const char *p = raw; *p != 0 && b->ssid_len < 32; p++) {
++			if (p[0] == '%' && p[1] == '2' && p[2] == '0') {
++				b->ssid[b->ssid_len++] = ' ';
++				p += 2;
++			} else {
++				b->ssid[b->ssid_len++] = (uint8_t)*p;
++			}
++		}
++	}
++	b->ie_len = sizeof(rsn);
++	memcpy(b->ie, rsn, sizeof(rsn));
++	return 0;
++}
+ 
+ /* The network name the kernel joined (boot-arg wifissid, %20 for a space). Returns its length. */
+ static unsigned
+@@ -96,6 +188,85 @@
+ 		memcpy(buf + 6, s, n);
+ 		return 6 + 256;
+ 	}
++	case S8A_IOC_BSSID:
++	case S8A_IOC_CHANNEL:
++	case S8A_IOC_RSSI:
++	case S8A_IOC_NOISE:
++	case S8A_IOC_PHY_MODE:
++	case S8A_IOC_RATE:
++	case S8A_IOC_MCS: {
++		struct s8wl_link l;
++
++		s8wl_link_get(&l);
++		if (!l.valid) {
++			return 0;
++		}
++		if (type == S8A_IOC_BSSID) {            /* callers pass six bytes: the address alone */
++			memcpy(buf, l.bssid, 6);
++			return 6;
++		}
++		if (type == S8A_IOC_CHANNEL) {          /* version, {version, channel, flags} */
++			w[1] = S8A_VERSION;
++			w[2] = (uint32_t)l.channel;
++			w[3] = s8a_chan_flags(l.channel);
++			return 16;
++		}
++		if (type == S8A_IOC_RSSI || type == S8A_IOC_NOISE) {
++			int v = type == S8A_IOC_RSSI ? l.rssi : l.noise;
++
++			w[1] = 1;                       /* radios */
++			w[2] = 0;                       /* unit: dBm */
++			w[3] = (uint32_t)v;             /* per radio [4], then the sum */
++			w[7] = (uint32_t)v;
++			w[8] = (uint32_t)v;             /* extension [4], then the sum */
++			w[12] = (uint32_t)v;
++			return 52;
++		}
++		if (type == S8A_IOC_PHY_MODE) {         /* version, supported, active: a g/n/ac bits 2 4 8 16 128 */
++			w[1] = 2 | 4 | 8 | 16 | 128;
++			w[2] = l.channel > 14 ? 128 : 16;
++			return 12;
++		}
++		w[1] = type == S8A_IOC_RATE ? (uint32_t)l.rate_mbps : 7;
++		return 8;
++	}
++	case S8A_IOC_AUTH_TYPE:                         /* version, lower (open), upper (WPA2 PSK) */
++		w[1] = 1;
++		w[2] = 8;
++		return 12;
++	case S8A_IOC_POWERSAVE:
++		w[1] = 0;
++		return 8;
++	case S8A_IOC_PROTMODE:
++		return 12;
++	case S8A_IOC_INT_MIT:
++		w[1] = 0;
++		return 8;
++	case S8A_IOC_CURRENT_NETWORK: {
++		struct s8wl_bss *b = (struct s8wl_bss *)IOMalloc(sizeof(*b));
++		unsigned n = 0;
++
++		if (b != NULL) {
++			if (s8a_current_bss(b) == 0) {
++				n = s8a_scan_result(b, buf);
++			}
++			IOFree(b, sizeof(*b));
++		}
++		return n;
++	}
++	case S8A_IOC_SCAN_RESULT: {                     /* one network per request until there are no more */
++		struct s8wl_bss *b = (struct s8wl_bss *)IOMalloc(sizeof(*b));
++		unsigned n = 0;
++
++		if (b != NULL) {
++			if (s8wl_scan_get(s8a_scan_next, b) == 0) {
++				s8a_scan_next++;
++				n = s8a_scan_result(b, buf);
++			}
++			IOFree(b, sizeof(*b));
++		}
++		return n;
++	}
+ 	default:
+ 		return 0;
+ 	}
+@@ -128,7 +299,16 @@
+ 			}
+ 		}
+ 		IOFree(buf, S8A_BUF);
+-	} else if (r->type == S8A_IOC_POWER) {
++		if (answered == 0 && r->type == S8A_IOC_SCAN_RESULT) {
++			err = EIO;                      /* the end of the list */
++			s8a_scan_next = 0;
++		}
++	} else if (r->type == S8A_IOC_SCAN_REQ) {
++		s8a_scan_next = 0;
++		s8wl_scan_request();
++		err = 0;
++	} else if (r->type == S8A_IOC_POWER || r->type == S8A_IOC_HOST_AP_MODE || r->type == S8A_IOC_DISPLAY_STATE ||
++	    r->type == S8A_IOC_SET_PROPERTY) {
+ 		err = 0;
+ 	}
+ 	if (s8a_logged < 400) {
+@@ -136,8 +316,9 @@
+ 		unsigned n = r->len < sizeof(peek) ? r->len : (unsigned)sizeof(peek);
+ 
+ 		s8a_logged++;
+-		/* no data of set requests that can carry a passphrase or a key */
+-		if (cmd == S8A_SET && r->type != S8A_IOC_ASSOCIATE && r->type != S8A_IOC_CIPHER_KEY && r->data != 0 && n != 0 &&
++		/* no data of set requests that can carry a passphrase or a key (properties included) */
++		if (cmd == S8A_SET && r->type != S8A_IOC_ASSOCIATE && r->type != S8A_IOC_CIPHER_KEY && r->type != S8A_IOC_SET_PROPERTY && r->data != 0 &&
++		    n != 0 &&
+ 		    copyin((user_addr_t)r->data, peek, n) == 0) {
+ 			printf("S8A80211: %s set type %d val %d len %u -> %d, data %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x\n", who, r->type,
+ 			    r->val, r->len, err, peek[0], peek[1], peek[2], peek[3], peek[4], peek[5], peek[6], peek[7], peek[8], peek[9], peek[10], peek[11]);
+--- /dev/null
++++ b/iokit/IOKit/network/s8_wifi_info.h
+@@ -0,0 +1,50 @@
++/* SPDX-License-Identifier: GPL-2.0-only
++ *
++ * Item #18: what the kernel Wi-Fi driver (bsd/dev/s8_wifi.c) tells the Apple80211 request interface on en0 (S8WiFiNet.cpp), and the other way
++ * round. Installed as iokit/IOKit/network/s8_wifi_info.h (patch 0273); s8_wifi.c includes it by that path.
++ */
++#ifndef S8_WIFI_INFO_H
++#define S8_WIFI_INFO_H
++
++#include <stdint.h>
++
++#define S8WL_SCAN_MAX   48
++#define S8WL_IE_MAX     768
++
++struct s8wl_bss {
++	uint8_t bssid[6];
++	uint8_t ssid_len;
++	uint8_t ssid[32];
++	uint8_t channel;
++	uint8_t nrates;
++	uint8_t rates[15];              /* units of 500 kbit/s, bit 7 = basic */
++	int16_t rssi, noise;
++	uint16_t beacon, cap;
++	uint16_t ie_len;
++	uint8_t ie[S8WL_IE_MAX];
++};
++
++struct s8wl_link {
++	int valid;                      /* the firmware says we are associated */
++	uint8_t bssid[6];
++	int channel;
++	int rssi;                       /* dBm */
++	int noise;                      /* dBm */
++	int rate_mbps;
++};
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++/* s8_wifi.c */
++void s8wl_link_get(struct s8wl_link *out);
++void s8wl_scan_request(void);                           /* done is reported by s8net_event(10) */
++unsigned s8wl_scan_count(void);
++int s8wl_scan_get(unsigned i, struct s8wl_bss *out);    /* 0 = filled */
++/* S8WiFiNet.cpp */
++void s8net_event(unsigned int code);                    /* an APPLE80211_M_ event for en0 */
++#ifdef __cplusplus
++}
++#endif
++
++#endif

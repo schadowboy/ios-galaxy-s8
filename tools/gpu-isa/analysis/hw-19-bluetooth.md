@@ -206,3 +206,5 @@ Verified so far: only that bt_probe.c compiles with the loader flags. Nothing ab
 - btl1 (loader btprobe=6, listens with only Samsung's patch RAM): LE scan 8 s -> 141 advertising report events. The radio, antenna path and patch
   receive. The silence in bt16 / bt17 therefore comes from what happens after: iOS's own commands (vendor tables) or the way the kernel serves them.
   (Classic inquiry: Inquiry_Complete only, no results; nothing nearby may have been discoverable.)
+- btk1 / btk2 (boot-arg s8hcikeep): keeping fce9 / fce2 with a plain reply makes bluetoothd exit (they return data); keeping fd98 + fc27 alone
+  does not restore reception (scan on for many seconds, no advertising event). 0272 adds a kernel radio test before iOS and after its setup.

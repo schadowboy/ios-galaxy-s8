@@ -13,7 +13,29 @@
 #include <IOKit/network/IONetworkMedium.h>
 #include <IOKit/network/IOOutputQueue.h>
 #include <sys/kpi_mbuf.h>
+#include <sys/kern_event.h>
 #include "s8_apple80211.h"
+
+/* An Apple80211 event for en0 (patch 0273): IO80211.framework reads them from a kernel event socket (vendor Apple, class IEEE 802.11, subclass 1);
+ * after the header: the interface name, 16 bytes. */
+extern "C" void
+s8net_event(unsigned int code)
+{
+	static char ifname[16] = "en0";
+	static uint32_t status;
+	struct kev_msg m;
+
+	bzero(&m, sizeof(m));
+	m.vendor_code = KEV_VENDOR_APPLE;
+	m.kev_class = KEV_IEEE80211_CLASS;
+	m.kev_subclass = 1;
+	m.event_code = code;
+	m.dv[0].data_length = sizeof(ifname);
+	m.dv[0].data_ptr = ifname;
+	m.dv[1].data_length = sizeof(status);
+	m.dv[1].data_ptr = &status;
+	IOLog("S8NET: Apple80211 event %u posted -> %d\n", code, kev_post_msg(&m));
+}
 
 /* en0 with the Apple80211 request interface in front of the ordinary Ethernet one (item #18, native Wi-Fi; patch 0269). */
 class S8WiFiInterface : public IOEthernetInterface
