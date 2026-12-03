@@ -1,0 +1,151 @@
+--- a/bsd/dev/a5xelte_touch.c
++++ b/bsd/dev/a5xelte_touch.c
+@@ -1591,12 +1591,19 @@
+ 	}
+ }
+ 
++static int s8bt_test;                   /* boot-arg s8bttest=1: the kernel's own radio test (patch 0272) */
++static uint64_t s8bt_ios_scan_at;       /* uptime of iOS's first LE scan enable */
++
+ /* One whole H4 command packet (type 0x01, opcode, length, parameters). */
+ static errno_t
+ s8hci_command(uint32_t unit, const uint8_t *p, size_t n)
+ {
+ 	uint16_t opcode = (uint16_t)(p[1] | (p[2] << 8));
+ 
++	if (opcode == 0x200c && n >= 5 && p[4] == 1 && s8bt_ios_scan_at == 0) {
++		clock_get_uptime(&s8bt_ios_scan_at);
++	}
++
+ 	if (s8hci_answered_here(opcode)) {
+ 		uint8_t ev[7] = { 0x04, 0x0e, 0x04, 0x01, p[1], p[2], 0x00 };
+ 
+@@ -1737,6 +1744,8 @@
+  * firmware and the boot script fails. In the answer to Read Local Version (opcode 0x1001) report the BCM4357B1 (0x420e) instead. The download that
+  * follows is kept from the chip (s8hci_answered_here). The stream is followed byte by byte, since an event may arrive in pieces.
+  */
++static unsigned s8hci_le_meta;
++
+ static void
+ s8hci_from_chip(uint8_t *p, size_t n)
+ {
+@@ -1767,9 +1776,8 @@
+ 		}
+ 		/* patch 0270: count the LE meta events (advertising reports): the proof that the radio receives. No addresses are logged. */
+ 		if (s8hci_rx_head[0] == 0x04 && s8hci_rx_pos == 1 && p[i] == 0x3e) {
+-			static unsigned meta;
++			unsigned meta = ++s8hci_le_meta;
+ 
+-			meta++;
+ 			if (meta == 1 || meta == 10 || meta == 100 || meta % 500 == 0) {
+ 				printf("S8HCI: LE meta events so far: %u\n", meta);
+ 			}
+@@ -1781,6 +1789,66 @@
+ 	}
+ }
+ 
++static void s8kc_receive(uint32_t unit);
++
++static void
++s8bt_test_listen(uint32_t unit, int held, unsigned ms)
++{
++	uint64_t now, end, span;
++
++	nanoseconds_to_absolutetime((uint64_t)ms * 1000000ULL, &span);
++	clock_get_uptime(&end);
++	end += span;
++	do {
++		if (held) {
++			s8kc_receive(unit);             /* iOS holds the port: it gets the bytes as usual */
++		} else {
++			uint8_t buf[256];
++			size_t n = 0;
++
++			while ((s8bt_rd(BTR_UTRSTAT) & 1) && n < sizeof(buf)) {
++				buf[n++] = (uint8_t)(s8bt_rd(BTR_URXH) & 0xff);
++			}
++			s8hci_from_chip(buf, n);
++		}
++		s8bt_wait_ms(2);
++		clock_get_uptime(&now);
++	} while (now < end);
++}
++
++/*
++ * Patch 0272: listen for advertising with our own parameters (active scan, all the time, accept everything) for 8 s and say how many LE meta events
++ * arrived. Before iOS opens the port this tests the kernel's environment (btl1 did the same in the loader: 141 reports); after iOS has configured
++ * the chip it tests the state iOS leaves the radio in.
++ */
++static void
++s8bt_radio_test(const char *when, uint32_t unit, int held)
++{
++	static const uint8_t reset_masks[] = { 0x01, 0x01, 0x0c, 0x08, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x3f };
++	static const uint8_t le_mask[] = { 0x01, 0x01, 0x20, 0x08, 0x1f, 0, 0, 0, 0, 0, 0, 0 };
++	static const uint8_t scan_off[] = { 0x01, 0x0c, 0x20, 0x02, 0x00, 0x00 };
++	static const uint8_t scan_par[] = { 0x01, 0x0b, 0x20, 0x07, 0x01, 0x10, 0x00, 0x10, 0x00, 0x00, 0x00 };
++	static const uint8_t scan_on[] = { 0x01, 0x0c, 0x20, 0x02, 0x01, 0x00 };
++	unsigned before;
++
++	(void)s8kc_transmit(scan_off, sizeof(scan_off));
++	s8bt_test_listen(unit, held, 100);
++	if (!held) {                            /* iOS sets its own masks; only an untouched chip needs ours */
++		(void)s8kc_transmit(reset_masks, sizeof(reset_masks));
++		s8bt_test_listen(unit, held, 100);
++		(void)s8kc_transmit(le_mask, sizeof(le_mask));
++		s8bt_test_listen(unit, held, 100);
++	}
++	(void)s8kc_transmit(scan_par, sizeof(scan_par));
++	s8bt_test_listen(unit, held, 100);
++	before = s8hci_le_meta;
++	(void)s8kc_transmit(scan_on, sizeof(scan_on));
++	s8bt_test_listen(unit, held, 8000);
++	printf("S8BTTEST: %s: LE meta events in 8 s: %u\n", when, s8hci_le_meta - before);
++	(void)s8kc_transmit(scan_off, sizeof(scan_off));
++	s8bt_test_listen(unit, held, 100);
++}
++
+ /* Move what the chip sent to the connected control socket. */
+ static void
+ s8kc_receive(uint32_t unit)
+@@ -1823,11 +1891,41 @@
+ static void
+ s8bt_rx_thread(void *arg, wait_result_t wr)
+ {
++	int tested_early = 0, tested_late = 0;
++
+ 	(void)arg;
+ 	(void)wr;
++	(void)PE_parse_boot_argn("s8bttest", &s8bt_test, sizeof(s8bt_test));
+ 	for (;;) {
+ 		uint32_t unit = s8kc_unit;
+ 
++		if (s8bt_test && !tested_early) {
++			tested_early = 1;
++			if (unit == 0 && !s8sk_active() && s8bt_opens == 0) {
++				struct termios t;
++
++				s8kc_default_termios();
++				t = s8kc_termios;
++				t.c_cflag = 0x38b00;
++				s8bt_wr(BTR_UFCON, 0x7);
++				(void)s8kc_apply(&t);
++				s8bt_radio_test("before iOS opens the port", 0, 0);
++				s8hci_rx_pos = 0;
++			}
++			continue;
++		}
++		if (s8bt_test && !tested_late && s8bt_ios_scan_at != 0 && (unit != 0 || s8sk_active())) {
++			uint64_t now, wait;
++
++			clock_get_uptime(&now);
++			nanoseconds_to_absolutetime(15ULL * 1000000000ULL, &wait);
++			if (now - s8bt_ios_scan_at > wait) {
++				tested_late = 1;
++				s8bt_radio_test("after iOS's setup and scan", unit, 1);
++				continue;
++			}
++		}
++
+ 		if (unit != 0 || s8sk_active()) {
+ 			s8kc_receive(unit);
+ 		} else if (s8bt_opens > 0) {
