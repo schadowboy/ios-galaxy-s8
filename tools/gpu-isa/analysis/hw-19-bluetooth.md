@@ -147,3 +147,9 @@ Verified so far: only that bt_probe.c compiles with the loader flags. Nothing ab
   (system-wide, not only Bluetooth).
 - 0257: selectors 10/11 implemented (RFC 3394, host test 39 checks including the RFC 4.6 vector). The wrapping key is a constant in the kernel: keychain
   contents are not protected on this port.
+- bt8 (0257) VERIFIED on the phone: securityd wrap (sel 10) and unwrap (sel 11) return 0, and bluetoothd stays up: "com.apple.server.bluetooth: Server
+  attached, going into msg loop." (one earlier life exits 0 before the registry entry is published). It starts BlueTool, which exits 1 five times with
+  "Device not open yet, use 'device' to open it." Nothing opens /dev/uart.bluetooth yet. iOS may now hold keychain items wrapped with the constant key;
+  an older kernel (gl73) cannot unwrap them (it could not wrap or unwrap anything before either).
+- bt9 (sweetiolog=BlueTool): BlueTool looks up "marconi-bt" (none), "bluetooth" (found), IODeviceTree:/product, and waits on IOProviderClass
+  AppleOLYHAL (5 lookups per run, never found), then exits. Next: decompile BlueTool.
