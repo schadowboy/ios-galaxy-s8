@@ -127,3 +127,9 @@ Verified so far: only that bt_probe.c compiles with the loader flags. Nothing ab
 
 ## Battery #15 (patch 0251, bt1): real gauge values reach iOS: 25.5 C, full 2881 mAh / design 2967 mAh, time to empty 1077 min, cycles register 0.79
 (published as 0); one failed sample right at the end of the run, before the reset.
+
+## bt3 trace (0252: s8nctrace=2 sweetiolog=bluetoothd): why bluetoothd exits
+- It asks IOKit for IONameMatch "marconi-bt" and "bluetooth", both "none", and exits with status 0 (14 lives in 180 s). The boot argument line is cut at
+  ~608 characters: put trace switches early.
+- 0253: iokit/Kernel/arm/S8Bluetooth.cpp publishes a service named "bluetooth" (compatible bluetooth,n88) when the UART tty is set up; it only logs user
+  client and property requests. Next: trace what bluetoothd does with it.

@@ -1,0 +1,93 @@
+--- a/bsd/dev/a5xelte_touch.c
++++ b/bsd/dev/a5xelte_touch.c
+@@ -1543,6 +1543,11 @@
+ 	(void)devfs_make_node(makedev(s8bt_major, 1), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0666, "cu.bluetooth");
+ 	printf("S8BT: /dev/uart.bluetooth and /dev/cu.bluetooth ready (major %d, UTRSTAT %#x UMCON %#x)\n", s8bt_major,
+ 	    s8bt_rd(BTR_UTRSTAT), s8bt_rd(BTR_UMCON));
++	{	/* iokit/Kernel/arm/S8Bluetooth.cpp: the registry entry bluetoothd looks for before it will use the port */
++		extern void s8bt_publish(void);
++
++		s8bt_publish();
++	}
+ 	if (kernel_thread_start(s8bt_rx_thread, NULL, &th) == KERN_SUCCESS) {
+ 		thread_deallocate(th);
+ 	}
+--- a/iokit/conf/files
++++ b/iokit/conf/files
+@@ -163,3 +163,4 @@
+ iokit/IOKit/network/IOOutputQueue.cpp		optional iokitcpp
+ iokit/IOKit/network/IOPacketQueue.cpp		optional iokitcpp
+ iokit/IOKit/network/S8WiFiNet.cpp		optional iokitcpp
++iokit/Kernel/arm/S8Bluetooth.cpp		optional iokitcpp
+--- /dev/null
++++ b/iokit/Kernel/arm/S8Bluetooth.cpp
+@@ -0,0 +1,69 @@
++/* SPDX-License-Identifier: GPL-2.0-only
++ *
++ * Item #19: the registry entry iOS's Bluetooth daemon looks for. bt3 trace: bluetoothd asks for a service with IONameMatch "marconi-bt" and then
++ * "bluetooth", finds neither and exits with status 0. This publishes a service named "bluetooth" (on real iPhones: the ADT node under uart1) next to
++ * the kernel's /dev/uart.bluetooth, and logs what the daemon asks of it next (user client, properties). Nothing is implemented behind it yet.
++ * Added to the kernel as iokit/Kernel/arm/S8Bluetooth.cpp; started by the UART tty setup in bsd/dev/a5xelte_touch.c (boot-arg s8bt).
++ */
++#include <IOKit/IOService.h>
++#include <IOKit/IOUserClient.h>
++#include <IOKit/IOLib.h>
++#include <sys/proc.h>
++
++class S8Bluetooth : public IOService
++{
++	OSDeclareDefaultStructors(S8Bluetooth)
++
++public:
++	virtual IOReturn newUserClient(task_t task, void *securityID, UInt32 type, OSDictionary *properties, IOUserClient **handler) APPLE_KEXT_OVERRIDE;
++	virtual IOReturn setProperties(OSObject *properties) APPLE_KEXT_OVERRIDE;
++};
++
++OSDefineMetaClassAndStructors(S8Bluetooth, IOService)
++
++IOReturn
++S8Bluetooth::newUserClient(task_t task, void *securityID, UInt32 type, OSDictionary *properties, IOUserClient **handler)
++{
++	char name[32];
++
++	proc_selfname(name, sizeof(name));
++	IOLog("S8BTNUB: %s asks for a user client, type 0x%x (not implemented yet)\n", name, (unsigned)type);
++	return kIOReturnUnsupported;
++}
++
++IOReturn
++S8Bluetooth::setProperties(OSObject *properties)
++{
++	char name[32];
++	OSDictionary *d = OSDynamicCast(OSDictionary, properties);
++
++	proc_selfname(name, sizeof(name));
++	IOLog("S8BTNUB: %s sets properties (%u keys, not implemented yet)\n", name, d ? d->getCount() : 0u);
++	return kIOReturnUnsupported;
++}
++
++extern "C" void s8bt_publish(void);
++
++extern "C" void
++s8bt_publish(void)
++{
++	static const char compatible[] = "bluetooth,n88";
++	S8Bluetooth *n = new S8Bluetooth;
++	OSData *c = OSData::withBytes(compatible, sizeof(compatible));
++
++	if (n == NULL || !n->init()) {
++		IOLog("S8BTNUB: could not create the entry\n");
++		return;
++	}
++	n->setName("bluetooth");
++	if (c) {
++		n->setProperty("compatible", c);
++		c->release();
++	}
++	if (!n->attach(IOService::getResourceService())) {
++		IOLog("S8BTNUB: attach failed\n");
++		return;
++	}
++	n->registerService();
++	IOLog("S8BTNUB: registry entry \"bluetooth\" published\n");
++}
