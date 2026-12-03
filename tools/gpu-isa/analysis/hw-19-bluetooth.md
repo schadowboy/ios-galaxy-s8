@@ -166,3 +166,7 @@ Verified so far: only that bt_probe.c compiles with the loader flags. Nothing ab
   stack frame and is wrong: frame 1 is the watchdog exit (FUN_100043430 "BT BlueTool Stuck", 30 s). BlueTool serves XPC requests (RunBuiltinScript
   boot/init/deepsleep, RunCommand). Order in the log: reads marconi-bt/bluetooth, "Device not open yet", then 5x waits on AppleOLYHAL, watchdog.
   0260 prints BlueTool's call chain at the "Device not open" message.
+- bt12 (0260): chain at "Device not open": XPC RunBuiltinScript (FUN_100041e28) -> script runner FUN_100015fa4 -> chip identification FUN_100040e98 (HCI
+  read, no device yet: harmless, gives "ALL") -> next FUN_1000401a8 asks MGCopyAnswer(WifiVendor). libMobileGestalt reads CFString "vendor-id" from a
+  service of class AppleOLYHAL and waits for it 5 times; BlueTool's 30 s watchdog fires first.
+- 0261: kernel publishes AppleOLYHAL with vendor-id "Semco" (BlueTool's names: Murata/V=m, USI/V=u, Mitsumi/V=i, Semco/V=s, TDK/V=t, Taiyo/V=y).

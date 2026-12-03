@@ -1,0 +1,66 @@
+--- a/iokit/Kernel/arm/S8Bluetooth.cpp
++++ b/iokit/Kernel/arm/S8Bluetooth.cpp
+@@ -42,6 +42,55 @@
+ 	return kIOReturnUnsupported;
+ }
+ 
++/*
++ * The Wi-Fi/Bluetooth combo chip's HAL node. Before it runs a boot script BlueTool asks MobileGestalt for "WifiVendor", which reads "vendor-id"
++ * from a service of class AppleOLYHAL (libMobileGestalt: "failed to fetch wifi vendor (no AppleOLYHAL node)") and waits for that class five times;
++ * BlueTool's 30 s watchdog ends it first (bt12). BlueTool knows the names "Semco", "Murata", "USI", "TDK", ...; the S8's patch RAM file the loader
++ * uses is Samsung's SEMCO one. Only this property exists: user clients are refused and logged.
++ */
++class AppleOLYHAL : public IOService
++{
++	OSDeclareDefaultStructors(AppleOLYHAL)
++
++public:
++	virtual IOReturn newUserClient(task_t task, void *securityID, UInt32 type, OSDictionary *properties, IOUserClient **handler) APPLE_KEXT_OVERRIDE;
++};
++
++OSDefineMetaClassAndStructors(AppleOLYHAL, IOService)
++
++IOReturn
++AppleOLYHAL::newUserClient(task_t task, void *securityID, UInt32 type, OSDictionary *properties, IOUserClient **handler)
++{
++	char name[32];
++
++	proc_selfname(name, sizeof(name));
++	IOLog("S8BTNUB: %s asks AppleOLYHAL for a user client, type 0x%x (not implemented)\n", name, (unsigned)type);
++	return kIOReturnUnsupported;
++}
++
++static void
++s8bt_publish_olyhal(void)
++{
++	AppleOLYHAL *h = new AppleOLYHAL;
++	OSString *v = OSString::withCString("Semco");
++
++	if (h == NULL || !h->init()) {
++		IOLog("S8BTNUB: could not create AppleOLYHAL\n");
++		return;
++	}
++	h->setName("AppleOLYHAL");
++	if (v) {
++		h->setProperty("vendor-id", v);
++		v->release();
++	}
++	if (!h->attach(IOService::getResourceService())) {
++		IOLog("S8BTNUB: AppleOLYHAL attach failed\n");
++		return;
++	}
++	h->registerService();
++	IOLog("S8BTNUB: AppleOLYHAL published (vendor-id Semco)\n");
++}
++
+ extern "C" void s8bt_publish(void);
+ 
+ extern "C" void
+@@ -89,6 +138,7 @@
+ 		IOLog("S8BTNUB: attach failed\n");
+ 		return;
+ 	}
++	s8bt_publish_olyhal();          /* first: the daemons start once they see "bluetooth" */
+ 	n->registerService();
+ 	IOLog("S8BTNUB: registry entry \"bluetooth\" published\n");
+ }
