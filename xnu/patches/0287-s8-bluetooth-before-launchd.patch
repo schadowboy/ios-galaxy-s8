@@ -1,0 +1,80 @@
+--- a/bsd/dev/a5xelte_touch.c
++++ b/bsd/dev/a5xelte_touch.c
+@@ -2225,14 +2225,13 @@
+ 	printf("S8BT: selftest close -> %d\n", s8bt_close(dev, FREAD | FWRITE, 0, NULL));
+ }
+ 
++static int s8bt_wanted;                  /* s8bt_start asked for the port; s8bt_before_launchd sets it up */
++
+ static void
+-s8bt_init_thread(void *arg, wait_result_t wr)
++s8bt_setup(void)
+ {
+ 	thread_t th;
+ 
+-	(void)arg;
+-	(void)wr;
+-	s8bt_wait_ms(6000);     /* devfs and the root file system are up well before this */
+ 	s8bt_uart = ml_io_map(S8BT_UART_PA, 0x100);
+ 	s8bt_tp = ttymalloc();
+ 	s8bt_major = cdevsw_add(-1, &s8bt_cdev);
+@@ -2260,6 +2259,30 @@
+ 	}
+ }
+ 
++static void
++s8bt_init_thread(void *arg, wait_result_t wr)
++{
++	(void)arg;
++	(void)wr;
++	s8bt_wait_ms(6000);     /* devfs and the root file system are up well before this */
++	s8bt_setup();
++}
++
++/*
++ * Patch 0287: the port and the "bluetooth" registry entry are set up here, from bsdinit_task right before launchd is loaded (sockets,
++ * Skywalk and devfs are up by then). With the old fixed 6 s delay the first bluetoothd of each boot started before the entry existed and
++ * exited with "No bluetooth on this device". Boot-arg s8btlate=1 keeps the delayed thread.
++ */
++void s8bt_before_launchd(void);
++void
++s8bt_before_launchd(void)
++{
++	if (s8bt_wanted) {
++		s8bt_wanted = 0;
++		s8bt_setup();
++	}
++}
++
+ /*
+  * ---- Patch 0218: Wi-Fi, kernel stage 1 (item #18): attach to the running BCM4361 and READ its state, boot-arg s8wifi=1 (default off) ----
+  *
+@@ -2373,7 +2396,10 @@
+ 	}
+ 	s8bt_log = arg >= 2;
+ 	s8bt_selftest = arg >= 3;
+-	if (kernel_thread_start(s8bt_init_thread, NULL, &th) == KERN_SUCCESS) {
++	int late = 0;
++	if (!PE_parse_boot_argn("s8btlate", &late, sizeof(late)) || late == 0) {
++		s8bt_wanted = 1;        /* patch 0287 */
++	} else if (kernel_thread_start(s8bt_init_thread, NULL, &th) == KERN_SUCCESS) {
+ 		thread_deallocate(th);
+ 	}
+ }
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -1103,6 +1103,14 @@
+ 
+ 	bsd_init_kprintf("bsd_do_post - done");
+ 
++#if defined(ARM64_BOARD_CONFIG_A5XELTE)
++	{
++		extern void s8bt_before_launchd(void);  /* bsd/dev/a5xelte_touch.c, patch 0287 */
++
++		s8bt_before_launchd();
++	}
++#endif
++
+ 	load_init_program(p);
+ 	lock_trace = 1;
+ }
