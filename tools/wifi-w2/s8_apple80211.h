@@ -311,7 +311,7 @@ s8a_ioctl(unsigned long cmd, void *arg)
 	    r->type == S8A_IOC_SET_PROPERTY) {
 		err = 0;
 	}
-	if (s8a_logged < 400) {
+	if (s8a_logged < 6000) {
 		uint8_t peek[16] = { 0 };
 		unsigned n = r->len < sizeof(peek) ? r->len : (unsigned)sizeof(peek);
 

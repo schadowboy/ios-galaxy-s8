@@ -1,0 +1,272 @@
+--- a/bsd/kern/sys_generic.c
++++ b/bsd/kern/sys_generic.c
+@@ -700,13 +700,66 @@
+ 	return writev_internal(p, fd, uio, flags, puguard, retval);
+ }
+ 
+-/* S8: what the Bluetooth daemons print before they give up (their stderr goes nowhere under launchd); boot-arg s8nctrace=2 */
++/*
++ * S8 (patch 0275): the programs named in boot-arg s8logenv=NAME,NAME get iOS's own log mirrored to their stderr (kern_exec.c adds
++ * OS_ACTIVITY_DT_MODE), and everything they write to stdout / stderr goes to the kernel log. Names longer than p_comm match on its length.
++ */
++int s8_log_listed(const char *name, size_t len);
++
++int
++s8_log_listed(const char *name, size_t len)
++{
++	static char list[160];
++	static int parsed;
++
++	if (!parsed) {
++		if (!PE_parse_boot_arg_str("s8logenv", list, sizeof(list))) {
++			list[0] = 0;
++		}
++		parsed = 1;
++	}
++	for (const char *p = list; *p != 0 && len != 0;) {
++		const char *e = p;
++		size_t n;
++
++		while (*e != 0 && *e != ',') {
++			e++;
++		}
++		n = (size_t)(e - p);
++		if ((n == len || (len >= 15 && n > len)) && strncmp(p, name, len) == 0) {
++			return 1;
++		}
++		p = *e != 0 ? e + 1 : e;
++	}
++	return 0;
++}
++
++#define S8_LOG_CHUNK    900
++static unsigned s8_log_lines;
++
+ static void
+-s8_trace_bt_stderr(struct proc *p, int fd, user_addr_t buf, user_size_t nbyte)
++s8_log_text(struct proc *p, int fd, char *text, size_t n)
++{
++	while (n != 0 && (text[n - 1] == '\n' || text[n - 1] == '\r' || text[n - 1] == '\0')) {
++		n--;
++	}
++	if (n == 0) {
++		return;
++	}
++	for (size_t i = 0; i < n; i++) {
++		if (text[i] == '\n' || text[i] == '\r' || text[i] == '\0') {
++			text[i] = ' ';
++		}
++	}
++	text[n] = '\0';
++	s8_log_lines++;
++	printf("S8ERR: %s[%d] fd %d: %s\n", p->p_comm, proc_getpid(p), fd, text);
++}
++
++static int
++s8_log_wanted(struct proc *p, int fd)
+ {
+-	static int mode = -1, lines;
+-	char text[201];
+-	size_t n = nbyte < sizeof(text) - 1 ? (size_t)nbyte : sizeof(text) - 1;
++	static int mode = -1;
+ 
+ 	if (mode < 0) {
+ 		int v = 0;
+@@ -714,21 +767,56 @@
+ 		(void)PE_parse_boot_argn("s8nctrace", &v, sizeof(v));
+ 		mode = v;
+ 	}
+-	if (mode != 2 || (fd != 1 && fd != 2) || n == 0 || lines >= 200 ||
+-	    (strncmp(p->p_comm, "blue", 4) != 0 && strncmp(p->p_comm, "Blue", 4) != 0)) {
++	if ((fd != 1 && fd != 2) || s8_log_lines >= 60000) {
++		return 0;
++	}
++	if (mode == 2 && (strncmp(p->p_comm, "blue", 4) == 0 || strncmp(p->p_comm, "Blue", 4) == 0)) {
++		return 1;
++	}
++	return s8_log_listed(p->p_comm, strlen(p->p_comm));
++}
++
++/* a gathered write (how iOS's logging library prints): the pieces joined into one line */
++static void
++s8_trace_stderr_v(struct proc *p, int fd, user_addr_t iovp, int iovcnt)
++{
++	char text[S8_LOG_CHUNK + 1];
++	size_t used = 0;
++
++	if (!s8_log_wanted(p, fd) || !IS_64BIT_PROCESS(p)) {
++		return;
++	}
++	for (int i = 0; i < iovcnt && i < 16 && used < S8_LOG_CHUNK; i++) {
++		struct user64_iovec v;
++		size_t n;
++
++		if (copyin(iovp + (user_addr_t)i * sizeof(v), &v, sizeof(v)) != 0) {
++			break;
++		}
++		n = v.iov_len < S8_LOG_CHUNK - used ? (size_t)v.iov_len : S8_LOG_CHUNK - used;
++		if (n != 0 && copyin((user_addr_t)v.iov_base, text + used, n) != 0) {
++			break;
++		}
++		used += n;
++	}
++	s8_log_text(p, fd, text, used);
++}
++
++/* S8: what the Bluetooth daemons print before they give up (their stderr goes nowhere under launchd); boot-arg s8nctrace=2 */
++static void
++s8_trace_bt_stderr(struct proc *p, int fd, user_addr_t buf, user_size_t nbyte)
++{
++	char text[S8_LOG_CHUNK + 1];
++	size_t n = nbyte < S8_LOG_CHUNK ? (size_t)nbyte : S8_LOG_CHUNK;
++
++	if (!s8_log_wanted(p, fd) || n == 0) {
+ 		return;
+ 	}
+ 	if (copyin(buf, text, n) != 0) {
+ 		return;
+ 	}
+ 	text[n] = '\0';
+-	for (size_t i = 0; i < n; i++) {
+-		if (text[i] == '\n' || text[i] == '\r') {
+-			text[i] = ' ';
+-		}
+-	}
+-	lines++;
+-	printf("S8ERR: %s fd %d: %s\n", p->p_comm, fd, text);
++	s8_log_text(p, fd, text, n);
+ 	/* BlueTool does not say which command found no device: the user call chain does (return addresses, ASLR slide included) */
+ 	static int stacks;
+ 
+@@ -845,6 +933,7 @@
+ int
+ writev_nocancel(struct proc *p, struct writev_nocancel_args *uap, user_ssize_t *retval)
+ {
++	s8_trace_stderr_v(p, uap->fd, uap->iovp, uap->iovcnt);
+ 	return writev_uio(p, uap->fd, uap->iovp, uap->iovcnt, 0, 0, NULL, retval);
+ }
+ 
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -5670,6 +5670,28 @@
+ 	}
+ 	return any;
+ }
++/*
++ * Patch 0275: the programs named in boot-arg s8logenv get iOS's logging library to print their log messages on stderr (the switch Xcode uses),
++ * where sys_generic.c copies them into the kernel log. Boot-arg s8logdebug=1 adds the info and debug levels.
++ */
++extern int s8_log_listed(const char *name, size_t len);
++
++static const char *
++exec_log_env(struct image_params *imgp, int i)
++{
++	int debug = 0;
++
++	if (imgp->ip_ndp == NULL || !s8_log_listed(imgp->ip_ndp->ni_cnd.cn_nameptr, (size_t)imgp->ip_ndp->ni_cnd.cn_namelen)) {
++		return NULL;
++	}
++	if (i == 0) {
++		return "OS_ACTIVITY_DT_MODE=YES";
++	}
++	if (i == 1 && PE_parse_boot_argn("s8logdebug", &debug, sizeof(debug)) && debug) {
++		return "OS_ACTIVITY_MODE=debug";
++	}
++	return NULL;
++}
+ #endif /* ARM64_BOARD_CONFIG_A5XELTE */
+ 
+ __attribute__((noinline))
+@@ -5855,6 +5877,23 @@
+ 		if (error) {
+ 			goto bad;
+ 		}
++		if (imgp->ip_argspace < new_ptr_size) {
++			error = E2BIG;
++			goto bad;
++		}
++		imgp->ip_argspace -= new_ptr_size;
++		imgp->ip_envc++;
++	}
++	for (int i = 0; i < 2; i++) {
++		const char *e = exec_log_env(imgp, i);
++
++		if (e == NULL) {
++			break;
++		}
++		error = exec_add_user_string(imgp, CAST_USER_ADDR_T(e), UIO_SYSSPACE, TRUE);
++		if (error) {
++			goto bad;
++		}
+ 		if (imgp->ip_argspace < new_ptr_size) {
+ 			error = E2BIG;
+ 			goto bad;
+--- a/bsd/kern/sweet_amfi.c
++++ b/bsd/kern/sweet_amfi.c
+@@ -429,6 +429,18 @@
+ 	}
+ 	if (!dyld_allow) {
+ 		flags = 0;
++	} else {
++		/*
++		 * Patch 0275: libsystem_trace reads OS_ACTIVITY_DT_MODE (iOS's log mirrored to stderr) only when this policy answer also allows
++		 * development variables (bit 8). Granted to the programs named in boot-arg s8logenv, for their logs.
++		 */
++		extern int s8_log_listed(const char *name, size_t len);
++		char name[32] = "";
++
++		proc_selfname(name, sizeof(name));
++		if (s8_log_listed(name, strlen(name))) {
++			flags |= 0x100ULL;
++		}
+ 	}
+ 	error = copyin(arg, &args, sizeof(args));
+ 	if (error == 0) {
+--- a/bsd/dev/a5xelte_touch.c
++++ b/bsd/dev/a5xelte_touch.c
+@@ -1438,7 +1438,15 @@
+ 	char text[20 * 3 + 1];
+ 	size_t shown = n < 20 ? n : 20, o = 0;
+ 
+-	if (!s8bt_log || s8kc_logged >= 400) {
++	static int full = -1;
++
++	if (full < 0) {
++		int v = 0;
++
++		(void)PE_parse_boot_argn("s8btfull", &v, sizeof(v));
++		full = v;
++	}
++	if (!s8bt_log || s8kc_logged >= (full ? 12000 : 400)) {
+ 		return;
+ 	}
+ 	s8kc_logged++;
+@@ -1449,6 +1457,17 @@
+ 	}
+ 	text[o] = 0;
+ 	printf("S8HCI: %s %zu bytes:%s\n", dir, n, text);
++	/* patch 0275, boot-arg s8btfull=1: the whole packet, 20 bytes a line */
++	for (size_t at = 20; full && at < n; at += 20) {
++		o = 0;
++		for (size_t i = at; i < n && i < at + 20; i++) {
++			text[o++] = ' ';
++			text[o++] = digit[p[i] >> 4];
++			text[o++] = digit[p[i] & 0xf];
++		}
++		text[o] = 0;
++		printf("S8HCI: .. %zu:%s\n", at, text);
++	}
+ }
+ 
+ static void
+--- a/iokit/IOKit/network/s8_apple80211.h
++++ b/iokit/IOKit/network/s8_apple80211.h
+@@ -311,7 +311,7 @@
+ 	    r->type == S8A_IOC_SET_PROPERTY) {
+ 		err = 0;
+ 	}
+-	if (s8a_logged < 400) {
++	if (s8a_logged < 6000) {
+ 		uint8_t peek[16] = { 0 };
+ 		unsigned n = r->len < sizeof(peek) ? r->len : (unsigned)sizeof(peek);
+ 
