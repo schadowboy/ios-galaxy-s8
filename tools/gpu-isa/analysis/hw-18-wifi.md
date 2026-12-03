@@ -164,3 +164,7 @@ attaching to the running dongle, ioctl channel only, logging the firmware versio
 - full1 (0276 + wifid's own log): en0 up with an address, wifid creates its WiFiDevice. Failures it names: APPLE80211_IOC_HW_SUPPORTED_CHANNELS
   (254) err -3903, which stops auto-join ("FAILED to get supported channels"); CHANNELS_INFO (207) err -3903; SystemConfiguration reports en0
   as type Ethernet, not IEEE80211. 0277 answers 254 (same layout as 4, read from _Apple80211GetWithIOCTL) and COUNTRY_CODE (51).
+- full2 (0277 + 0278): VERIFIED IN THE LOG inside iOS. wifid: "FOUND network service with matching BSD name en0 and interface type IEEE80211",
+  link session started on the joined network, IPv4 callback on en0, no supported-channel errors; scan results delivered to wifid clients
+  including 'Preferences' (Apple's Settings app). The join itself is still the kernel's (credentials from boot args). Still refused:
+  CHANNELS_INFO 207, set COUNTRY_CODE 51, 96, 97, 106, 115, 423. Not done: ASSOCIATE from iOS, reliability.

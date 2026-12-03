@@ -218,3 +218,6 @@ Verified so far: only that bt_probe.c compiles with the loader flags. Nothing ab
   (steps 69 and 82). Advertising reports stop completely (also with a longer second look) and return after an HCI_Reset. The other 85 commands
   leave reception intact. Fix (0277): the kernel answers fce9 05 00 itself with the chip's reply (04 0e 06 01 e9 fc 00 05 00). Not yet verified
   inside iOS.
+- full2 (kernel 1693908 with 0277, iOS boot with full logs): VERIFIED IN THE LOG inside iOS. The filter command was held back 3 times; advertising
+  reports reach bluetoothd during its own scans ("Scanning stopped successfully. 7 Advertising Events, 0 dropped pkts"), it looks up 12 distinct
+  device addresses, no panic. Not yet seen: the Settings Bluetooth page, classic inquiry, pairing, connecting.
