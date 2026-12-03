@@ -1,0 +1,148 @@
+--- a/bsd/dev/a5xelte_touch.c
++++ b/bsd/dev/a5xelte_touch.c
+@@ -897,17 +897,64 @@
+ 	}
+ }
+ 
++/* Patch 0266: single transfers on this bus fail now and then (a battery sample was lost in bt16 / bt17), so a register read is tried three times. */
++static bool
++s8bat_read(unsigned addr, uint8_t reg, uint8_t *r, unsigned n)
++{
++	static unsigned retried, lost;
++
++	for (unsigned attempt = 0; attempt < 3; attempt++) {
++		if (s8i2c_xfer(s8bat_i2c, addr, &reg, 1, r, n)) {
++			if (attempt != 0 && retried < 8) {
++				retried++;
++				printf("S8BAT: chip %#x register %#x read on attempt %u\n", addr, reg, attempt + 1);
++			}
++			return true;
++		}
++		delay(2000);
++	}
++	if (lost < 8) {
++		lost++;
++		printf("S8BAT: chip %#x register %#x unreadable\n", addr, reg);
++	}
++	return false;
++}
++
+ static bool
+ s8bat_read16(unsigned addr, uint8_t reg, uint16_t *value)
+ {
+ 	uint8_t b[2];
+-	if (!s8i2c_xfer(s8bat_i2c, addr, &reg, 1, b, 2)) {
++	if (!s8bat_read(addr, reg, b, 2)) {
+ 		return false;
+ 	}
+ 	*value = (uint16_t)(b[0] | (b[1] << 8));
+ 	return true;
+ }
+ 
++/* Patch 0266: the charger's settings as the Samsung boot chain left them, read once (INT_OK, DETAILS 0-2, CNFG 0-12 at 0xb2..0xc3; the
++ * interrupt latch 0xb0 is left alone). Nothing is written. */
++static void
++s8bat_show_charger(void)
++{
++	static int shown;
++	uint8_t v[0xc3 - 0xb2 + 1];
++
++	if (shown) {
++		return;
++	}
++	for (unsigned i = 0; i < sizeof(v); i++) {
++		if (!s8bat_read(S8BAT_CHG, (uint8_t)(0xb2 + i), &v[i], 1)) {
++			return;
++		}
++	}
++	shown = 1;
++	printf("S8CHG: registers 0xb2..0xc3:");
++	for (unsigned i = 0; i < sizeof(v); i++) {
++		printf(" %02x", v[i]);
++	}
++	printf("\n");
++}
++
+ /*
+  * SweetBattery (patch 0124) calls this every 30 s. 0 = valid sample.
+  * MAX77865 fuel gauge: SOCREP 0x06 in 1/256 %, VCELL 0x09 in 78.125 uV,
+@@ -926,7 +973,7 @@
+     int *external, int *charging, int *full)
+ {
+ 	uint16_t soc, vcell, cur;
+-	uint8_t reg, ok = 0, dtls = 0;
++	uint8_t ok = 0, dtls = 0;
+ 	if (!s8bat_i2c) {
+ 		s8bat_i2c = ml_io_map(S8BAT_HSI2C_PA, 0x1000);
+ 		if (!s8bat_i2c) {
+@@ -938,10 +985,10 @@
+ 	    !s8bat_read16(S8BAT_FG, 0x0a, &cur)) {
+ 		return -1;
+ 	}
+-	reg = 0xb2;
+-	(void)s8i2c_xfer(s8bat_i2c, S8BAT_CHG, &reg, 1, &ok, 1);
+-	reg = 0xb4;
+-	(void)s8i2c_xfer(s8bat_i2c, S8BAT_CHG, &reg, 1, &dtls, 1);
++	if (!s8bat_read(S8BAT_CHG, 0xb2, &ok, 1) || !s8bat_read(S8BAT_CHG, 0xb4, &dtls, 1)) {
++		return -1;
++	}
++	s8bat_show_charger();
+ 	unsigned pct = (unsigned)(soc >> 8) + ((soc & 0xffu) >= 128 ? 1 : 0);
+ 	*percent = pct > 100 ? 100 : pct;
+ 	*mv = (unsigned)((uint32_t)vcell * 78125u / 1000000u);
+--- a/iokit/Kernel/arm/SweetBattery.cpp
++++ b/iokit/Kernel/arm/SweetBattery.cpp
+@@ -21,6 +21,9 @@
+ static int s8x_temp = 2500, s8x_tte = -1;
+ static unsigned s8x_cycles, s8x_full = 3000u, s8x_design = 3000u;
+ static bool s8x_temp_real;
++/* Patch 0266: failed samples in a row; a good sample was published once. */
++static unsigned s8x_fails;
++static bool s8x_had_sample;
+ static inline int sweet_spmi_init(void) { return -1; }
+ static inline int sweet_spmi_read(unsigned, unsigned, uint8_t *) { return -1; }
+ #define SWEET_BAT_MAH 3000u
+@@ -248,9 +251,18 @@
+ 			s8x_temp = s8x_temp_real ? t : 2500;
+ 			s8x_tte = (tte > 0 && tte < 3000) ? tte : -1;
+ 		}
++		s8x_fails = 0;
++		s8x_had_sample = true;
+ 		publish(full ? 100 : pct, s8mv, s8ma, ext != 0, ext != 0, chg != 0, full != 0, true, true);
+ 	} else {
+-		publish(100, 4200, 0, true, true, false, true, false, false);
++		/* Patch 0266: one bad read must not turn the battery into the made-up "100%, full": keep the last real values for a while. */
++		s8x_fails++;
++		if (fReal) {
++			IOLog("SWEET BATTERY: sample failed (%u in a row)\n", s8x_fails);
++		}
++		if (!s8x_had_sample || s8x_fails > 10) {
++			publish(100, 4200, 0, true, true, false, true, false, false);
++		}
+ 	}
+ #else
+ 	uint8_t type, present, usb, path, charger, error, temperature;
+@@ -300,7 +312,11 @@
+ 	SweetBattery *self = OSDynamicCast(SweetBattery, owner);
+ 	if (self && self->fRunning) {
+ 		self->poll();
++#if defined(ARM64_BOARD_CONFIG_A5XELTE)
++		sender->setTimeoutMS(s8x_fails != 0 && s8x_fails <= 10 ? 3000 : 30000);
++#else
+ 		sender->setTimeoutMS(30000);
++#endif
+ 	}
+ }
+ 
+@@ -329,7 +345,11 @@
+ 		if (fLoop && fTimer && fLoop->addEventSource(fTimer) == kIOReturnSuccess) {
+ 			fTimerAdded = true;
+ 			fRunning = true;
++#if defined(ARM64_BOARD_CONFIG_A5XELTE)
++			fTimer->setTimeoutMS(s8x_fails != 0 ? 3000 : 30000);
++#else
+ 			fTimer->setTimeoutMS(30000);
++#endif
+ 		} else {
+ 			fReal = false;
+ 			poll();
