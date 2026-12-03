@@ -31,6 +31,8 @@ struct s8wl_link {
 	int rssi;                       /* dBm */
 	int noise;                      /* dBm */
 	int rate_mbps;
+	uint8_t ssid_len;
+	uint8_t ssid[32];
 };
 
 #ifdef __cplusplus
@@ -41,8 +43,16 @@ void s8wl_link_get(struct s8wl_link *out);
 void s8wl_scan_request(void);                           /* done is reported by s8net_event(10) */
 unsigned s8wl_scan_count(void);
 int s8wl_scan_get(unsigned i, struct s8wl_bss *out);    /* 0 = filled */
+/*
+ * Patch 0279: joining on iOS's request. key_len 0 = open network; cipher 6 = the 32-byte pairwise master key (what IO80211.framework sends for
+ * WPA2 PSK), any other cipher with 8..63 bytes = the passphrase. 0 = queued, the data thread does the rest.
+ */
+int s8wl_join(const uint8_t *ssid, unsigned ssid_len, const uint8_t *key, unsigned key_len, unsigned cipher);
+unsigned s8wl_join_result(void);                        /* 0 not ready, 1 joined, 2 failed */
+void s8wl_leave(void);
 /* S8WiFiNet.cpp */
 void s8net_event(unsigned int code);                    /* an APPLE80211_M_ event for en0 */
+void s8net_relink(void);                                /* link down and up again: the system starts its address configuration anew */
 #ifdef __cplusplus
 }
 #endif

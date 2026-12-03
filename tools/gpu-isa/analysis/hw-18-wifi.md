@@ -168,3 +168,8 @@ attaching to the running dongle, ioctl channel only, logging the firmware versio
   link session started on the joined network, IPv4 callback on en0, no supported-channel errors; scan results delivered to wifid clients
   including 'Preferences' (Apple's Settings app). The join itself is still the kernel's (credentials from boot args). Still refused:
   CHANNELS_INFO 207, set COUNTRY_CODE 51, 96, 97, 106, 115, 423. Not done: ASSOCIATE from iOS, reliability.
+- nc1 (no credentials on the boot line): en0 comes up, the firmware scans (10 networks), Bluetooth still receives. wifid asked for no scan
+  without Settings open.
+- 0279: join on iOS's request. ASSOCIATE (592 bytes; key block @56, cipher 6 = PMK), ASSOCIATE_RESULT (value in the request: 0 wait, 1 ok),
+  DISASSOCIATE, set COUNTRY_CODE; the SSID reported comes from the firmware. Test path: boot-arg s8wljoin=1 joins 40 s after boot through the same
+  code with the boot line's credentials. Not yet run on the phone; iOS's own ASSOCIATE needs a tap in Settings.

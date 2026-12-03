@@ -1,0 +1,442 @@
+--- a/bsd/dev/s8_wifi.c
++++ b/bsd/dev/s8_wifi.c
+@@ -11,6 +11,7 @@
+ #include <sys/param.h>
+ #include <sys/systm.h>
+ #include <stdint.h>
++#include <pexpert/pexpert.h>
+ 
+ extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+ extern int s8wifi_run(int mode);
+@@ -3031,10 +3032,15 @@
+ 	pl = w4_arg(cmdline, "wifipsk=", psk, sizeof(psk));
+ 	kv("W4: ssid length", sl);
+ 	kv("W4: passphrase length (value never printed)", pl);
+-	if (!sl || pl < 8 || pl > 63) {
+-		out("W4: ABORT: need wifissid=<1..32 chars> and wifipsk=<8..63 chars> on the boot line\n");
+-		w2_fl();
+-		return;
++	/* Patch 0279: without credentials everything up to the join is still set up, for a join requested by iOS later */
++	{
++		int defer = 0;		/* test: boot-arg s8wljoin=1 leaves the join to the runtime path (s8en_join_service) */
++
++		(void)PE_parse_boot_argn("s8wljoin", &defer, sizeof(defer));
++		if (!sl || pl < 8 || pl > 63 || defer) {
++			sl = 0;
++			out("W4: no join at boot (no credentials on the boot line, or s8wljoin): it is left to the request interface\n");
++		}
+ 	}
+ 
+ 	/* all event bits on (escan worked with the default mask; join events may be masked) */
+@@ -3056,7 +3062,9 @@
+ 	/* (gl103: sup_wpa and WLC_SET_WSEC_PMK stay refused in any order: no usable in-dongle supplicant, so they are not tried any more) */
+ 
+ 	/* W6: the PMK on the host (PBKDF2, 4096 rounds) and our MAC; the passphrase buffer is wiped right after */
+-	wpa_pbkdf2_sha1((const uint8_t *)psk, pl, (const uint8_t *)ssid, sl, 4096, w6_sup.pmk, 32);
++	if (sl != 0) {
++		wpa_pbkdf2_sha1((const uint8_t *)psk, pl, (const uint8_t *)ssid, sl, 4096, w6_sup.pmk, 32);
++	}
+ 	for (i = 0; i < sizeof(psk); i++)
+ 		psk[i] = 0;
+ 	{
+@@ -3098,6 +3106,10 @@
+ 		rc = w3_setvar("wpaie", w6_rsn, sizeof(w6_rsn), &rs);
+ 		w3_status("SET wpaie (RSN IE: CCMP, PSK)", rc, &rs);
+ 	}
++	if (sl == 0) {
++		w2_fl();
++		return;
++	}
+ 	for (i = 0; i < sizeof(ss); i++)
+ 		ss[i] = 0;
+ 	ss[0] = (uint8_t)sl;			/* wlc_ssid_t: u32 SSID_len, u8 SSID[32] */
+@@ -3611,6 +3623,17 @@
+ 		l.rssi = s8en_wlc_int(127u /* WLC_GET_RSSI */, -60);
+ 		l.noise = s8en_wlc_int(135u /* WLC_GET_PHY_NOISE */, -92);
+ 		l.rate_mbps = s8en_wlc_int(12u /* WLC_GET_RATE, 500 kbit/s */, 0) / 2;
++		{
++			static const uint8_t z36[36];
++			uintptr_t s = s8en_wlc(25u /* WLC_GET_SSID: u32 length, 32 bytes */, z36, 36, 36, 36, NULL);
++
++			if (s != 0) {
++				l.ssid_len = (uint8_t)(w3_u32(s) > 32 ? 32 : w3_u32(s));
++				for (i = 0; i < l.ssid_len; i++) {
++					l.ssid[i] = w3_b(s + 4 + i);
++				}
++			}
++		}
+ 	}
+ 	lck_mtx_lock(s8en_info_lock);
+ 	s8en_link = l;
+@@ -3680,6 +3703,190 @@
+ 	printf("S8WIFI: scan finished, %u networks (%u reported)\n", got, count);
+ }
+ 
++/*
++ * Patch 0279: join and leave on request (iOS's ASSOCIATE / DISASSOCIATE). The request side leaves the network name and the pairwise master key
++ * here; the data thread, which owns the rings, configures the firmware, and the ordinary loop then carries the WPA2 handshake (w4_on_event,
++ * w6_service). Names are logged by length only, keys never.
++ */
++static struct {
++	int cmd;                        /* 1 join, 2 leave */
++	int wpa;
++	uint8_t ssid_len;
++	uint8_t ssid[32];
++	uint8_t pmk[32];
++} s8en_req;
++static volatile unsigned s8en_result;
++
++int
++s8wl_join(const uint8_t *ssid, unsigned ssid_len, const uint8_t *key, unsigned key_len, unsigned cipher)
++{
++	uint8_t pmk[32];
++
++	bzero(pmk, sizeof(pmk));
++	if (s8en_info_lock == NULL || ssid_len == 0 || ssid_len > 32) {
++		return -1;
++	}
++	if (key_len != 0) {
++		if (cipher == 6 /* PMK */ && key_len == 32) {
++			memcpy(pmk, key, 32);
++		} else if (key_len >= 8 && key_len <= 63) {
++			wpa_pbkdf2_sha1(key, key_len, ssid, ssid_len, 4096, pmk, 32);
++		} else {
++			return -2;
++		}
++	}
++	lck_mtx_lock(s8en_info_lock);
++	s8en_req.cmd = 1;
++	s8en_req.wpa = key_len != 0;
++	s8en_req.ssid_len = (uint8_t)ssid_len;
++	memcpy(s8en_req.ssid, ssid, ssid_len);
++	memcpy(s8en_req.pmk, pmk, 32);
++	s8en_result = 0;
++	lck_mtx_unlock(s8en_info_lock);
++	bzero(pmk, sizeof(pmk));
++	return 0;
++}
++
++unsigned
++s8wl_join_result(void)
++{
++	return s8en_result;
++}
++
++void
++s8wl_leave(void)
++{
++	if (s8en_info_lock != NULL) {
++		lck_mtx_lock(s8en_info_lock);
++		s8en_req.cmd = 2;
++		lck_mtx_unlock(s8en_info_lock);
++	}
++}
++
++static int
++s8en_set32(uint32_t cmd, uint32_t v)
++{
++	uint8_t a[4] = { (uint8_t)v, (uint8_t)(v >> 8), (uint8_t)(v >> 16), (uint8_t)(v >> 24) };
++
++	return s8en_wlc(cmd, a, 4, 4, 4, NULL) != 0;
++}
++
++static void
++s8en_link_events(void)
++{
++	s8net_event(3);                 /* APPLE80211_M_BSSID_CHANGED */
++	s8net_event(2);                 /* APPLE80211_M_SSID_CHANGED */
++	s8net_event(4);                 /* APPLE80211_M_LINK_CHANGED */
++}
++
++/* called once per round of the data path loop (s8en_lock not held) */
++static void
++s8en_join_service(uint64_t ms)
++{
++	static int joining, wpa;
++	static uint64_t deadline, poll_at;
++	static const uint8_t z[8];
++	uint8_t ss[36];
++	int cmd, ok, set;
++
++	if (s8en_req.cmd != 0) {
++		lck_mtx_lock(s8en_info_lock);
++		cmd = s8en_req.cmd;
++		s8en_req.cmd = 0;
++		bzero(ss, sizeof(ss));
++		ss[0] = s8en_req.ssid_len;
++		memcpy(ss + 4, s8en_req.ssid, s8en_req.ssid_len);
++		wpa = s8en_req.wpa;
++		lck_mtx_unlock(s8en_info_lock);
++
++		lck_mtx_lock(s8en_lock);
++		if (s8en_link.valid) {
++			(void)s8en_wlc(52u /* WLC_DISASSOC */, z, 0, 0, 0, NULL);
++		}
++		w6_state = 0;
++		w6_pend1 = w6_pend3 = 0;
++		joining = 0;
++		if (cmd == 1) {
++			bzero(&w6_sup, sizeof(w6_sup));
++			memcpy(w6_sup.spa, w6_mac, 6);
++			lck_mtx_lock(s8en_info_lock);
++			memcpy(w6_sup.pmk, s8en_req.pmk, 32);
++			bzero(s8en_req.pmk, sizeof(s8en_req.pmk));
++			lck_mtx_unlock(s8en_info_lock);
++			set = s8en_set32(WLC_SET_INFRA, 1);
++			set += s8en_set32(WLC_SET_WPA_AUTH, wpa ? W4_WPA2_AUTH_PSK : 0);
++			set += s8en_set32(WLC_SET_AUTH, 0);
++			set += s8en_set32(WLC_SET_WSEC, wpa ? W4_AES_ENABLED : 0);
++			set += s8en_wlc(WLC_SET_SSID, ss, sizeof(ss), sizeof(ss), sizeof(ss), NULL) != 0;
++			printf("S8WIFI: join requested (name of %u bytes, %s): %d of 5 firmware settings accepted\n", ss[0], wpa ? "WPA2" : "open", set);
++			joining = 1;
++			deadline = ms + 12000;
++			poll_at = ms + 300;
++		}
++		lck_mtx_unlock(s8en_lock);
++		if (cmd == 2) {
++			printf("S8WIFI: left the network on request\n");
++			lck_mtx_lock(s8en_lock);
++			s8en_link_poll();
++			lck_mtx_unlock(s8en_lock);
++			s8en_link_events();
++		}
++	}
++	if (!joining || ms < poll_at) {
++		return;
++	}
++	poll_at = ms + 250;
++	if (wpa) {
++		ok = w6_state == 2;
++	} else {
++		lck_mtx_lock(s8en_lock);
++		ok = s8en_wlc(23u /* WLC_GET_BSSID */, z, 8, 8, 8, NULL) != 0;
++		lck_mtx_unlock(s8en_lock);
++	}
++	if (ok) {
++		joining = 0;
++		lck_mtx_lock(s8en_lock);
++		s8en_link_poll();
++		lck_mtx_unlock(s8en_lock);
++		s8en_result = 1;
++		printf("S8WIFI: joined on request (link %s)\n", s8en_link.valid ? "up" : "not reported");
++		s8net_event(9);         /* APPLE80211_M_ASSOC_DONE */
++		s8en_link_events();
++		s8net_relink();
++	} else if (ms >= deadline) {
++		joining = 0;
++		lck_mtx_lock(s8en_lock);
++		(void)s8en_wlc(52u /* WLC_DISASSOC */, z, 0, 0, 0, NULL);
++		s8en_link_poll();
++		lck_mtx_unlock(s8en_lock);
++		s8en_result = 2;
++		printf("S8WIFI: join failed (handshake state %d, deauth events %u)\n", w6_state, w4_down);
++		s8net_event(9);
++	}
++}
++
++/* boot-arg s8wljoin=1: after 40 s, join with the boot line's credentials through the same path iOS's request takes */
++static void
++s8en_join_test(uint64_t ms)
++{
++	static int done;
++	char ssid[33], psk[64];
++	uint32_t sl, pl;
++	int on = 0;
++
++	if (done || ms < 40000) {
++		return;
++	}
++	done = 1;
++	if (!PE_parse_boot_argn("s8wljoin", &on, sizeof(on)) || !on) {
++		return;
++	}
++	sl = w4_arg(PE_boot_args(), "wifissid=", ssid, sizeof(ssid));
++	pl = w4_arg(PE_boot_args(), "wifipsk=", psk, sizeof(psk));
++	printf("S8WIFI: join test through the request path: %d\n", s8wl_join((const uint8_t *)ssid, sl, (const uint8_t *)psk, pl, 0));
++	bzero(psk, sizeof(psk));
++}
++
+ /* called once per round of the data path loop (s8en_lock not held) */
+ static void
+ s8en_info_service(uint64_t ms)
+@@ -3827,6 +4034,8 @@
+ 		}
+ 		s8en_ping_poll();
+ 		if (io) {
++			s8en_join_test(w2_ms_since(t_start));
++			s8en_join_service(w2_ms_since(t_start));
+ 			s8en_info_service(w2_ms_since(t_start));
+ 		}
+ 		if (w2_ms_since(t_start) > t_last + 10000u) {
+--- a/iokit/IOKit/network/s8_apple80211.h
++++ b/iokit/IOKit/network/s8_apple80211.h
+@@ -27,7 +27,7 @@
+ 	S8A_IOC_SSID = 1, S8A_IOC_AUTH_TYPE = 2, S8A_IOC_CIPHER_KEY = 3, S8A_IOC_CHANNEL = 4, S8A_IOC_POWERSAVE = 5, S8A_IOC_PROTMODE = 6,
+ 	S8A_IOC_RATE = 8, S8A_IOC_BSSID = 9, S8A_IOC_SCAN_REQ = 10, S8A_IOC_SCAN_RESULT = 11, S8A_IOC_CARD_CAPABILITIES = 12, S8A_IOC_STATE = 13,
+ 	S8A_IOC_PHY_MODE = 14, S8A_IOC_OP_MODE = 15, S8A_IOC_RSSI = 16, S8A_IOC_NOISE = 17, S8A_IOC_INT_MIT = 18, S8A_IOC_POWER = 19,
+-	S8A_IOC_ASSOCIATE = 20, S8A_IOC_HOST_AP_MODE = 25, S8A_IOC_SUPPORTED_CHANNELS = 27, S8A_IOC_DRIVER_VERSION = 43,
++	S8A_IOC_ASSOCIATE = 20, S8A_IOC_ASSOCIATE_RESULT = 21, S8A_IOC_DISASSOCIATE = 22, S8A_IOC_HOST_AP_MODE = 25, S8A_IOC_SUPPORTED_CHANNELS = 27, S8A_IOC_DRIVER_VERSION = 43,
+ 	S8A_IOC_HARDWARE_VERSION = 44, S8A_IOC_COUNTRY_CODE = 51, S8A_IOC_HW_SUPPORTED_CHANNELS = 254, S8A_IOC_MCS = 57, S8A_IOC_CURRENT_NETWORK = 103, S8A_IOC_DISPLAY_STATE = 365, S8A_IOC_SET_PROPERTY = 383,
+ };
+ 
+@@ -87,7 +87,6 @@
+ {
+ 	static const uint8_t rsn[] = { 0x30, 0x14, 1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 2, 0, 0 };
+ 	struct s8wl_link l;
+-	char raw[100];
+ 
+ 	s8wl_link_get(&l);
+ 	if (!l.valid) {
+@@ -106,40 +105,51 @@
+ 	b->noise = (int16_t)l.noise;
+ 	b->beacon = 100;
+ 	b->cap = 0x0411;
+-	if (PE_parse_boot_arg_str("wifissid", raw, sizeof(raw))) {
+-		for (const char *p = raw; *p != 0 && b->ssid_len < 32; p++) {
+-			if (p[0] == '%' && p[1] == '2' && p[2] == '0') {
+-				b->ssid[b->ssid_len++] = ' ';
+-				p += 2;
+-			} else {
+-				b->ssid[b->ssid_len++] = (uint8_t)*p;
+-			}
+-		}
+-	}
++	b->ssid_len = l.ssid_len;
++	memcpy(b->ssid, l.ssid, l.ssid_len);
+ 	b->ie_len = sizeof(rsn);
+ 	memcpy(b->ie, rsn, sizeof(rsn));
+ 	return 0;
+ }
+ 
+-/* The network name the kernel joined (boot-arg wifissid, %20 for a space). Returns its length. */
+-static unsigned
+-s8a_ssid(uint8_t *out)
++/*
++ * Patch 0279: APPLE80211_IOC_ASSOCIATE. Layout of iOS 16.7's 592-byte request, read from _performAssociation: infrastructure mode u16 @4, auth
++ * types u16 @6 and @8, network name length u32 @12 and name @16; the key block @56: length u32 @60, cipher u32 @64 (6 = the 32-byte pairwise
++ * master key, 10 = passphrase), key bytes @72. The framework then polls ASSOCIATE_RESULT for the outcome.
++ */
++#define S8A_ASSOC_LEN 592
++static int
++s8a_associate(const struct s8a_req *r)
+ {
+-	char raw[100];
+-	unsigned n = 0;
+-
+-	if (!PE_parse_boot_arg_str("wifissid", raw, sizeof(raw))) {
+-		return 0;
+-	}
+-	for (const char *p = raw; *p != 0 && n < 32; p++) {
+-		if (p[0] == '%' && p[1] == '2' && p[2] == '0') {
+-			out[n++] = ' ';
+-			p += 2;
+-		} else {
+-			out[n++] = (uint8_t)*p;
++	uint8_t *d;
++	uint32_t sl, kl, cipher;
++	int err = EINVAL;
++
++	if (r->data == 0 || r->len < 136 || r->len > 4096) {
++		return EINVAL;
++	}
++	d = (uint8_t *)IOMalloc(S8A_ASSOC_LEN);
++	if (d == NULL) {
++		return ENOMEM;
++	}
++	bzero(d, S8A_ASSOC_LEN);
++	if (copyin((user_addr_t)r->data, d, r->len < S8A_ASSOC_LEN ? r->len : S8A_ASSOC_LEN) == 0) {
++		memcpy(&sl, d + 12, 4);
++		memcpy(&kl, d + 60, 4);
++		memcpy(&cipher, d + 64, 4);
++		printf("S8A80211: join request: len %u, mode %u, auth %u/%u, name length %u, key length %u, cipher %u\n", r->len, d[4] | (d[5] << 8),
++		    d[6] | (d[7] << 8), d[8] | (d[9] << 8), sl, kl, cipher);
++		if (cipher != 0 && cipher != 6 && (kl < 8 || kl > 63)) {
++			for (kl = 0; kl < 63 && d[72 + kl] != 0; kl++) {
++			}
++		}
++		if (sl >= 1 && sl <= 32) {
++			err = s8wl_join(d + 16, sl, d + 72, cipher == 0 ? 0 : (kl > 63 ? 0 : kl), cipher) == 0 ? 0 : EINVAL;
+ 		}
+ 	}
+-	return n;
++	bzero(d, S8A_ASSOC_LEN);
++	IOFree(d, S8A_ASSOC_LEN);
++	return err;
+ }
+ 
+ /* Fill the reply for a get request into buf (size S8A_BUF). Returns the reply length, 0 if this request is not answered. */
+@@ -156,9 +166,13 @@
+ 		struct s8wl_link l;
+ 
+ 		s8wl_link_get(&l);
+-		w[1] = l.valid ? s8a_ssid(buf + 8) : 0;
++		w[1] = l.valid ? l.ssid_len : 0;
++		memcpy(buf + 8, l.ssid, w[1]);
+ 		return 8 + 32;
+ 	}
++	case S8A_IOC_ASSOCIATE_RESULT:          /* no buffer: the value is the result (0 not ready, 1 joined, else failed) */
++		w[1] = s8wl_join_result();
++		return 8;
+ 	case S8A_IOC_CARD_CAPABILITIES:         /* version, capability bit map */
+ 		buf[4] = 0xeb;                  /* WEP, TKIP, AES-CCM, power management, ... (the map itlwm gives Apple's daemons) */
+ 		buf[5] = 0x7e;
+@@ -325,8 +339,13 @@
+ 		s8a_scan_next = 0;
+ 		s8wl_scan_request();
+ 		err = 0;
++	} else if (r->type == S8A_IOC_ASSOCIATE) {
++		err = s8a_associate(r);
++	} else if (r->type == S8A_IOC_DISASSOCIATE) {
++		s8wl_leave();
++		err = 0;
+ 	} else if (r->type == S8A_IOC_POWER || r->type == S8A_IOC_HOST_AP_MODE || r->type == S8A_IOC_DISPLAY_STATE ||
+-	    r->type == S8A_IOC_SET_PROPERTY) {
++	    r->type == S8A_IOC_SET_PROPERTY || r->type == S8A_IOC_COUNTRY_CODE) {
+ 		err = 0;
+ 	}
+ 	if (s8a_logged < 6000) {
+--- a/iokit/IOKit/network/S8WiFiNet.cpp
++++ b/iokit/IOKit/network/S8WiFiNet.cpp
+@@ -286,6 +286,14 @@
+ }
+ 
+ void
++s8net_relink(void)
++{
++	if (gS8Net != NULL && gS8Net->netif != NULL) {
++		gS8Net->relink();
++	}
++}
++
++void
+ s8net_status(void)
+ {
+ 	OSObject *o;
+--- a/iokit/IOKit/network/s8_wifi_info.h
++++ b/iokit/IOKit/network/s8_wifi_info.h
+@@ -31,6 +31,8 @@
+ 	int rssi;                       /* dBm */
+ 	int noise;                      /* dBm */
+ 	int rate_mbps;
++	uint8_t ssid_len;
++	uint8_t ssid[32];
+ };
+ 
+ #ifdef __cplusplus
+@@ -41,8 +43,16 @@
+ void s8wl_scan_request(void);                           /* done is reported by s8net_event(10) */
+ unsigned s8wl_scan_count(void);
+ int s8wl_scan_get(unsigned i, struct s8wl_bss *out);    /* 0 = filled */
++/*
++ * Patch 0279: joining on iOS's request. key_len 0 = open network; cipher 6 = the 32-byte pairwise master key (what IO80211.framework sends for
++ * WPA2 PSK), any other cipher with 8..63 bytes = the passphrase. 0 = queued, the data thread does the rest.
++ */
++int s8wl_join(const uint8_t *ssid, unsigned ssid_len, const uint8_t *key, unsigned key_len, unsigned cipher);
++unsigned s8wl_join_result(void);                        /* 0 not ready, 1 joined, 2 failed */
++void s8wl_leave(void);
+ /* S8WiFiNet.cpp */
+ void s8net_event(unsigned int code);                    /* an APPLE80211_M_ event for en0 */
++void s8net_relink(void);                                /* link down and up again: the system starts its address configuration anew */
+ #ifdef __cplusplus
+ }
+ #endif

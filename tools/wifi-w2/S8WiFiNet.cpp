@@ -286,6 +286,14 @@ s8net_input(const unsigned char *frame, unsigned int len)
 }
 
 void
+s8net_relink(void)
+{
+	if (gS8Net != NULL && gS8Net->netif != NULL) {
+		gS8Net->relink();
+	}
+}
+
+void
 s8net_status(void)
 {
 	OSObject *o;
