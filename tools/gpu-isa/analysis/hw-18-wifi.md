@@ -181,3 +181,9 @@ attaching to the running dongle, ioctl channel only, logging the firmware versio
 - join2 (0280): after the join on request, DHCP runs fully: offers arrive for the main LAN's range, and every request for the offered address is
   answered with a refusal. Boots with the join at startup got a lease in a different (guest) range. The network name is broadcast by two access
   points. 0281 logs which one we join and which station sends each DHCP answer.
+- join3 (0281): the join on request lands on the same, stronger access point as the successful boots, so the two-access-point idea is WRONG.
+  Every DHCP answer comes from the guest router, and its server identifier is the guest address (earlier line "offers arrive for the main LAN's
+  range": the offered address is main-range, the server itself is the guest one). The router offers our MAC an address from the main range and
+  then refuses the request for it; other clients are offered guest addresses. Boots that joined at startup sent one single request for the
+  stored guest lease and were accepted, without a discover. In the join tests that first request is sent before the link is up and is lost, so
+  iOS starts a discover. Likely cause (not proven): the router remembers this MAC with a main-network address.
