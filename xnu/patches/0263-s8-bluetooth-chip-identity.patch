@@ -1,0 +1,98 @@
+--- a/bsd/dev/a5xelte_touch.c
++++ b/bsd/dev/a5xelte_touch.c
+@@ -1305,7 +1305,9 @@
+ static struct termios s8kc_termios;
+ static unsigned s8kc_logged, s8kc_dropped;
+ static uint8_t s8hci_pkt[4 + 255];       /* the command (or data header) being collected from iOS */
+-static unsigned s8hci_fill, s8hci_pass;
++static unsigned s8hci_fill, s8hci_pass, s8hci_writes;
++static uint8_t s8hci_rx_head[7];         /* the start of the packet the chip is sending */
++static unsigned s8hci_rx_pos, s8hci_rx_len;
+ 
+ _Static_assert(sizeof(struct termios) == 72, "userland passes a 72-byte struct termios");
+ 
+@@ -1373,8 +1375,9 @@
+ 	}
+ 	*unitinfo = NULL;
+ 	s8kc_default_termios();
+-	s8hci_fill = s8hci_pass = 0;
+-	s8bt_wr(BTR_UFCON, 0x7);              /* FIFO mode, reset RX and TX FIFOs */
++	s8hci_fill = s8hci_pass = s8hci_writes = 0;
++	s8hci_rx_pos = 0;
++	s8bt_wr(BTR_UFCON, 0x7);             /* FIFO mode, reset RX and TX FIFOs */
+ 	(void)s8kc_apply(&s8kc_termios);
+ 	s8kc_unit = sac->sc_unit;
+ 	printf("S8BTKC: %s[%d] connected (unit %u)\n", name, proc_selfpid(), sac->sc_unit);
+@@ -1429,7 +1432,14 @@
+ 	if (s8hci_answered_here(opcode)) {
+ 		uint8_t ev[7] = { 0x04, 0x0e, 0x04, 0x01, p[1], p[2], 0x00 };
+ 
+-		s8hci_log("-> (answered by the kernel)", p, n);
++		if (opcode != 0xfc4c) {
++			if (opcode == 0xfc4e) {
++				printf("S8HCI: iOS's patch download kept from the chip: %u write records\n", s8hci_writes);
++			}
++			s8hci_log("-> (answered by the kernel)", p, n);
++		} else if (s8hci_writes++ < 2) {
++			s8hci_log("-> (answered by the kernel)", p, n);
++		}
+ 		if (ctl_enqueuedata(s8kc_ref, unit, ev, sizeof(ev), 0) != 0) {
+ 			s8kc_dropped += (unsigned)sizeof(ev);
+ 		}
+@@ -1556,6 +1566,46 @@
+ 	printf("S8BTKC: register com.apple.uart.bluetooth -> %d\n", err);
+ }
+ 
++/*
++ * Patch 0263: BlueTool picks the firmware for "bcm -W" by the chip's LMP subversion and knows only iPhone chips; the S8's BCM4361 (0x411a) gets no
++ * firmware and the boot script fails. In the answer to Read Local Version (opcode 0x1001) report the BCM4357B1 (0x420e) instead. The download that
++ * follows is kept from the chip (s8hci_answered_here). The stream is followed byte by byte, since an event may arrive in pieces.
++ */
++static void
++s8hci_from_chip(uint8_t *p, size_t n)
++{
++	for (size_t i = 0; i < n; i++) {
++		if (s8hci_rx_pos == 0) {
++			if (p[i] != 0x04 && p[i] != 0x02 && p[i] != 0x03) {
++				continue;
++			}
++			s8hci_rx_len = 0;
++		}
++		if (s8hci_rx_pos < sizeof(s8hci_rx_head)) {
++			s8hci_rx_head[s8hci_rx_pos] = p[i];
++		}
++		if (s8hci_rx_head[0] == 0x04 && s8hci_rx_head[1] == 0x0e && s8hci_rx_pos >= 13 && s8hci_rx_head[2] == 0x0c &&
++		    s8hci_rx_head[4] == 0x01 && s8hci_rx_head[5] == 0x10 && s8hci_rx_head[6] == 0x00) {
++			if (s8hci_rx_pos == 13 && p[i] == 0x1a) {
++				p[i] = 0x0e;
++			} else if (s8hci_rx_pos == 14 && p[i] == 0x41) {
++				p[i] = 0x42;
++			}
++		}
++		if (s8hci_rx_head[0] == 0x04 && s8hci_rx_pos == 2) {
++			s8hci_rx_len = 3u + p[i];
++		} else if (s8hci_rx_head[0] == 0x03 && s8hci_rx_pos == 3) {
++			s8hci_rx_len = 4u + p[i];
++		} else if (s8hci_rx_head[0] == 0x02 && s8hci_rx_pos == 4) {
++			s8hci_rx_len = 5u + (unsigned)(s8hci_rx_head[3] | (p[i] << 8));
++		}
++		s8hci_rx_pos++;
++		if (s8hci_rx_len != 0 && s8hci_rx_pos >= s8hci_rx_len) {
++			s8hci_rx_pos = 0;
++		}
++	}
++}
++
+ /* Move what the chip sent to the connected control socket. */
+ static void
+ s8kc_receive(uint32_t unit)
+@@ -1567,7 +1617,8 @@
+ 		buf[n++] = (uint8_t)(s8bt_rd(BTR_URXH) & 0xff);
+ 	}
+ 	if (n != 0) {
+-		s8hci_log("<-", buf, n);
++		s8hci_log("<-", buf, n);                /* as the chip sent it */
++		s8hci_from_chip(buf, n);
+ 		if (ctl_enqueuedata(s8kc_ref, unit, buf, n, 0) != 0) {
+ 			s8kc_dropped += (unsigned)n;
+ 		}

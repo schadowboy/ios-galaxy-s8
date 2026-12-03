@@ -176,3 +176,7 @@ Verified so far: only that bt_probe.c compiles with the loader flags. Nothing ab
   bcm -b 1500000, bcm -W, device -s 115200, bcm -B/-A/-N/-Q/-x/-s, quit.
 - 0262: vendor-id "Murata"; the serial control reassembles H4 commands, logs them (S8HCI) and answers baud change (fc18) and patch download
   (fc2e/fc4c/fc4e) itself; the line stays at 115200 whatever iOS asks for.
+- bt14 (0262): iOS talks to the chip. BlueTool connects the kernel control; HCI Reset and Read Local Version are answered by the BCM4361
+  (04 0e 0c 01 01 10 00 09 71 01 09 0f 00 1a 41: HCI 9, manufacturer 0x000f, LMP subversion 0x411a). fc18 / fc2e answered by the kernel. Then
+  "bcm -W returned -1": the firmware for -W is looked up by chip name (from the subversion; 0x411a -> "BCM", no entry) -> nothing to download.
+- 0263: the kernel reports subversion 0x420e (BCM4357B1) in that one answer; the download records (fc4c) are answered by the kernel and counted.
