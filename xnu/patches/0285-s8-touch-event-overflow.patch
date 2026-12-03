@@ -1,0 +1,20 @@
+--- a/bsd/dev/a5xelte_touch.c
++++ b/bsd/dev/a5xelte_touch.c
+@@ -868,8 +868,15 @@
+ 			continue;
+ 		}
+ 		unsigned left = buf[7] & 0x3fu;
+-		if (buf[0] && left && left < 32 &&
+-		    !s8ts_cmd_read(0x61, buf + 8, left * 8)) {   /* READ_ALL_EVENT */
++		/*
++		 * Patch 0285: the controller reports up to 63 queued events but buf holds 32. Until now a count of 32 or more skipped the read and
++		 * the loop below still walked it: stack memory was parsed as contacts, one of which never lifted, and the system ignored all
++		 * further touches (hand3: touched during boot). Take what fits; the rest stays queued for the next round.
++		 */
++		if (left > sizeof(buf) / 8 - 1) {
++			left = sizeof(buf) / 8 - 1;
++		}
++		if (!buf[0] || (left && !s8ts_cmd_read(0x61, buf + 8, left * 8))) {   /* READ_ALL_EVENT */
+ 			left = 0;
+ 		}
+ 		if (!buf[0]) {

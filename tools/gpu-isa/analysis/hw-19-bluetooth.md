@@ -221,3 +221,10 @@ Verified so far: only that bt_probe.c compiles with the loader flags. Nothing ab
 - full2 (kernel 1693908 with 0277, iOS boot with full logs): VERIFIED IN THE LOG inside iOS. The filter command was held back 3 times; advertising
   reports reach bluetoothd during its own scans ("Scanning stopped successfully. 7 Advertising Events, 0 dropped pkts"), it looks up 12 distinct
   device addresses, no panic. Not yet seen: the Settings Bluetooth page, classic inquiry, pairing, connecting.
+- Settings hid its Bluetooth row: libMobileGestalt's "bluetooth" capability needs six non-zero bytes in IODeviceTree:/chosen
+  mac-address-bluetooth0, else local-mac-address of a "bluetooth" service. The device tree now carries the former (image side, no kernel change);
+  not yet seen on the phone (hand3: touch was dead).
+- hand3, touch dead: the touch controller reported 32 or more queued events (screen touched during boot); the driver skipped the read but still
+  walked past its 32-entry buffer, parsed stack memory as contacts and left one down for good. Fixed in 0285 (compile-checked, not built).
+- hand2: after the Wi-Fi password prompt opened, Settings' main thread logged nothing more and ignored taps; cause unknown (stack sampling is set
+  up in the hand3 image).
