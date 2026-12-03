@@ -173,3 +173,8 @@ attaching to the running dongle, ioctl channel only, logging the firmware versio
 - 0279: join on iOS's request. ASSOCIATE (592 bytes; key block @56, cipher 6 = PMK), ASSOCIATE_RESULT (value in the request: 0 wait, 1 ok),
   DISASSOCIATE, set COUNTRY_CODE; the SSID reported comes from the firmware. Test path: boot-arg s8wljoin=1 joins 40 s after boot through the same
   code with the boot line's credentials. Not yet run on the phone; iOS's own ASSOCIATE needs a tap in Settings.
+- join1 (0279, s8wljoin=1): the join through the request path WORKS on the phone: 5 of 5 settings accepted, handshake messages 1..4, "joined on
+  request", events 9/3/2/4 posted. Open: iOS got no IPv4 address after it (DHCP repeats; as many frames received as sent after the join).
+  0280 logs every DHCP frame in both directions.
+- User on the phone (full2 boot): Settings listed the surrounding networks. Entering the password failed: the keyboard did not switch to the
+  number layout. The kernel log shows the presses delivered on the 123 key's position (and shift, delete, globe); cause not yet known.

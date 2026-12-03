@@ -1,0 +1,80 @@
+--- a/bsd/dev/s8_wifi.c
++++ b/bsd/dev/s8_wifi.c
+@@ -3247,6 +3247,61 @@
+ static uint32_t s8en_nq, s8en_rx, s8en_rxdrop, s8en_tx, s8en_txdrop;
+ 
+ /* called by w5_rx_poll (lock held): one received Ethernet frame in chip memory */
++/* Patch 0280: one line per DHCP frame in either direction (an Ethernet frame f of len bytes): message type, addresses, and whether it is our own */
++static void
++s8en_dhcp_log(const uint8_t *f, uint32_t len, const char *dir)
++{
++	static unsigned lines;
++	const uint8_t *u, *p;
++	uint32_t ihl, o, type = 0, req = 0, srv = 0, i;
++	int own = 1;
++
++	if (lines >= 120 || len < 282 || f[12] != 8 || f[13] != 0 || f[23] != 17) {
++		return;
++	}
++	ihl = (uint32_t)(f[14] & 0xf) * 4;
++	if (ihl < 20 || 14 + ihl + 8 + 240 > len) {
++		return;
++	}
++	u = f + 14 + ihl;
++	if (u[0] != 0 || (u[1] != 67 && u[1] != 68)) {
++		return;
++	}
++	p = u + 8;                      /* BOOTP */
++	for (o = 240; 14 + ihl + 8 + o + 2 <= len && p[o] != 255;) {
++		uint32_t code = p[o], n;
++
++		if (code == 0) {
++			o++;
++			continue;
++		}
++		n = p[o + 1];
++		if (14 + ihl + 8 + o + 2 + n > len) {
++			break;
++		}
++		if (code == 53 && n >= 1) {
++			type = p[o + 2];
++		} else if ((code == 50 || code == 54) && n >= 4) {
++			uint32_t v = ((uint32_t)p[o + 2] << 24) | ((uint32_t)p[o + 3] << 16) | ((uint32_t)p[o + 4] << 8) | p[o + 5];
++
++			if (code == 50) {
++				req = v;
++			} else {
++				srv = v;
++			}
++		}
++		o += 2 + n;
++	}
++	for (i = 0; i < 6; i++) {
++		if (f[6 + i] != w6_mac[i]) {
++			own = 0;
++		}
++	}
++	lines++;
++	printf("S8DHCP: %s op %u type %u xid %02x%02x%02x%02x yiaddr %u.%u.%u.%u asked 0x%08x server 0x%08x%s, to %s, %u bytes\n", dir, p[0], type, p[4],
++	    p[5], p[6], p[7], p[16], p[17], p[18], p[19], req, srv, own ? " (sent from our own address)" : "", f[0] == 0xff ? "broadcast" : "us or one host", len);
++}
++
+ static void
+ s8en_sink(uintptr_t b, uint32_t len)
+ {
+@@ -3262,6 +3317,7 @@
+ 		for (i = 0; i < len; i++) {
+ 			s8io_q[s8en_nq][i] = w3_b(b + i);
+ 		}
++		s8en_dhcp_log(s8io_q[s8en_nq], len, "rx");
+ 		s8io_len[s8en_nq++] = (uint16_t)len;
+ 		return;
+ 	}
+@@ -3315,6 +3371,7 @@
+ 				s8io_tx_ip4++;
+ 				if (len > 42 && s8en_txb[23] == 17 && s8en_txb[36] == 0 && s8en_txb[37] == 67) {
+ 					s8io_tx_dhcp++;
++					s8en_dhcp_log(s8en_txb, (uint32_t)len, "tx");
+ 				}
+ 			}
+ 			for (tries = 0; tries < 200; tries++) {
