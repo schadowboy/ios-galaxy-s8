@@ -194,3 +194,8 @@ attaching to the running dongle, ioctl channel only, logging the firmware versio
 - join5/join6 (0283): join5 failed (authentication answered, then no association and no handshake within 12 s); join6 joined and got the
   address, receive drops 14 of about 950 (one burst filled the queue), before about 14 %. So 5 of 6 attempts joined. 0284 repeats a stalled
   attempt after 3 s.
+- join7 (0284): join worked, en0 got its address, about 1025 frames received with 0 dropped, no panic; the retry did not need to fire.
+- clean2 image (kernel of 0284, no password, no test join, no extra logging, no auto-reset): put on BOOT, not booted. Its test twin with
+  auto-reset (clean2t) booted without panic: en0 present with the link down (nothing asks it to join), scans work, wifid, bluetoothd and
+  SpringBoard started, Bluetooth host traffic runs.
+- Working rule from the user (2026-12-03): batch kernel changes; every push starts a full build on the Mac.
