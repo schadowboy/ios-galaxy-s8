@@ -133,3 +133,6 @@ Verified so far: only that bt_probe.c compiles with the loader flags. Nothing ab
   ~608 characters: put trace switches early.
 - 0253: iokit/Kernel/arm/S8Bluetooth.cpp publishes a service named "bluetooth" (compatible bluetooth,n88) when the UART tty is set up; it only logs user
   client and property requests. Next: trace what bluetoothd does with it.
+- bt4 (0253): bluetoothd now finds "bluetooth" and still exits 0 right after. Its startup (decompile usr_sbin_bluetoothd, entry @1000266bc,
+  FUN_100027920): reads CFData "local-mac-address" from the entry (IORegistryEntrySearchCFProperty, IODeviceTree); all zero -> errx(0, "No bluetooth on
+  this device"). Then: /dev/cu.bluetooth or /dev/uart.bluetooth must exist. 0254 adds a locally administered stand-in address (02:53:38:42:54:01).

@@ -60,6 +60,16 @@ s8bt_publish(void)
 		n->setProperty("compatible", c);
 		c->release();
 	}
+	{	/* bluetoothd (FindLocalMacAddress) reads the device address from "local-mac-address" and exits with "No bluetooth on this device" when it
+		 * is missing or all zero (bt4). A locally administered stand-in address; the phone's own one stays untouched on its EFS partition. */
+		static const uint8_t addr[6] = { 0x02, 0x53, 0x38, 0x42, 0x54, 0x01 };
+		OSData *a = OSData::withBytes(addr, sizeof(addr));
+
+		if (a) {
+			n->setProperty("local-mac-address", a);
+			a->release();
+		}
+	}
 	if (!n->attach(IOService::getResourceService())) {
 		IOLog("S8BTNUB: attach failed\n");
 		return;
