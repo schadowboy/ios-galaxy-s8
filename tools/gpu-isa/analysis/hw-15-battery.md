@@ -14,3 +14,6 @@
   Reading: nobody serves the watchdog under our kernel, so charging stops after a while. 0268, boot-arg s8charge=1 (default off): clear the
   watchdog with each sample, restart if needed, switch off outside 0..45 C (fuel gauge temperature, NOT the pack thermistor). Currents and voltage
   are left as the boot chain set them. Not yet run.
+- chg1 (0268, s8charge=1) on the phone: no failed sample; iOS gets 4334 mV, 100%, external power. Charger stays in state 3 (top-off) with
+  config 0x15 / 0x0c for the whole 180 s run, 31.8 C, no restart needed. Not shown yet: real charging of a partly empty battery, behaviour over
+  hours, the temperature cut-off.
