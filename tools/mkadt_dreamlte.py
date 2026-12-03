@@ -121,6 +121,13 @@ def build(canvas=(FB_W, FB_H)):
         ('canvas-width', mkadt.u32(canvas[0])),
         ('canvas-height', mkadt.u32(canvas[1])),
     ]))
+    # Item #18: launchd loads wifid only when the device tree has an entry called
+    # 'wlan' (_LimitLoadToDeviceTree of com.apple.wifid). The BCM4361 sits on PCIe;
+    # the kernel finds it itself, so the node carries no registers.
+    arm_io.children.append(mkadt.node('wlan', [
+        ('device_type', mkadt.cstr('wlan')),
+        ('compatible', mkadt.cstr('wlan-pcie,bcm4361')),
+    ]))
     root.children = [n for n in root.children if n.prop('name') not in
                      (mkadt.cstr('sweet-fbcon'), mkadt.cstr('sweet-ufs'))]
     # pe_serial.c looks the console up by this name on the A5XELTE config.

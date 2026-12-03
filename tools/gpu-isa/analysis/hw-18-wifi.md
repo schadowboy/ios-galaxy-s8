@@ -140,3 +140,9 @@ attaching to the running dongle, ioctl channel only, logging the firmware versio
 - Open: 308 received frames dropped in a burst (S8IO_QLEN 16: enlarge / drain faster); data thread polls every 2 ms (no IRQ); join has no retry (one boot
   failed to associate); no GTK rekey handling; DHCP/credentials only from boot args; Settings > Wi-Fi needs IO80211 (separate); Wi-Fi is only in test
   images (the clean image gl73 predates it and carries no credentials).
+
+## Native iOS Wi-Fi (user order 2026-12-03: Wi-Fi and Bluetooth fully into native iOS before anything else)
+- Why wifid never ran: com.apple.wifid.plist has _LimitLoadToDeviceTree [wlan, marconi-wifi] (launchd asks io_device_tree_entry_exists_with_name);
+  our ADT had neither. The job itself is in the launch cache. Fix: arm-io/wlan node in tools/mkadt_dreamlte.py (payload only, no kernel build).
+- wd1 (kernel out-v268, no join): wifid runs without crash. It looks up IONameMatch wlan (found), marconi-wifi / sdio / ApplePPM (absent), and
+  waits for IOServiceMatched {IOPropertyMatch: {IO80211InterfaceRole: Infrastructure}}. That service is what the kernel has to provide next.
