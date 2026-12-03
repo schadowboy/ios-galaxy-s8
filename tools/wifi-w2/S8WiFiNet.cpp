@@ -70,7 +70,16 @@ void s8net_status(void);
 
 #define S8NET_SPEED	(100ULL * 1000000ULL)
 
-class S8WiFiNet : public IOEthernetController
+/* Patch 0278: iOS tells a Wi-Fi interface from a wired one by its controller's class (SystemConfiguration looks for "IO80211Controller";
+ * with a plain Ethernet controller wifid logs "network interface Ethernet with matching BSD name en0"). */
+class IO80211Controller : public IOEthernetController
+{
+	OSDeclareAbstractStructors(IO80211Controller)
+};
+
+OSDefineMetaClassAndAbstractStructors(IO80211Controller, IOEthernetController)
+
+class S8WiFiNet : public IO80211Controller
 {
 	OSDeclareDefaultStructors(S8WiFiNet)
 
@@ -95,7 +104,7 @@ public:
 	virtual const OSString *newModelString() const APPLE_KEXT_OVERRIDE;
 };
 
-OSDefineMetaClassAndStructors(S8WiFiNet, IOEthernetController)
+OSDefineMetaClassAndStructors(S8WiFiNet, IO80211Controller)
 
 static S8WiFiNet *gS8Net;
 
