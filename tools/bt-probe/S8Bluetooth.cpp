@@ -45,8 +45,9 @@ S8Bluetooth::setProperties(OSObject *properties)
 /*
  * The Wi-Fi/Bluetooth combo chip's HAL node. Before it runs a boot script BlueTool asks MobileGestalt for "WifiVendor", which reads "vendor-id"
  * from a service of class AppleOLYHAL (libMobileGestalt: "failed to fetch wifi vendor (no AppleOLYHAL node)") and waits for that class five times;
- * BlueTool's 30 s watchdog ends it first (bt12). BlueTool knows the names "Semco", "Murata", "USI", "TDK", ...; the S8's patch RAM file the loader
- * uses is Samsung's SEMCO one. Only this property exists: user clients are refused and logged.
+ * BlueTool's 30 s watchdog ends it first (bt12). The name selects the boot script: BlueTool's iPhone X entries exist only for "MUR" (Murata) and
+ * "USI", so the S8's real maker (Semco) matched none (bt13) and "Murata" is reported. The kernel keeps the iPhone's firmware away from the chip
+ * (a5xelte_touch.c, s8hci_answered_here). Only this property exists: user clients are refused and logged.
  */
 class AppleOLYHAL : public IOService
 {
@@ -72,7 +73,7 @@ static void
 s8bt_publish_olyhal(void)
 {
 	AppleOLYHAL *h = new AppleOLYHAL;
-	OSString *v = OSString::withCString("Semco");
+	OSString *v = OSString::withCString("Murata");
 
 	if (h == NULL || !h->init()) {
 		IOLog("S8BTNUB: could not create AppleOLYHAL\n");
@@ -88,7 +89,7 @@ s8bt_publish_olyhal(void)
 		return;
 	}
 	h->registerService();
-	IOLog("S8BTNUB: AppleOLYHAL published (vendor-id Semco)\n");
+	IOLog("S8BTNUB: AppleOLYHAL published (vendor-id Murata)\n");
 }
 
 extern "C" void s8bt_publish(void);

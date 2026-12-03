@@ -170,3 +170,9 @@ Verified so far: only that bt_probe.c compiles with the loader flags. Nothing ab
   read, no device yet: harmless, gives "ALL") -> next FUN_1000401a8 asks MGCopyAnswer(WifiVendor). libMobileGestalt reads CFString "vendor-id" from a
   service of class AppleOLYHAL and waits for it 5 times; BlueTool's 30 s watchdog fires first.
 - 0261: kernel publishes AppleOLYHAL with vendor-id "Semco" (BlueTool's names: Murata/V=m, USI/V=u, Mitsumi/V=i, Semco/V=s, TDK/V=t, Taiyo/V=y).
+- bt13 (0261): AppleOLYHAL found, BlueTool is no longer killed by its watchdog (one life), but still "Device not open"; bluetoothd then exits 1.
+- BlueTool's firmware list (FUN_100014af8, 221 entries): key = product hash + chip + vendor. iPhone-class BCM4357B1 entries exist only for MUR / USI, so
+  vendor "Semco" (-> "SMC") matched nothing. The boot function (e.g. FUN_100029c00) runs: device -D, wake on, power off, power on, hci reset,
+  bcm -b 1500000, bcm -W, device -s 115200, bcm -B/-A/-N/-Q/-x/-s, quit.
+- 0262: vendor-id "Murata"; the serial control reassembles H4 commands, logs them (S8HCI) and answers baud change (fc18) and patch download
+  (fc2e/fc4c/fc4e) itself; the line stays at 115200 whatever iOS asks for.

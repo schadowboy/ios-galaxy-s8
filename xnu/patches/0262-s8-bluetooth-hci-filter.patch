@@ -1,0 +1,242 @@
+--- a/bsd/dev/a5xelte_touch.c
++++ b/bsd/dev/a5xelte_touch.c
+@@ -1304,9 +1304,32 @@
+ static volatile uint32_t s8kc_unit;      /* 0 = nobody connected */
+ static struct termios s8kc_termios;
+ static unsigned s8kc_logged, s8kc_dropped;
++static uint8_t s8hci_pkt[4 + 255];       /* the command (or data header) being collected from iOS */
++static unsigned s8hci_fill, s8hci_pass;
+ 
+ _Static_assert(sizeof(struct termios) == 72, "userland passes a 72-byte struct termios");
+ 
++/* One line per packet from iOS ("->") or burst from the chip ("<-"): the first 20 bytes. */
++static void
++s8hci_log(const char *dir, const uint8_t *p, size_t n)
++{
++	static const char digit[] = "0123456789abcdef";
++	char text[20 * 3 + 1];
++	size_t shown = n < 20 ? n : 20, o = 0;
++
++	if (!s8bt_log || s8kc_logged >= 400) {
++		return;
++	}
++	s8kc_logged++;
++	for (size_t i = 0; i < shown; i++) {
++		text[o++] = ' ';
++		text[o++] = digit[p[i] >> 4];
++		text[o++] = digit[p[i] & 0xf];
++	}
++	text[o] = 0;
++	printf("S8HCI: %s %zu bytes:%s\n", dir, n, text);
++}
++
+ static void
+ s8kc_default_termios(void)
+ {
+@@ -1323,17 +1346,18 @@
+ 	if (speed == 0) {
+ 		speed = 115200;
+ 	}
+-	if (speed > S8BT_MAX_BAUD || t->c_ispeed > S8BT_MAX_BAUD || (t->c_cflag & CSIZE) != CS8) {
++	if ((t->c_cflag & CSIZE) != CS8) {
+ 		printf("S8BTKC: refused line settings: speed %lu/%lu cflag %#lx\n", (unsigned long)t->c_ispeed, (unsigned long)t->c_ospeed,
+ 		    (unsigned long)t->c_cflag);
+ 		return EINVAL;
+ 	}
+-	s8bt_set_baud(speed);
++	/* Patch 0262: the requested speed is only recorded. The chip's speed-change command is answered by the kernel, so both ends stay at 115200. */
++	s8bt_set_baud(115200);
+ 	s8bt_wr(BTR_ULCON, 0x3 | ((t->c_cflag & CSTOPB) ? 0x4 : 0) | ((t->c_cflag & PARENB) ? ((t->c_cflag & PARODD) ? 0x20 : 0x28) : 0));
+ 	/* RTS always asserted (bit0), as for the tty; automatic flow control (bit4) when asked for */
+ 	s8bt_wr(BTR_UMCON, 1u | ((t->c_cflag & CRTSCTS) ? (1u << 4) : 0));
+ 	s8kc_termios = *t;
+-	printf("S8BTKC: line set to %u baud, cflag %#lx\n", speed, (unsigned long)t->c_cflag);
++	printf("S8BTKC: line asked for %u baud (kept at 115200), cflag %#lx\n", speed, (unsigned long)t->c_cflag);
+ 	return 0;
+ }
+ 
+@@ -1349,6 +1373,7 @@
+ 	}
+ 	*unitinfo = NULL;
+ 	s8kc_default_termios();
++	s8hci_fill = s8hci_pass = 0;
+ 	s8bt_wr(BTR_UFCON, 0x7);              /* FIFO mode, reset RX and TX FIFOs */
+ 	(void)s8kc_apply(&s8kc_termios);
+ 	s8kc_unit = sac->sc_unit;
+@@ -1367,7 +1392,94 @@
+ }
+ 
+ static errno_t
+-s8kc_send(__unused kern_ctl_ref ref, __unused u_int32_t unit, __unused void *unitinfo, mbuf_t m, __unused int flags)
++s8kc_transmit(const uint8_t *p, size_t n)
++{
++	for (size_t i = 0; i < n; i++) {
++		unsigned spins = 0;
++
++		while (!(s8bt_rd(BTR_UTRSTAT) & 2)) {        /* transmit buffer empty */
++			if (++spins > 100000) {
++				printf("S8BTKC: tx timeout (chip not reading? flow control?)\n");
++				return EIO;
++			}
++		}
++		s8bt_wr(BTR_UTXH, p[i]);
++	}
++	return 0;
++}
++
++/*
++ * Patch 0262: commands from iOS that must not reach this chip. Apple's boot scripts are written for the iPhone's Broadcom chip: they change the
++ * serial speed (the receive side here is polled, so the line stays at 115200) and can download that chip's patch RAM over the Samsung one the loader
++ * has already loaded. The kernel answers these itself with a successful Command Complete event.
++ */
++static int
++s8hci_answered_here(uint16_t opcode)
++{
++	return opcode == 0xfc18 /* update baud rate */ || opcode == 0xfc2e /* download minidriver */ ||
++	       opcode == 0xfc4c /* write RAM */ || opcode == 0xfc4e /* launch RAM */;
++}
++
++/* One whole H4 command packet (type 0x01, opcode, length, parameters). */
++static errno_t
++s8hci_command(uint32_t unit, const uint8_t *p, size_t n)
++{
++	uint16_t opcode = (uint16_t)(p[1] | (p[2] << 8));
++
++	if (s8hci_answered_here(opcode)) {
++		uint8_t ev[7] = { 0x04, 0x0e, 0x04, 0x01, p[1], p[2], 0x00 };
++
++		s8hci_log("-> (answered by the kernel)", p, n);
++		if (ctl_enqueuedata(s8kc_ref, unit, ev, sizeof(ev), 0) != 0) {
++			s8kc_dropped += (unsigned)sizeof(ev);
++		}
++		return 0;
++	}
++	s8hci_log("->", p, n);
++	return s8kc_transmit(p, n);
++}
++
++/* Reassemble the H4 stream from iOS: commands are collected whole, ACL / SCO data passes straight through. */
++static errno_t
++s8hci_from_host(uint32_t unit, const uint8_t *p, size_t n)
++{
++	errno_t err = 0;
++
++	for (size_t i = 0; i < n && err == 0; i++) {
++		uint8_t b = p[i];
++
++		if (s8hci_pass != 0) {                  /* body of a data packet */
++			s8hci_pass--;
++			err = s8kc_transmit(&b, 1);
++			continue;
++		}
++		if (s8hci_fill == 0 && b != 0x01 && b != 0x02 && b != 0x03) {
++			s8hci_log("-> (not an H4 packet type)", &b, 1);
++			err = s8kc_transmit(&b, 1);
++			continue;
++		}
++		s8hci_pkt[s8hci_fill++] = b;
++		if (s8hci_pkt[0] == 0x01) {
++			if (s8hci_fill >= 4 && s8hci_fill == 4u + s8hci_pkt[3]) {
++				err = s8hci_command(unit, s8hci_pkt, s8hci_fill);
++				s8hci_fill = 0;
++			}
++		} else {
++			unsigned header = s8hci_pkt[0] == 0x02 ? 5 : 4;
++
++			if (s8hci_fill == header) {
++				s8hci_pass = s8hci_pkt[0] == 0x02 ? (unsigned)(s8hci_pkt[3] | (s8hci_pkt[4] << 8)) : s8hci_pkt[3];
++				s8hci_log("-> (data header)", s8hci_pkt, header);
++				err = s8kc_transmit(s8hci_pkt, header);
++				s8hci_fill = 0;
++			}
++		}
++	}
++	return err;
++}
++
++static errno_t
++s8kc_send(__unused kern_ctl_ref ref, u_int32_t unit, __unused void *unitinfo, mbuf_t m, __unused int flags)
+ {
+ 	size_t len = mbuf_pkthdr_len(m), off = 0;
+ 	errno_t err = 0;
+@@ -1380,25 +1492,7 @@
+ 			err = EINVAL;
+ 			break;
+ 		}
+-		for (size_t i = 0; i < n; i++) {
+-			unsigned spins = 0;
+-
+-			while (!(s8bt_rd(BTR_UTRSTAT) & 2)) {        /* transmit buffer empty */
+-				if (++spins > 100000) {
+-					printf("S8BTKC: tx timeout (chip not reading? flow control?)\n");
+-					err = EIO;
+-					break;
+-				}
+-			}
+-			if (err) {
+-				break;
+-			}
+-			s8bt_wr(BTR_UTXH, chunk[i]);
+-			if (s8kc_logged < 192 && s8bt_log) {
+-				printf("S8BTKC: tx %02x\n", chunk[i]);
+-				s8kc_logged++;
+-			}
+-		}
++		err = s8hci_from_host(unit, chunk, n);
+ 		off += n;
+ 	}
+ 	mbuf_freem(m);
+@@ -1470,15 +1564,13 @@
+ 	size_t n = 0;
+ 
+ 	while ((s8bt_rd(BTR_UTRSTAT) & 1) && n < sizeof(buf)) {
+-		buf[n] = (uint8_t)(s8bt_rd(BTR_URXH) & 0xff);
+-		if (s8kc_logged < 192 && s8bt_log) {
+-			printf("S8BTKC: rx %02x\n", buf[n]);
+-			s8kc_logged++;
+-		}
+-		n++;
++		buf[n++] = (uint8_t)(s8bt_rd(BTR_URXH) & 0xff);
+ 	}
+-	if (n != 0 && ctl_enqueuedata(s8kc_ref, unit, buf, n, 0) != 0) {
+-		s8kc_dropped += (unsigned)n;
++	if (n != 0) {
++		s8hci_log("<-", buf, n);
++		if (ctl_enqueuedata(s8kc_ref, unit, buf, n, 0) != 0) {
++			s8kc_dropped += (unsigned)n;
++		}
+ 	}
+ }
+ 
+--- a/iokit/Kernel/arm/S8Bluetooth.cpp
++++ b/iokit/Kernel/arm/S8Bluetooth.cpp
+@@ -45,8 +45,9 @@
+ /*
+  * The Wi-Fi/Bluetooth combo chip's HAL node. Before it runs a boot script BlueTool asks MobileGestalt for "WifiVendor", which reads "vendor-id"
+  * from a service of class AppleOLYHAL (libMobileGestalt: "failed to fetch wifi vendor (no AppleOLYHAL node)") and waits for that class five times;
+- * BlueTool's 30 s watchdog ends it first (bt12). BlueTool knows the names "Semco", "Murata", "USI", "TDK", ...; the S8's patch RAM file the loader
+- * uses is Samsung's SEMCO one. Only this property exists: user clients are refused and logged.
++ * BlueTool's 30 s watchdog ends it first (bt12). The name selects the boot script: BlueTool's iPhone X entries exist only for "MUR" (Murata) and
++ * "USI", so the S8's real maker (Semco) matched none (bt13) and "Murata" is reported. The kernel keeps the iPhone's firmware away from the chip
++ * (a5xelte_touch.c, s8hci_answered_here). Only this property exists: user clients are refused and logged.
+  */
+ class AppleOLYHAL : public IOService
+ {
+@@ -72,7 +73,7 @@
+ s8bt_publish_olyhal(void)
+ {
+ 	AppleOLYHAL *h = new AppleOLYHAL;
+-	OSString *v = OSString::withCString("Semco");
++	OSString *v = OSString::withCString("Murata");
+ 
+ 	if (h == NULL || !h->init()) {
+ 		IOLog("S8BTNUB: could not create AppleOLYHAL\n");
+@@ -88,7 +89,7 @@
+ 		return;
+ 	}
+ 	h->registerService();
+-	IOLog("S8BTNUB: AppleOLYHAL published (vendor-id Semco)\n");
++	IOLog("S8BTNUB: AppleOLYHAL published (vendor-id Murata)\n");
+ }
+ 
+ extern "C" void s8bt_publish(void);
