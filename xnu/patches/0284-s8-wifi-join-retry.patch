@@ -1,0 +1,40 @@
+--- a/bsd/dev/s8_wifi.c
++++ b/bsd/dev/s8_wifi.c
+@@ -3856,9 +3856,9 @@
+ s8en_join_service(uint64_t ms)
+ {
+ 	static int wpa;
+-	static uint64_t deadline, poll_at;
++	static uint64_t deadline, poll_at, retry_at;
+ 	static const uint8_t z[8];
+-	uint8_t ss[36];
++	static uint8_t ss[36];          /* kept for the retries */
+ 	int cmd, ok, set;
+ 
+ 	if (s8en_req.cmd != 0) {
+@@ -3894,6 +3894,7 @@
+ 			printf("S8WIFI: join requested (name of %u bytes, %s): %d of 5 firmware settings accepted\n", ss[0], wpa ? "WPA2" : "open", set);
+ 			s8en_joining = 1;
+ 			deadline = ms + 12000;
++			retry_at = ms + 3000;
+ 			poll_at = ms + 300;
+ 		}
+ 		lck_mtx_unlock(s8en_lock);
+@@ -3909,6 +3910,17 @@
+ 		return;
+ 	}
+ 	poll_at = ms + 250;
++	/* patch 0284: an attempt can stall after the authentication step (join5: no association event, no handshake): ask again while nothing came */
++	if (ms >= retry_at && w6_state == 0 && ms + 2000 < deadline) {
++		retry_at = ms + 3500;
++		lck_mtx_lock(s8en_lock);
++		if (wpa || s8en_wlc(23u /* WLC_GET_BSSID */, z, 8, 8, 8, NULL) == 0) {
++			(void)s8en_wlc(52u /* WLC_DISASSOC */, z, 0, 0, 0, NULL);
++			set = s8en_wlc(WLC_SET_SSID, ss, sizeof(ss), sizeof(ss), sizeof(ss), NULL) != 0;
++			printf("S8WIFI: no handshake yet, asking to join again (%s)\n", set ? "accepted" : "refused");
++		}
++		lck_mtx_unlock(s8en_lock);
++	}
+ 	if (wpa) {
+ 		ok = w6_state == 2;
+ 	} else {
