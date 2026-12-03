@@ -146,3 +146,8 @@ attaching to the running dongle, ioctl channel only, logging the firmware versio
   our ADT had neither. The job itself is in the launch cache. Fix: arm-io/wlan node in tools/mkadt_dreamlte.py (payload only, no kernel build).
 - wd1 (kernel out-v268, no join): wifid runs without crash. It looks up IONameMatch wlan (found), marconi-wifi / sdio / ApplePPM (absent), and
   waits for IOServiceMatched {IOPropertyMatch: {IO80211InterfaceRole: Infrastructure}}. That service is what the kernel has to provide next.
+- IO80211.framework (decompiled): Apple80211Open = datagram socket; BindToInterface finds the service by IOPropertyMatch {IOInterfaceName: en0},
+  tries a user client and falls back to ioctls on any failure (SIOCGA80211 0xc02869c9 / SIOCSA80211 0x802869c8, 40-byte apple80211req);
+  an interface counts as infrastructure when IO80211InterfaceRole = Infrastructure. So no IO80211Family driver stack is needed for requests.
+- 0269 (tools/wifi-w2/s8_apple80211.h): both properties on en0, the two ioctls answered for the basic get requests, every request logged
+  (no data of associate / key requests). First step; events, scan and associate are still to do.

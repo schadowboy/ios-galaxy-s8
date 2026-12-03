@@ -13,6 +13,27 @@
 #include <IOKit/network/IONetworkMedium.h>
 #include <IOKit/network/IOOutputQueue.h>
 #include <sys/kpi_mbuf.h>
+#include "s8_apple80211.h"
+
+/* en0 with the Apple80211 request interface in front of the ordinary Ethernet one (item #18, native Wi-Fi; patch 0269). */
+class S8WiFiInterface : public IOEthernetInterface
+{
+	OSDeclareDefaultStructors(S8WiFiInterface)
+
+public:
+	virtual SInt32 performCommand(IONetworkController *controller, unsigned long cmd, void *arg0, void *arg1) APPLE_KEXT_OVERRIDE;
+};
+
+OSDefineMetaClassAndStructors(S8WiFiInterface, IOEthernetInterface)
+
+SInt32
+S8WiFiInterface::performCommand(IONetworkController *controller, unsigned long cmd, void *arg0, void *arg1)
+{
+	if ((cmd == S8A_GET || cmd == S8A_SET) && arg1 != NULL) {
+		return s8a_ioctl(cmd, arg1);
+	}
+	return IOEthernetInterface::performCommand(controller, cmd, arg0, arg1);
+}
 
 extern "C" {
 void s8wl_mac(unsigned char *mac);			/* s8_wifi.c: our station address */
@@ -44,6 +65,7 @@ public:
 	virtual IOReturn setPromiscuousMode(bool active) APPLE_KEXT_OVERRIDE;
 	virtual IOReturn setMulticastMode(bool active) APPLE_KEXT_OVERRIDE;
 	virtual IOReturn setMulticastList(IOEthernetAddress *addrs, UInt32 count) APPLE_KEXT_OVERRIDE;
+	virtual IONetworkInterface *createInterface(void) APPLE_KEXT_OVERRIDE;
 	virtual const OSString *newVendorString() const APPLE_KEXT_OVERRIDE;
 	virtual const OSString *newModelString() const APPLE_KEXT_OVERRIDE;
 };
@@ -75,6 +97,9 @@ S8WiFiNet::start(IOService *provider)
 		return false;
 	}
 	netif->setProperty("IOBuiltin", kOSBooleanTrue);
+	/* how wifid and IO80211.framework find the Wi-Fi interface (matching on these two); the first built-in Ethernet interface becomes en0 */
+	netif->setProperty("IO80211InterfaceRole", "Infrastructure");
+	netif->setProperty("IOInterfaceName", "en0");
 	setLinkStatus(kIONetworkLinkValid | kIONetworkLinkActive, medium, S8NET_SPEED);
 	med = medium;		/* kept for relink() */
 	media->release();
@@ -144,6 +169,18 @@ IOReturn
 S8WiFiNet::setMulticastList(IOEthernetAddress *addrs, UInt32 count)
 {
 	return kIOReturnSuccess;
+}
+
+IONetworkInterface *
+S8WiFiNet::createInterface(void)
+{
+	S8WiFiInterface *i = new S8WiFiInterface;
+
+	if (i != NULL && !i->init(this)) {
+		i->release();
+		i = NULL;
+	}
+	return i;
 }
 
 const OSString *
