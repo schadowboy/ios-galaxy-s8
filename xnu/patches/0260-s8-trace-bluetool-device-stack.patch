@@ -1,0 +1,30 @@
+--- a/bsd/kern/sys_generic.c
++++ b/bsd/kern/sys_generic.c
+@@ -92,6 +92,7 @@
+ #include <sys/user.h>
+ #include <sys/kdebug.h>
+ #include <pexpert/pexpert.h>
++#include <kern/backtrace.h>
+ #include <sys/poll.h>
+ #include <sys/event.h>
+ #include <sys/eventvar.h>
+@@ -728,6 +729,19 @@
+ 	}
+ 	lines++;
+ 	printf("S8ERR: %s fd %d: %s\n", p->p_comm, fd, text);
++	/* BlueTool does not say which command found no device: the user call chain does (return addresses, ASLR slide included) */
++	static int stacks;
++
++	if (stacks < 3 && strncmp(text, "Device not open", 15) == 0 && p == current_proc()) {
++		uintptr_t bt[20];
++		struct backtrace_user_info info = BTUINFO_INIT;
++		unsigned int frames = backtrace_user(bt, 20, NULL, &info);
++
++		stacks++;
++		for (unsigned int i = 0; i < frames; i++) {
++			printf("S8EXITBT: %s[%d] %u 0x%lx\n", p->p_comm, 90000 + stacks, i, (unsigned long)bt[i]);
++		}
++	}
+ }
+ 
+ int

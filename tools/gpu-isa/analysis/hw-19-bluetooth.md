@@ -162,3 +162,7 @@ Verified so far: only that bt_probe.c compiles with the loader flags. Nothing ab
 - 0258: that kernel control (one client, polled UART, bytes go to it instead of the tty while connected) and transport-encoding=1, transport-speed=115200.
 - bt10 (0258): control registered, "transport-encoding" present in the built kernel, but no connect; BlueTool still "Device not open yet" and then its
   watchdog ("BT BlueTool Stuck", FUN_100043430, _exit(1)) ends it. 0259 traces socket / CTLIOCGINFO / connect by the Bluetooth tools (S8CTL).
+- bt11 (0259): no S8CTL line at all: BlueTool never creates a PF_SYSTEM control socket. The earlier "device -D then hci reset" reading rested on one
+  stack frame and is wrong: frame 1 is the watchdog exit (FUN_100043430 "BT BlueTool Stuck", 30 s). BlueTool serves XPC requests (RunBuiltinScript
+  boot/init/deepsleep, RunCommand). Order in the log: reads marconi-bt/bluetooth, "Device not open yet", then 5x waits on AppleOLYHAL, watchdog.
+  0260 prints BlueTool's call chain at the "Device not open" message.
