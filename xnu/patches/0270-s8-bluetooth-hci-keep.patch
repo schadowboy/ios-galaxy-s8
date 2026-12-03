@@ -1,0 +1,69 @@
+--- a/bsd/dev/a5xelte_touch.c
++++ b/bsd/dev/a5xelte_touch.c
+@@ -1535,11 +1535,49 @@
+  * serial speed (the receive side here is polled, so the line stays at 115200) and can download that chip's patch RAM over the Samsung one the loader
+  * has already loaded. The kernel answers these itself with a successful Command Complete event.
+  */
++/*
++ * Patch 0270: the radio receives with only Samsung's patch RAM (btl1: 141 advertising reports in 8 s) and hears nothing after iOS's boot script,
++ * so one of the commands iOS adds is at fault, most likely a vendor table made for the iPhone's radio front end. Boot-arg s8hcikeep names the
++ * commands to keep from the chip, as hexadecimal opcodes separated by commas ("fd98,fce9"), or "vendor" for every vendor command (0xfc00 up).
++ */
++static int
++s8hci_kept_by_bootarg(uint16_t opcode)
++{
++	static char list[96];
++	static int parsed;
++
++	if (!parsed) {
++		parsed = 1;
++		if (!PE_parse_boot_arg_str("s8hcikeep", list, sizeof(list))) {
++			list[0] = 0;
++		}
++	}
++	if (strncmp(list, "vendor", 6) == 0) {
++		return opcode >= 0xfc00 && opcode != 0xfc01;    /* the address stays iOS's */
++	}
++	for (const char *p = list; *p != 0;) {
++		unsigned v = 0;
++
++		for (; *p != 0 && *p != ','; p++) {
++			char c = *p;
++
++			v = (v << 4) | (unsigned)(c >= 'a' ? c - 'a' + 10 : c >= 'A' ? c - 'A' + 10 : c - '0');
++		}
++		if (v == opcode) {
++			return 1;
++		}
++		if (*p == ',') {
++			p++;
++		}
++	}
++	return 0;
++}
++
+ static int
+ s8hci_answered_here(uint16_t opcode)
+ {
+ 	return opcode == 0xfc18 /* update baud rate */ || opcode == 0xfc2e /* download minidriver */ ||
+-	       opcode == 0xfc4c /* write RAM */ || opcode == 0xfc4e /* launch RAM */;
++	       opcode == 0xfc4c /* write RAM */ || opcode == 0xfc4e /* launch RAM */ || s8hci_kept_by_bootarg(opcode);
+ }
+ 
+ /* Patch 0265: iOS holds the serial port either as the classic control (unit) or as the Skywalk channel (s8_bt_skywalk.c). */
+@@ -1727,6 +1765,15 @@
+ 		} else if (s8hci_rx_head[0] == 0x02 && s8hci_rx_pos == 4) {
+ 			s8hci_rx_len = 5u + (unsigned)(s8hci_rx_head[3] | (p[i] << 8));
+ 		}
++		/* patch 0270: count the LE meta events (advertising reports): the proof that the radio receives. No addresses are logged. */
++		if (s8hci_rx_head[0] == 0x04 && s8hci_rx_pos == 1 && p[i] == 0x3e) {
++			static unsigned meta;
++
++			meta++;
++			if (meta == 1 || meta == 10 || meta == 100 || meta % 500 == 0) {
++				printf("S8HCI: LE meta events so far: %u\n", meta);
++			}
++		}
+ 		s8hci_rx_pos++;
+ 		if (s8hci_rx_len != 0 && s8hci_rx_pos >= s8hci_rx_len) {
+ 			s8hci_rx_pos = 0;
