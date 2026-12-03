@@ -1,0 +1,206 @@
+--- a/iokit/Kernel/arm/SweetKeyStore.cpp
++++ b/iokit/Kernel/arm/SweetKeyStore.cpp
+@@ -26,6 +26,8 @@
+ #include <sys/proc.h>
+ #include <libkern/OSAtomic.h>
+ #include <pexpert/pexpert.h>
++#include <libkern/crypto/aes.h>
++#include "s8_keywrap.h"
+ 
+ /* Rate limiting of the per-call log (see externalMethod). */
+ static SInt32 sweet_aks_counts[32];
+@@ -176,6 +178,79 @@
+ 	       (uint32_t)args->structureOutputDescriptor->getLength() : args->structureOutputSize;
+ }
+ 
++/*
++ * aks_wrap_key (10) / aks_unwrap_key (11): securityd protects every keychain item key with these, so without them nothing can be saved in the
++ * keychain (bt7: bluetoothd exits right after a failed wrap of its identity key). Seen shapes: scalars (keybag handle, key class), a 32-byte key
++ * in, 40 bytes out = AES key wrap (RFC 3394). There is no secure element and no passcode here: the wrapping key is a constant in this file, so
++ * keychain items are NOT protected against anyone who reads the storage.
++ */
++static void
++sweet_aks_kw_encrypt(void *ctx, const uint8_t in[16], uint8_t out[16])
++{
++	static const uint8_t zero_iv[16] = {};
++
++	(void)aes_encrypt_cbc(in, zero_iv, 1, out, (aes_encrypt_ctx *)ctx);
++}
++
++static void
++sweet_aks_kw_decrypt(void *ctx, const uint8_t in[16], uint8_t out[16])
++{
++	static const uint8_t zero_iv[16] = {};
++
++	(void)aes_decrypt_cbc(in, zero_iv, 1, out, (aes_decrypt_ctx *)ctx);
++}
++
++static IOReturn
++sweet_aks_key_wrap(IOExternalMethodArguments *args, bool wrap)
++{
++	static const uint8_t kek[32] = {
++		0x53, 0x38, 0x20, 0x73, 0x74, 0x61, 0x6e, 0x64, 0x2d, 0x69, 0x6e, 0x20, 0x6b, 0x65, 0x79, 0x20,
++		0x77, 0x72, 0x61, 0x70, 0x70, 0x69, 0x6e, 0x67, 0x20, 0x6b, 0x65, 0x79, 0x2c, 0x20, 0x76, 0x31,
++	};
++	uint8_t in[S8_KW_MAX_PLAIN + 8], out[S8_KW_MAX_PLAIN + 8];
++	uint32_t len = args->structureInputDescriptor != NULL ?
++	    (uint32_t)args->structureInputDescriptor->getLength() : args->structureInputSize;
++	uint32_t outlen;
++	int rc;
++
++	if (len > sizeof(in) || len < (wrap ? 16u : 24u)) {
++		return kIOReturnBadArgument;
++	}
++	if (args->structureInputDescriptor != NULL) {
++		if (args->structureInputDescriptor->readBytes(0, in, len) != len) {
++			return kIOReturnVMError;
++		}
++	} else if (args->structureInput != NULL) {
++		memcpy(in, args->structureInput, len);
++	} else {
++		return kIOReturnBadArgument;
++	}
++	if (wrap) {
++		aes_encrypt_ctx e;
++
++		(void)aes_encrypt_key256(kek, &e);
++		rc = s8_kw_wrap(sweet_aks_kw_encrypt, &e, in, len, out);
++		outlen = len + 8;
++		bzero(&e, sizeof(e));
++	} else {
++		aes_decrypt_ctx d;
++
++		(void)aes_decrypt_key256(kek, &d);
++		rc = s8_kw_unwrap(sweet_aks_kw_decrypt, &d, in, len, out);
++		outlen = len - 8;
++		bzero(&d, sizeof(d));
++	}
++	IOReturn ret = rc == -1 ? kIOReturnBadArgument : rc != 0 ? kIOReturnNotPermitted : sweet_aks_struct_out(args, out, outlen);
++	/* an optional result scalar: the key class that was used = the one asked for */
++	if (ret == kIOReturnSuccess && args->scalarOutputCount >= 1) {
++		args->scalarOutput[0] = args->scalarInputCount >= 2 ? args->scalarInput[1] : 0;
++		args->scalarOutputCount = 1;
++	}
++	bzero(in, sizeof(in));
++	bzero(out, sizeof(out));
++	return ret;
++}
++
+ IOReturn
+ AppleKeyStoreUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *args,
+     __unused IOExternalMethodDispatch *dispatch, __unused OSObject *target,
+@@ -233,6 +308,10 @@
+ 		args->scalarOutputCount = 0;
+ 		ret = sweet_aks_device_state(args);
+ 		break;
++	case kAKSWrapKey:
++	case kAKSUnwrapKey:
++		ret = sweet_aks_key_wrap(args, selector == kAKSWrapKey);
++		break;
+ 	default:
+ 		ret = kIOReturnUnsupported;
+ 		break;
+--- /dev/null
++++ b/iokit/Kernel/arm/s8_keywrap.h
+@@ -0,0 +1,101 @@
++/* SPDX-License-Identifier: GPL-2.0-only
++ *
++ * AES key wrap (RFC 3394) over a caller-supplied single-block cipher. Used by the AppleKeyStore stand-in (kernel: iokit/Kernel/arm/s8_keywrap.h) for
++ * aks_wrap_key / aks_unwrap_key; host test: tools/keywrap-test.c.
++ */
++#ifndef S8_KEYWRAP_H
++#define S8_KEYWRAP_H
++
++#include <stdint.h>
++#include <stddef.h>
++
++#define S8_KW_MAX_PLAIN 128     /* bytes of key material, a multiple of 8 */
++
++typedef void (*s8_kw_block)(void *ctx, const uint8_t in[16], uint8_t out[16]);
++
++static const uint8_t s8_kw_iv[8] = { 0xa6, 0xa6, 0xa6, 0xa6, 0xa6, 0xa6, 0xa6, 0xa6 };
++
++/* out takes len + 8 bytes. Returns 0, or -1 for a bad length. */
++static inline int
++s8_kw_wrap(s8_kw_block encrypt, void *ctx, const uint8_t *in, size_t len, uint8_t *out)
++{
++	uint8_t a[8], b[16], c[16];
++	size_t n = len / 8, i, k;
++	unsigned int j;
++
++	if (len < 16 || len > S8_KW_MAX_PLAIN || (len & 7) != 0) {
++		return -1;
++	}
++	for (k = 0; k < 8; k++) {
++		a[k] = s8_kw_iv[k];
++	}
++	for (k = 0; k < len; k++) {
++		out[8 + k] = in[k];
++	}
++	for (j = 0; j < 6; j++) {
++		for (i = 1; i <= n; i++) {
++			uint64_t t = (uint64_t)n * j + i;
++
++			for (k = 0; k < 8; k++) {
++				b[k] = a[k];
++				b[8 + k] = out[8 * i + k];
++			}
++			encrypt(ctx, b, c);
++			for (k = 0; k < 8; k++) {
++				a[k] = c[k] ^ (uint8_t)(t >> (56 - 8 * k));
++				out[8 * i + k] = c[8 + k];
++			}
++		}
++	}
++	for (k = 0; k < 8; k++) {
++		out[k] = a[k];
++	}
++	return 0;
++}
++
++/* in holds len bytes (plain length + 8); out takes len - 8 bytes. Returns 0, -1 for a bad length, -2 when the integrity check fails (out is cleared). */
++static inline int
++s8_kw_unwrap(s8_kw_block decrypt, void *ctx, const uint8_t *in, size_t len, uint8_t *out)
++{
++	uint8_t a[8], b[16], c[16], bad = 0;
++	size_t n, i, k;
++	int j;
++
++	if (len < 24 || len > S8_KW_MAX_PLAIN + 8 || (len & 7) != 0) {
++		return -1;
++	}
++	n = len / 8 - 1;
++	for (k = 0; k < 8; k++) {
++		a[k] = in[k];
++	}
++	for (k = 0; k < 8 * n; k++) {
++		out[k] = in[8 + k];
++	}
++	for (j = 5; j >= 0; j--) {
++		for (i = n; i >= 1; i--) {
++			uint64_t t = (uint64_t)n * (unsigned int)j + i;
++
++			for (k = 0; k < 8; k++) {
++				b[k] = a[k] ^ (uint8_t)(t >> (56 - 8 * k));
++				b[8 + k] = out[8 * (i - 1) + k];
++			}
++			decrypt(ctx, b, c);
++			for (k = 0; k < 8; k++) {
++				a[k] = c[k];
++				out[8 * (i - 1) + k] = c[8 + k];
++			}
++		}
++	}
++	for (k = 0; k < 8; k++) {
++		bad |= a[k] ^ s8_kw_iv[k];
++	}
++	if (bad) {
++		for (k = 0; k < 8 * n; k++) {
++			out[k] = 0;
++		}
++		return -2;
++	}
++	return 0;
++}
++
++#endif

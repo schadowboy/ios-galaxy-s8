@@ -141,3 +141,9 @@ Verified so far: only that bt_probe.c compiles with the loader flags. Nothing ab
   the daemon writes to stdout/stderr (S8ERR lines, s8nctrace=2).
 - bt6 (0255): stderr shows no message for the exit-1 lives (the printed lines are only the address check, "Got local-mac-address"). So it is not an errx;
   the daemon logs the reason to os_log only. 0256 prints the user call chain at such an exit (S8EXITBT).
+- bt7 (0256): the exit-1 chain is entry+0x5cc -> FUN_100429030 -> ... -> FUN_100599048+0x39c -> FUN_100487df8 (error handler, exit 1). The step before it
+  (FUN_100594fac) reads the local identity keys from the keychain, creates missing ones and stores them. Right before each of the exits the kernel log has
+  "SWEET AKS: securityd sel 10 ... 2/32 out 1/40 -> 0xe00002c7": aks_wrap_key unsupported in the AppleKeyStore stand-in, so no keychain item can be saved
+  (system-wide, not only Bluetooth).
+- 0257: selectors 10/11 implemented (RFC 3394, host test 39 checks including the RFC 4.6 vector). The wrapping key is a constant in the kernel: keychain
+  contents are not protected on this port.
