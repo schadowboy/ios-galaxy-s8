@@ -158,3 +158,6 @@ attaching to the running dongle, ioctl channel only, logging the firmware versio
   PHY mode, properties, hardware channels and others refused). DHCP by the system still works.
 - 0273: BSSID, channel, RSSI, noise, PHY mode, rate, auth type, current network from the firmware; scan request -> firmware scan, results one per
   request, APPLE80211_M_SCAN_DONE as a kernel event (IO80211.framework reads vendor 1, class 6, subclass 1 from a PF_SYSTEM socket).
+- nat3 (0274): the join succeeded (keys installed) but the router answered the kernel's own DHCP request with NAK, and the code then created no
+  interface at all. 0276: in s8wifi=6 the IOKit en0 exists whenever the firmware is up and the kernel runs no DHCP client; state/SSID follow the link.
+- 0275: full logs for analysis: s8logenv=NAMES (iOS's log on stderr into the kernel log; libsystem_trace needs the AMFI policy bit 0x100).

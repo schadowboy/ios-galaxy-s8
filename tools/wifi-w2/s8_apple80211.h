@@ -152,17 +152,25 @@ s8a_get(int type, uint8_t *buf)
 	bzero(buf, S8A_BUF);
 	w[0] = S8A_VERSION;
 	switch (type) {
-	case S8A_IOC_SSID:                      /* version, length, 32 bytes */
-		w[1] = s8a_ssid(buf + 8);
+	case S8A_IOC_SSID: {                    /* version, length, 32 bytes */
+		struct s8wl_link l;
+
+		s8wl_link_get(&l);
+		w[1] = l.valid ? s8a_ssid(buf + 8) : 0;
 		return 8 + 32;
+	}
 	case S8A_IOC_CARD_CAPABILITIES:         /* version, capability bit map */
 		buf[4] = 0xeb;                  /* WEP, TKIP, AES-CCM, power management, ... (the map itlwm gives Apple's daemons) */
 		buf[5] = 0x7e;
 		buf[6] = 0x03;
 		return 4 + 11;
-	case S8A_IOC_STATE:
-		w[1] = 4;                       /* run: the kernel joined before the interface existed */
+	case S8A_IOC_STATE: {
+		struct s8wl_link l;
+
+		s8wl_link_get(&l);
+		w[1] = l.valid ? 4 : 0;         /* run while associated, otherwise initial */
 		return 8;
+	}
 	case S8A_IOC_OP_MODE:
 		w[1] = 1;                       /* station */
 		return 8;

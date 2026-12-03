@@ -1,0 +1,73 @@
+--- a/bsd/dev/s8_wifi.c
++++ b/bsd/dev/s8_wifi.c
+@@ -2598,6 +2598,7 @@
+ static uint8_t w7_rx[640];		/* one received IPv4 packet for the DHCP client (W7) */
+ static uint32_t w7_xid;
+ static struct dhcp_reply w7_rep, w7_tmp;
++static int w4_no_dhcp;
+ static int w7_wait, w7_got, w7_want, w7_ok;	/* w7_wait: a DHCP exchange is running; w7_got: the reply type that arrived; w7_ok: we have a lease */
+ static void (*w5_sink)(uintptr_t b, uint32_t len);	/* the network interface (kernel only, s8_en0.c): takes every received frame */
+ static uint32_t w6_tx_posted, w6_tx_done;		/* TX buffers in flight: posted minus completed */
+@@ -3141,7 +3142,7 @@
+ 			}
+ 			kv("W6: handshake state (0 no message 1, 1 message 2 sent, 2 keys installed)", (uint32_t)w6_state);
+ 			kv("W6: deauth/disassoc events so far", w4_down);
+-			if (w6_state == 2)
++			if (w6_state == 2 && !w4_no_dhcp)
+ 				w7_dhcp();
+ 		}
+ 		for (i = 0; i < 16; i++)	/* every WLC event type seen so far (type << 32 | count) */
+@@ -3937,11 +3938,19 @@
+ 		wifi_w3(s8wk_kv, s8wk_out, s8wk_flush);
+ 	}
+ 	if (mode >= 4 && w2_ready) {
++		w4_no_dhcp = mode >= 6;         /* iOS runs DHCP itself on the IOKit interface; a second client with the same address confuses the router */
+ 		/* WPA2-PSK join with wifissid=/wifipsk= from the boot line (a space in a value is written %20); only lengths are printed */
+ 		wifi_w4(s8wk_kv, s8wk_out, s8wk_flush, PE_boot_args());
+ 	}
+-	if (mode >= 5 && w7_ok) {
+-		s8en_run(mode >= 6);    /* en0 (5: plain BSD interface, 6: IOKit driver); keeps the data path running, does not return */
++	/*
++	 * en0 (5: plain BSD interface, which needs the kernel's own DHCP lease; 6: IOKit driver). Patch 0276: the IOKit interface exists whenever the
++	 * firmware is up: iOS asks for its own address, and without a join it can still scan (nat3: the router refused the kernel's DHCP request after a
++	 * good WPA2 join, and iOS got no interface at all). Keeps the data path running, does not return.
++	 */
++	if (mode >= 6 && w2_ready) {
++		s8en_run(1);
++	} else if (mode == 5 && w7_ok) {
++		s8en_run(0);
+ 	}
+ 	return 0;
+ }
+--- a/iokit/IOKit/network/s8_apple80211.h
++++ b/iokit/IOKit/network/s8_apple80211.h
+@@ -152,17 +152,25 @@
+ 	bzero(buf, S8A_BUF);
+ 	w[0] = S8A_VERSION;
+ 	switch (type) {
+-	case S8A_IOC_SSID:                      /* version, length, 32 bytes */
+-		w[1] = s8a_ssid(buf + 8);
++	case S8A_IOC_SSID: {                    /* version, length, 32 bytes */
++		struct s8wl_link l;
++
++		s8wl_link_get(&l);
++		w[1] = l.valid ? s8a_ssid(buf + 8) : 0;
+ 		return 8 + 32;
++	}
+ 	case S8A_IOC_CARD_CAPABILITIES:         /* version, capability bit map */
+ 		buf[4] = 0xeb;                  /* WEP, TKIP, AES-CCM, power management, ... (the map itlwm gives Apple's daemons) */
+ 		buf[5] = 0x7e;
+ 		buf[6] = 0x03;
+ 		return 4 + 11;
+-	case S8A_IOC_STATE:
+-		w[1] = 4;                       /* run: the kernel joined before the interface existed */
++	case S8A_IOC_STATE: {
++		struct s8wl_link l;
++
++		s8wl_link_get(&l);
++		w[1] = l.valid ? 4 : 0;         /* run while associated, otherwise initial */
+ 		return 8;
++	}
+ 	case S8A_IOC_OP_MODE:
+ 		w[1] = 1;                       /* station */
+ 		return 8;
