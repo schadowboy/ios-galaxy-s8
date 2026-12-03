@@ -89,6 +89,10 @@ def build(canvas=(FB_W, FB_H)):
     set_prop(chosen, 'dram-size', mkadt.u64(DRAM_SIZE))
     set_prop(chosen, 'firmware-version', mkadt.cstr('dreamlte-entry'))
     set_prop(chosen, 'system-firmware-version', mkadt.cstr('dreamlte-entry'))
+    # Item #19: libMobileGestalt answers the "bluetooth" capability (Settings shows its Bluetooth row only with it) from this value, falling
+    # back to local-mac-address of a service named "bluetooth", which the kernel publishes later in the boot. Six non-zero bytes; the same
+    # locally administered stand-in address as the kernel's (patch 0254).
+    set_prop(chosen, 'mac-address-bluetooth0', bytes((0x02, 0x53, 0x38, 0x42, 0x54, 0x01)))
     cpus = child(root, 'cpus')
     cpu0 = child(cpus, 'cpu0')
     for key, value in cpu_node(0):
