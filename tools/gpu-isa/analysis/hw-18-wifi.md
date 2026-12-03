@@ -151,3 +151,6 @@ attaching to the running dongle, ioctl channel only, logging the firmware versio
   an interface counts as infrastructure when IO80211InterfaceRole = Infrastructure. So no IO80211Family driver stack is needed for requests.
 - 0269 (tools/wifi-w2/s8_apple80211.h): both properties on en0, the two ioctls answered for the basic get requests, every request logged
   (no data of associate / key requests). First step; events, scan and associate are still to do.
+- nat1 (0269): wifid watches IOPropertyMatch {IO80211InterfaceRole: Infrastructure} but sent no request. Its callback (decompiled FUN_10006e64c)
+  reads IOInterfaceName and takes the interface only when ioctl SIOCGIFMEDIA reports an IEEE 802.11 medium (ifm_current & 0xe0 == 0x80).
+  0271: en0 publishes kIOMediumIEEE80211Auto instead of the Ethernet medium.

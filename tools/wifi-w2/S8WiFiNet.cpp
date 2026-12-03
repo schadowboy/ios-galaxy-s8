@@ -85,7 +85,8 @@ S8WiFiNet::start(IOService *provider)
 		return false;
 	}
 	media = OSDictionary::withCapacity(1);
-	medium = IONetworkMedium::medium(kIOMediumEthernetAuto, S8NET_SPEED);
+	/* an IEEE 802.11 medium: wifid takes an interface only when SIOCGIFMEDIA says so (ifm_current & 0xe0 == IFM_IEEE80211; patch 0271) */
+	medium = IONetworkMedium::medium(kIOMediumIEEE80211Auto, S8NET_SPEED);
 	if (media == NULL || medium == NULL) {
 		return false;
 	}
