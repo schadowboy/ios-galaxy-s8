@@ -201,3 +201,5 @@ Verified so far: only that bt_probe.c compiles with the loader flags. Nothing ab
   Open: (a) NO advertising report or other event was ever received, so radio reception is unproven (suspects: iPhone RF / coexistence tables sent
   by fd98 / fce2 / fce9; WLAN side of the combo chip); (b) TIOCGETA / TIOCSETA arrive on the sk control too and return ENOPROTOOPT (harmless so far);
   (c) not tested together with Wi-Fi (s8wifi) in one boot; (d) line stays at 115200 baud, polled.
+- both1 (kernel out-v265, Wi-Fi s8wifi=6 + Bluetooth s8bt=2 in one boot): both work together: en0 gets its address and passes ~2000 frames each way
+  in 110 s (rx drops ~15 %, the known queue limit), bluetoothd runs its Skywalk channel, no panic.
