@@ -136,3 +136,6 @@ Verified so far: only that bt_probe.c compiles with the loader flags. Nothing ab
 - bt4 (0253): bluetoothd now finds "bluetooth" and still exits 0 right after. Its startup (decompile usr_sbin_bluetoothd, entry @1000266bc,
   FUN_100027920): reads CFData "local-mac-address" from the entry (IORegistryEntrySearchCFProperty, IODeviceTree); all zero -> errx(0, "No bluetooth on
   this device"). Then: /dev/cu.bluetooth or /dev/uart.bluetooth must exist. 0254 adds a locally administered stand-in address (02:53:38:42:54:01).
+- bt5 (0254): the address check passes (first life exit 0, 13 later lives exit 1). The daemon now looks up /dev/cu.bluetooth, opens AppleKeyStore, reads
+  IODeviceTree:/product, opens its LE device databases, then exits 1 without ever opening the serial port. Which of its exit paths: unknown. 0255 logs what
+  the daemon writes to stdout/stderr (S8ERR lines, s8nctrace=2).

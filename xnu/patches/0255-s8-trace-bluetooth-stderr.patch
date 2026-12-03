@@ -1,0 +1,52 @@
+--- a/bsd/kern/sys_generic.c
++++ b/bsd/kern/sys_generic.c
+@@ -91,6 +91,7 @@
+ #include <sys/ev.h>
+ #include <sys/user.h>
+ #include <sys/kdebug.h>
++#include <pexpert/pexpert.h>
+ #include <sys/poll.h>
+ #include <sys/event.h>
+ #include <sys/eventvar.h>
+@@ -698,9 +699,41 @@
+ 	return writev_internal(p, fd, uio, flags, puguard, retval);
+ }
+ 
++/* S8: what the Bluetooth daemons print before they give up (their stderr goes nowhere under launchd); boot-arg s8nctrace=2 */
++static void
++s8_trace_bt_stderr(struct proc *p, int fd, user_addr_t buf, user_size_t nbyte)
++{
++	static int mode = -1, lines;
++	char text[201];
++	size_t n = nbyte < sizeof(text) - 1 ? (size_t)nbyte : sizeof(text) - 1;
++
++	if (mode < 0) {
++		int v = 0;
++
++		(void)PE_parse_boot_argn("s8nctrace", &v, sizeof(v));
++		mode = v;
++	}
++	if (mode != 2 || (fd != 1 && fd != 2) || n == 0 || lines >= 200 ||
++	    (strncmp(p->p_comm, "blue", 4) != 0 && strncmp(p->p_comm, "Blue", 4) != 0)) {
++		return;
++	}
++	if (copyin(buf, text, n) != 0) {
++		return;
++	}
++	text[n] = '\0';
++	for (size_t i = 0; i < n; i++) {
++		if (text[i] == '\n' || text[i] == '\r') {
++			text[i] = ' ';
++		}
++	}
++	lines++;
++	printf("S8ERR: %s fd %d: %s\n", p->p_comm, fd, text);
++}
++
+ int
+ write_nocancel(struct proc *p, struct write_nocancel_args *uap, user_ssize_t *retval)
+ {
++	s8_trace_bt_stderr(p, uap->fd, uap->cbuf, uap->nbyte);
+ 	return write_internal(p, uap->fd, uap->cbuf, uap->nbyte, (off_t)-1, 0,
+ 	           NULL, retval);
+ }
