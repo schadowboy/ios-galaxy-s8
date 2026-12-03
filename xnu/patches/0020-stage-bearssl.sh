@@ -7,8 +7,16 @@ bearssl_sha=7bea48e5e850ab4cafbe68d3765cdaba13a86d6f
 bearssl_tmp=$(mktemp -d)
 trap 'rm -rf "$bearssl_tmp"' EXIT
 git init -q "$bearssl_tmp"
-git -C "$bearssl_tmp" fetch -q --depth 1 \
-    https://www.bearssl.org/git/BearSSL "$bearssl_sha"
+if ! git -C "$bearssl_tmp" fetch -q --depth 1 \
+    https://www.bearssl.org/git/BearSSL "$bearssl_sha"; then
+    # bearssl.org down (HTTP 502 on 2026-12-03): use the committed copy of the same files, already staged from this commit
+    bearssl_tar=${SWEET_BEARSSL_TAR:-$(dirname "${BASH_SOURCE[0]}")/sweet_bearssl.tar.gz}
+    [[ -f $bearssl_tar ]] || { echo "BearSSL: fetch failed and no fallback at $bearssl_tar" >&2; exit 1; }
+    [[ ! -e libkern/crypto/sweet_bearssl ]] || { echo "refusing to overwrite existing AES source" >&2; exit 1; }
+    tar -xzf "$bearssl_tar" -C libkern/crypto
+    echo "Staged BearSSL ($bearssl_sha) for SWEET from the committed copy"
+    exit 0
+fi
 git -C "$bearssl_tmp" checkout -q FETCH_HEAD
 [[ "$(git -C "$bearssl_tmp" rev-parse HEAD)" == "$bearssl_sha" ]]
 python3 - "$bearssl_tmp" <<'PY'
