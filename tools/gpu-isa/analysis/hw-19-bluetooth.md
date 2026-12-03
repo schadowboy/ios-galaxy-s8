@@ -193,3 +193,5 @@ Verified so far: only that bt_probe.c compiles with the loader flags. Nothing ab
   reception unproven.
 - Next: the proper port stand-in (kernel control com.apple.uart.sk.bluetooth + a Skywalk nexus: setsockopt 0x800c5414 {slot 1024, tx 63, rx 63},
   getsockopt 0x40105412 returns the nexus instance uuid, then os_channel_create(uuid, port 0), kqueue on the channel fd).
+- 0265: Skywalk form of the port (tools/bt-probe/s8_bt_skywalk.c): control com.apple.uart.sk.bluetooth + a kernel pipe nexus (anonymous, 64 slots,
+  2 KiB buffers; slots filled to 1024) wired to the same HCI code as the classic control. The 0264 test aid is removed again. Not yet run.
