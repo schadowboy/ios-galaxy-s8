@@ -218,3 +218,8 @@ attaching to the running dongle, ioctl channel only, logging the firmware versio
   422 were not the (only) cause. Found: _Apple80211BindToInterfaceWithIOCTL reads request 12 as 13 bytes of bare bit map into the handle,
   and _performAssociation needs byte 1 bit 5 for a network with an RSN element; our reply had a version first, byte 1 = 0. Fix 0291
   (0289 stays needed for transition networks: SAE bit is clear). Not yet confirmed on the phone.
+
+## 2026-12-05 15:30, image wjoin1 (kernel 5f64ae8, with 0291)
+- Join from Settings to a phone hotspot in WPA2 mode (2.4 GHz): iOS now sends ASSOCIATE (592 bytes, auth 1/8, 32-byte PMK); no -3903.
+- Firmware: AUTH ok, link up, ASSOC status 0; no EAPOL message 1 arrived; both 0284 retries got SET_SSID status 3; join failed after 12 s,
+  handshake state 0, no deauth. The successful kernel-started join (jtest1, router) got EAPOL_MSG right after ASSOC. Cause not known.
