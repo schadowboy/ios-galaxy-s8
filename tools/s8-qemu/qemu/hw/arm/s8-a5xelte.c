@@ -24,6 +24,7 @@
 #include "hw/misc/unimp.h"
 #include "hw/misc/s8-devices.h"
 #include "hw/intc/arm_gic_common.h"
+#include "migration/vmstate.h"
 #include "system/reset.h"
 #include "system/runstate.h"
 #include "system/system.h"
@@ -178,11 +179,27 @@ static void s8_stub_init(Object *obj)
     sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->iomem);
 }
 
+static const VMStateDescription vmstate_s8_stub = {
+    .name = TYPE_S8_STUB,
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32_ARRAY(regs, S8StubState, 0x1000 / 4),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
+static void s8_stub_class_init(ObjectClass *oc, const void *data)
+{
+    DEVICE_CLASS(oc)->vmsd = &vmstate_s8_stub;
+}
+
 static const TypeInfo s8_stub_info = {
     .name = TYPE_S8_STUB,
     .parent = TYPE_SYS_BUS_DEVICE,
     .instance_size = sizeof(S8StubState),
     .instance_init = s8_stub_init,
+    .class_init = s8_stub_class_init,
 };
 
 static void s8_stub_create(hwaddr base, const S8StubInit *init)
@@ -211,6 +228,21 @@ static const MemoryRegionOps s8_pmu_ops = {
     .valid = { .min_access_size = 4, .max_access_size = 4 },
 };
 
+static const VMStateDescription vmstate_s8_pmu = {
+    .name = TYPE_S8_PMU,
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32_ARRAY(regs, S8PmuState, S8_PMU_SIZE / 4),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
+static void s8_pmu_class_init(ObjectClass *oc, const void *data)
+{
+    DEVICE_CLASS(oc)->vmsd = &vmstate_s8_pmu;
+}
+
 static void s8_pmu_init(Object *obj)
 {
     S8PmuState *s = S8_PMU(obj);
@@ -225,6 +257,7 @@ static const TypeInfo s8_pmu_info = {
     .parent = TYPE_SYS_BUS_DEVICE,
     .instance_size = sizeof(S8PmuState),
     .instance_init = s8_pmu_init,
+    .class_init = s8_pmu_class_init,
 };
 
 /* ---------------------------------------------------------------------- */

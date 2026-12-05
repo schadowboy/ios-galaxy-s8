@@ -116,6 +116,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(ExynosUfsState, EXYNOS_UFS)
 #define NUM_SLOTS       16
 #define NUM_TM_SLOTS    4
 #define MAX_XFER        (64u * MiB)
+#define MIB_SAVE_MAX    256
 
 #define WLUN_REPORT     0x81
 #define WLUN_DEVICE     0xd0
@@ -152,6 +153,8 @@ struct ExynosUfsState {
 
     /* UIC MIB (key = attr<<16 | selector) */
     GHashTable *mib;
+    /* the MIB flattened for snapshots (filled by pre_save, read back by post_load) */
+    uint32_t mib_n, mib_key[MIB_SAVE_MAX], mib_val[MIB_SAVE_MAX];
 
     /* device */
     uint64_t lun_blocks;
@@ -1171,10 +1174,89 @@ static const Property ufs_props[] = {
     DEFINE_PROP_UINT32("cap", ExynosUfsState, cap, 0x1303ff0f),
 };
 
+/* ---------------------------------------------------------------- snapshots
+ * loadvm resets the machine first; without this the controller came back in its power-on state under a running guest and every
+ * command failed (OCS 0xf), killing whatever paged in next. Commands complete synchronously, so there is nothing in flight to save.
+ */
+static int ufs_pre_save(void *opaque)
+{
+    ExynosUfsState *s = opaque;
+    GHashTableIter it;
+    gpointer k, v;
+
+    s->mib_n = 0;
+    g_hash_table_iter_init(&it, s->mib);
+    while (g_hash_table_iter_next(&it, &k, &v)) {
+        if (s->mib_n >= MIB_SAVE_MAX) {
+            error_report("exynos-ufs: more than %d MIB attributes, cannot snapshot", MIB_SAVE_MAX);
+            return -EINVAL;
+        }
+        s->mib_key[s->mib_n] = GPOINTER_TO_UINT(k);
+        s->mib_val[s->mib_n] = GPOINTER_TO_UINT(v);
+        s->mib_n++;
+    }
+    return 0;
+}
+
+static int ufs_post_load(void *opaque, int version_id)
+{
+    ExynosUfsState *s = opaque;
+
+    if (s->mib_n > MIB_SAVE_MAX) {
+        return -EINVAL;
+    }
+    g_hash_table_remove_all(s->mib);
+    for (uint32_t i = 0; i < s->mib_n; i++) {
+        g_hash_table_insert(s->mib, GUINT_TO_POINTER(s->mib_key[i]), GUINT_TO_POINTER(s->mib_val[i]));
+    }
+    ufs_update_irq(s);
+    return 0;
+}
+
+static const VMStateDescription vmstate_ufs = {
+    .name = TYPE_EXYNOS_UFS,
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .pre_save = ufs_pre_save,
+    .post_load = ufs_post_load,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32(is, ExynosUfsState),
+        VMSTATE_UINT32(ie, ExynosUfsState),
+        VMSTATE_UINT32(hcs, ExynosUfsState),
+        VMSTATE_UINT32(hce, ExynosUfsState),
+        VMSTATE_UINT32(ahit, ExynosUfsState),
+        VMSTATE_UINT32(utriacr, ExynosUfsState),
+        VMSTATE_UINT32(utrlba, ExynosUfsState),
+        VMSTATE_UINT32(utrlbau, ExynosUfsState),
+        VMSTATE_UINT32(utrldbr, ExynosUfsState),
+        VMSTATE_UINT32(utrlrsr, ExynosUfsState),
+        VMSTATE_UINT32(utrlcnr, ExynosUfsState),
+        VMSTATE_UINT32(utmrlba, ExynosUfsState),
+        VMSTATE_UINT32(utmrlbau, ExynosUfsState),
+        VMSTATE_UINT32(utmrldbr, ExynosUfsState),
+        VMSTATE_UINT32(utmrlrsr, ExynosUfsState),
+        VMSTATE_UINT32(uiccmd, ExynosUfsState),
+        VMSTATE_UINT32_ARRAY(ucmdarg, ExynosUfsState, 3),
+        VMSTATE_UINT32_ARRAY(uec, ExynosUfsState, 5),
+        VMSTATE_UINT8_ARRAY(vs, ExynosUfsState, VS_SIZE),
+        VMSTATE_UINT8_ARRAY(unipro, ExynosUfsState, UNIPRO_SIZE),
+        VMSTATE_UINT32_ARRAY(ufsp, ExynosUfsState, UFSP_SIZE / 4),
+        VMSTATE_BOOL(dev_active, ExynosUfsState),
+        VMSTATE_UINT8_ARRAY(flags, ExynosUfsState, 256),
+        VMSTATE_UINT32_ARRAY(attrs, ExynosUfsState, 256),
+        VMSTATE_UINT8_ARRAY(sense, ExynosUfsState, 18),
+        VMSTATE_UINT32(mib_n, ExynosUfsState),
+        VMSTATE_UINT32_ARRAY(mib_key, ExynosUfsState, MIB_SAVE_MAX),
+        VMSTATE_UINT32_ARRAY(mib_val, ExynosUfsState, MIB_SAVE_MAX),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
 static void ufs_class_init(ObjectClass *oc, const void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(oc);
 
+    dc->vmsd = &vmstate_ufs;
     dc->realize = ufs_realize;
     device_class_set_legacy_reset(dc, ufs_dev_reset);
     device_class_set_props(dc, ufs_props);

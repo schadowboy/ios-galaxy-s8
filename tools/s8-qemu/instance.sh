@@ -23,7 +23,10 @@ start)
 	DISK=$1; CPUS=$2; shift 2
 	mkdir -p $S8_WORK/run $OUT
 	export S8_DISK_BASE=$DISK QCPUS=$CPUS KERNEL S8_AGXARGS="" S8_TOUCH="" S8_QEMU=$BUILD/qemu-system-aarch64 PATH="$PATH:$BUILD"
-	cd $HERE && exec timeout $(( ${S8_MINUTES:-230} * 60 )) bash run.sh --headless --fresh --smp 4 --bootargs "msgbuf=1048576 s8touch2=2 slto_us=5000000 tlto_us=5000000 $*" -- -action reboot=shutdown,shutdown=pause ${S8_EXTRA:-}
+	# S8_SNAP=name resumes a saved snapshot (instance.sh NAME save name) instead of booting a fresh disk overlay
+	DISKMODE=--fresh
+	[ -n "${S8_SNAP:-}" ] && DISKMODE="--snapshot $S8_SNAP"
+	cd $HERE && exec timeout $(( ${S8_MINUTES:-230} * 60 )) bash run.sh --headless $DISKMODE --smp 4 --bootargs "msgbuf=1048576 s8touch2=2 slto_us=5000000 tlto_us=5000000 $*" -- -action reboot=shutdown,shutdown=pause ${S8_EXTRA:-}
 	;;
 shot)
 	$Q screendump $S8_WORK/shot.ppm && python3 -I $HERE/devices/ppm2small.py $S8_WORK/shot.ppm "$1" ;;
@@ -35,6 +38,8 @@ key)
 	$Q key $1 400 ;;
 log)
 	python3 -I $HERE/devices/msgbuf.py $KERNEL "$1" -s $S8_WORK/run/qmp.sock ;;
+save)
+	$Q hmp "savevm $1" ;;
 stop)
 	$Q raw quit >/dev/null 2>&1 || true ;;
 *)
