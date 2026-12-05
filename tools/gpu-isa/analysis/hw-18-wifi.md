@@ -237,3 +237,7 @@ attaching to the running dongle, ioctl channel only, logging the firmware versio
 - Ruled out as cause: iOS request, Bluetooth, power saving, event flood, weak signal (failed at -15 dBm too), wrong calibration file
   (staged file is identical to the prep of nvram.txt_r02j_b0, the variant the chip's vendor ID selects).
 - Open suspicion (not shown): 2.4 GHz transmit path. Next: counters and single-chain joins (wx6-wx8).
+- wx6-wx9, wx11 (hotspot): counters request #41 refused; txchain 1 or 2 (wx7: one auth frame got no ACK, retry ok), btc_mode 0 set at
+  run time, mpc 0: all the same failure. wx10 invalid (nmode refused, BCME_NOTDOWN).
+- Console in wx8/wx9/wx11: "dngl_sendpkt: dropped pkt" within 6 ms of "txpwr advertised by STA" (association response), where message 1
+  is due. 8 event buffers; seven events arrive in that burst. Hypothesis (not shown): message 1 finds no free event buffer. Test: wx12.
