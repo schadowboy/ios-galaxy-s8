@@ -29,7 +29,7 @@ if [ $MODE = ram ]; then
     [ -f $S8_WORK/run/latest/serial.log ] && tail -n 60 $S8_WORK/run/latest/serial.log
     exit 1
   fi
-  python3 -I "$HERE/devices/qmp.py" pmemsave 0x92180000 0x80000 "$TMP/klog.bin" || exit 1
+  python3 -I "$HERE/devices/qmp.py" -s "$S8_WORK/run/qmp.sock" pmemsave 0x92180000 0x80000 "$TMP/klog.bin" || exit 1
   python3 -I - "$TMP/klog.bin" <<'PY' | emit
 import struct, sys
 d = open(sys.argv[1], 'rb').read()

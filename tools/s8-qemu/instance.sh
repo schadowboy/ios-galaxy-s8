@@ -23,7 +23,7 @@ start)
 	DISK=$1; CPUS=$2; shift 2
 	mkdir -p $S8_WORK/run $OUT
 	export S8_DISK_BASE=$DISK QCPUS=$CPUS KERNEL S8_AGXARGS="" S8_TOUCH="" S8_QEMU=$BUILD/qemu-system-aarch64 PATH="$PATH:$BUILD"
-	cd $HERE && exec timeout $(( ${S8_MINUTES:-230} * 60 )) bash run.sh --headless --fresh --smp 4 --bootargs "msgbuf=1048576 s8touch2=2 $*"
+	cd $HERE && exec timeout $(( ${S8_MINUTES:-230} * 60 )) bash run.sh --headless --fresh --smp 4 --bootargs "msgbuf=1048576 s8touch2=2 $*" -- ${S8_EXTRA:-}
 	;;
 shot)
 	$Q screendump $S8_WORK/shot.ppm && python3 -I $HERE/devices/ppm2small.py $S8_WORK/shot.ppm "$1" ;;
