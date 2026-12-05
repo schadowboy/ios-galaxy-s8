@@ -1,0 +1,203 @@
+S8: radio readouts during a join, byte-string and radio-down switches, join pinned to a channel (s8wljchan).
+
+--- a/bsd/dev/s8_wifi.c
++++ b/bsd/dev/s8_wifi.c
+@@ -1147,6 +1147,7 @@
+  */
+ extern char *PE_boot_args(void);
+ static uint32_t w4_arg(const char *cl, const char *key, char *dst, uint32_t max);
++static int w4_hex(char c);
+ 
+ /* next "name[:value]" of a list; returns 0 at the end */
+ static int s8k_next(const char **p, char *name, uint32_t max, uint32_t *val)
+@@ -1195,10 +1196,18 @@
+ 			c = c * 10 + (uint32_t)(name[i] - '0');
+ 		*cmd = c;
+ 	} else {
+-		while (name[n] && n < 32)
++		while (name[n] && name[n] != '!' && n < 32)
+ 			buf[n] = (uint8_t)name[n], n++;
++		i = n;
+ 		buf[n++] = 0;
+ 		*cmd = get ? 262u /* WLC_GET_VAR */ : 263u /* WLC_SET_VAR */;
++		if (!get && name[i] == '!') {    /* patch 0294: name!HEXBYTES */
++			uint32_t k;
++
++			for (k = i + 1; w4_hex(name[k]) >= 0 && w4_hex(name[k + 1]) >= 0 && n < 47; k += 2)
++				buf[n++] = (uint8_t)((w4_hex(name[k]) << 4) | w4_hex(name[k + 1]));
++			return n;
++		}
+ 	}
+ 	if (!get)
+ 		for (i = 0; i < 4; i++)
+@@ -1217,6 +1226,9 @@
+ 
+ 	if (w4_arg(PE_boot_args(), "s8wlpre=", list, sizeof(list)) == 0)
+ 		return;
++	bzero(buf, 4);
++	rc = w2_ioctl(3u /* WLC_DOWN */, "s8wlpre down", buf, 4, 4, 4, 2500, &rs);   /* patch 0294; WLC_UP follows */
++	w3_status("WLC_DOWN", rc, &rs);
+ 	while (s8k_next(&p, name, sizeof(name), &val)) {
+ 		n = s8k_build(name, val, 0, buf, &cmd);
+ 		rc = w2_ioctl(cmd, "s8wlpre", buf, n, n, n, 2500, &rs);
+@@ -4060,6 +4072,88 @@
+ 	s8net_event(4);                 /* APPLE80211_M_LINK_CHANGED */
+ }
+ 
++/*
++ * Patch 0294: what the radio hears during a join. Read a moment after the join request, before the first retry, on success and on failure:
++ * signal strength and channel of the joined access point, whether the firmware names one, and the firmware's radio counters (every non-zero
++ * word, index=value; decoded off the phone with wlioctl.h). No addresses are printed. s8en_lock held.
++ */
++static void
++s8k_stats(const char *when)
++{
++	static const uint8_t z[12];
++	uint8_t q[16];
++	uintptr_t b;
++	uint32_t i, w, n = 0, idx[6], val[6], total = 0;
++
++	b = s8en_wlc(127u /* WLC_GET_RSSI */, z, sizeof(z), sizeof(z), sizeof(z), NULL);
++	printf("S8K: %s: rssi %d%s\n", when, b != 0 ? (int)w3_u32(b) : 0, b != 0 ? "" : " (refused)");
++	b = s8en_wlc(23u /* WLC_GET_BSSID */, z, 8, 8, 8, NULL);
++	printf("S8K: %s: access point %s\n", when, b != 0 ? "named" : "none");
++	b = s8en_wlc(29u /* WLC_GET_CHANNEL */, z, 12, 12, 12, NULL);
++	if (b != 0) {
++		printf("S8K: %s: channel hw %u target %u scan %u\n", when, w3_u32(b), w3_u32(b + 4), w3_u32(b + 8));
++	}
++	bzero(q, sizeof(q));
++	memcpy(q, "chanspec", 9);
++	b = s8en_wlc(262u /* WLC_GET_VAR */, q, 9, 9, 16, NULL);
++	if (b != 0) {
++		printf("S8K: %s: chanspec 0x%x\n", when, w3_u32(b) & 0xffffu);
++	}
++	bzero(q, sizeof(q));
++	memcpy(q, "counters", 9);
++	b = s8en_wlc(262u /* WLC_GET_VAR */, q, 9, 9, 1600, &total);
++	if (b == 0) {
++		printf("S8K: %s: counters refused\n", when);
++		return;
++	}
++	if (total > 1600) {
++		total = 1600;
++	}
++	printf("S8K: %s: counters head 0x%x, %u bytes\n", when, w3_u32(b), total);
++	for (i = 1; i < total / 4; i++) {
++		w = w3_u32(b + 4 * i);
++		if (w == 0) {
++			continue;
++		}
++		idx[n] = i;
++		val[n] = w;
++		if (++n == 6) {
++			printf("S8K: c %u=%x %u=%x %u=%x %u=%x %u=%x %u=%x\n", idx[0], val[0], idx[1], val[1], idx[2], val[2], idx[3], val[3], idx[4], val[4],
++			    idx[5], val[5]);
++			n = 0;
++		}
++	}
++	for (i = 0; i < n; i++) {
++		printf("S8K: c %u=%x\n", idx[i], val[i]);
++	}
++}
++
++/* patch 0294: boot-arg s8wljchan=0xNNNN (a chanspec, e.g. 0x100b = 2.4 GHz channel 11, 20 MHz): name that one channel in the join request.
++ * wl_join_params: ssid (36), then wl_assoc_params_t { bssid[6] = ff: any, bssid_cnt u16 = 0, chanspec_num s32 = 1, chanspec u16 } */
++static uint32_t
++s8k_join_params(uint8_t *ss)
++{
++	char v[16], name[16];
++	const char *p = v;
++	uint32_t n, cs = 0;
++
++	if (w4_arg(PE_boot_args(), "s8wljchan=", v + 2, sizeof(v) - 2) == 0) {
++		return 36;
++	}
++	v[0] = 'c', v[1] = ':';
++	if (!s8k_next(&p, name, sizeof(name), &cs) || cs == 0 || cs > 0xffffu) {
++		return 36;
++	}
++	for (n = 36; n < 42; n++) {
++		ss[n] = 0xff;
++	}
++	ss[44] = 1;
++	ss[48] = (uint8_t)cs;
++	ss[49] = (uint8_t)(cs >> 8);
++	printf("S8K: join pinned to chanspec 0x%x\n", cs);
++	return 52;
++}
++
+ /* called once per round of the data path loop (s8en_lock not held) */
+ static void
+ s8en_join_service(uint64_t ms)
+@@ -4067,7 +4161,10 @@
+ 	static int wpa;
+ 	static uint64_t deadline, poll_at, retry_at;
+ 	static const uint8_t z[8];
+-	static uint8_t ss[36];          /* kept for the retries */
++	static uint8_t ss[52];          /* kept for the retries */
++	static uint32_t ss_len;         /* patch 0294 */
++	static uint64_t join_t0;
++	static int stats_n;
+ 	static uint32_t cons_at;        /* patch 0292: the firmware console's position when the join began */
+ 	static int asked;
+ 	int cmd, ok, set;
+@@ -4096,6 +4193,10 @@
+ 			bzero(w4_evn, sizeof(w4_evn));
+ 			asked = 0;
+ 			s8k_run("s8wlset=", 0);
++			s8k_stats("before");
++			ss_len = s8k_join_params(ss);
++			join_t0 = ms;
++			stats_n = 0;
+ 			bzero(&w6_sup, sizeof(w6_sup));
+ 			memcpy(w6_sup.spa, w6_mac, 6);
+ 			lck_mtx_lock(s8en_info_lock);
+@@ -4106,7 +4207,7 @@
+ 			set += s8en_set32(WLC_SET_WPA_AUTH, wpa ? W4_WPA2_AUTH_PSK : 0);
+ 			set += s8en_set32(WLC_SET_AUTH, 0);
+ 			set += s8en_set32(WLC_SET_WSEC, wpa ? W4_AES_ENABLED : 0);
+-			set += s8en_wlc(WLC_SET_SSID, ss, sizeof(ss), sizeof(ss), sizeof(ss), NULL) != 0;
++			set += s8en_wlc(WLC_SET_SSID, ss, ss_len, ss_len, ss_len, NULL) != 0;
+ 			printf("S8WIFI: join requested (name of %u bytes, %s): %d of 5 firmware settings accepted\n", ss[0], wpa ? "WPA2" : "open", set);
+ 			s8en_joining = 1;
+ 			deadline = ms + 12000;
+@@ -4126,6 +4227,12 @@
+ 		return;
+ 	}
+ 	poll_at = ms + 250;
++	if (stats_n < 2 && ms >= join_t0 + (stats_n ? 2700u : 1200u)) {   /* patch 0294 */
++		lck_mtx_lock(s8en_lock);
++		s8k_stats(stats_n ? "at 2.7 s" : "at 1.2 s");
++		lck_mtx_unlock(s8en_lock);
++		stats_n++;
++	}
+ 	/* patch 0284: an attempt can stall after the authentication step (join5: no association event, no handshake): ask again while nothing came */
+ 	if (ms >= retry_at && w6_state == 0 && ms + 2000 < deadline) {
+ 		char off[4];
+@@ -4138,7 +4245,7 @@
+ 		}
+ 		if (w4_arg(PE_boot_args(), "s8wlnoretry=", off, sizeof(off)) == 0 && (wpa || s8en_wlc(23u /* WLC_GET_BSSID */, z, 8, 8, 8, NULL) == 0)) {
+ 			(void)s8en_wlc(52u /* WLC_DISASSOC */, z, 0, 0, 0, NULL);
+-			set = s8en_wlc(WLC_SET_SSID, ss, sizeof(ss), sizeof(ss), sizeof(ss), NULL) != 0;
++			set = s8en_wlc(WLC_SET_SSID, ss, ss_len, ss_len, ss_len, NULL) != 0;
+ 			printf("S8WIFI: no handshake yet, asking to join again (%s)\n", set ? "accepted" : "refused");
+ 		}
+ 		lck_mtx_unlock(s8en_lock);
+@@ -4157,6 +4264,9 @@
+ 		lck_mtx_unlock(s8en_lock);
+ 		s8en_result = 1;
+ 		printf("S8WIFI: joined on request (link %s)\n", s8en_link.valid ? "up" : "not reported");
++		lck_mtx_lock(s8en_lock);
++		s8k_stats("joined");
++		lck_mtx_unlock(s8en_lock);
+ 		s8k_evcounts();
+ 		w2_console(w2_cons, cons_at, "W4: firmware console during the join: ");
+ 		s8net_event(9);         /* APPLE80211_M_ASSOC_DONE */
+@@ -4165,6 +4275,7 @@
+ 	} else if (ms >= deadline) {
+ 		s8en_joining = 0;
+ 		lck_mtx_lock(s8en_lock);
++		s8k_stats("at failure");
+ 		(void)s8en_wlc(52u /* WLC_DISASSOC */, z, 0, 0, 0, NULL);
+ 		s8en_link_poll();
+ 		lck_mtx_unlock(s8en_lock);
