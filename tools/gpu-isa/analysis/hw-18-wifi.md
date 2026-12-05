@@ -223,3 +223,5 @@ attaching to the running dongle, ioctl channel only, logging the firmware versio
 - Join from Settings to a phone hotspot in WPA2 mode (2.4 GHz): iOS now sends ASSOCIATE (592 bytes, auth 1/8, 32-byte PMK); no -3903.
 - Firmware: AUTH ok, link up, ASSOC status 0; no EAPOL message 1 arrived; both 0284 retries got SET_SSID status 3; join failed after 12 s,
   handshake state 0, no deauth. The successful kernel-started join (jtest1, router) got EAPOL_MSG right after ASSOC. Cause not known.
+- wjoin2 (same, Bluetooth off, s8bt=0): same failure (ASSOC ok, no message 1, SET_SSID 3 on retries). Bluetooth is not the cause.
+  Hotspot scanned on channel 11, association reported on channel 6. Successful joins on record that show a channel were 5 GHz (36).
