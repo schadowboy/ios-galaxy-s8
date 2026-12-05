@@ -200,7 +200,11 @@ def build(kernel_path, adt_path, cmdline, ramdisk_path=None, lz4=False):
     struct.pack_into('<8sII', out, 0, b'SWEETXNU', 1, len(pieces))
     struct.pack_into('<7Q', out, 0x10, virt_base, m['entry'], adt_off, len(adt_blob), kernel_end,
                      PHYS_BASE, MEM_SIZE)
-    cl = cmdline.encode()[:BOOT_LINE_LENGTH - 1]
+    cl = cmdline.encode()
+    # a longer line used to be cut without a word: the last switches of a test image silently did nothing (2026-12-03)
+    if len(cl) > BOOT_LINE_LENGTH - 1:
+        raise SystemExit('mkpayload: boot line is %d characters, %d too long; it would lose: %r'
+                         % (len(cl), len(cl) - (BOOT_LINE_LENGTH - 1), cl[BOOT_LINE_LENGTH - 1:].decode('latin1')))
     out[CMDLINE:CMDLINE + len(cl)] = cl
     for i, t in enumerate(seg_table):
         struct.pack_into('<4Q', out, SEG_TABLE + 32 * i, *t)
