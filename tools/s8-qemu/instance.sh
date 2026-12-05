@@ -35,7 +35,8 @@ tap)
 swipe)
 	python3 -I $HERE/devices/slowdrag.py $S8_WORK/run/qmp.sock $(px $1) $(py $2) $(px $3) $(py $4) ;;
 key)
-	$Q key $1 400 ;;
+	# short press: in a slow guest a 400 ms hold reads as press-and-hold (the side button then opens Siri)
+	$Q key $1 ${2:-150} ;;
 log)
 	python3 -I $HERE/devices/msgbuf.py $KERNEL "$1" -s $S8_WORK/run/qmp.sock ;;
 save)
