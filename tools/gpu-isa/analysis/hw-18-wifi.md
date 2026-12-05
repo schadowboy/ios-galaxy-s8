@@ -249,3 +249,8 @@ attaching to the running dongle, ioctl channel only, logging the firmware versio
   reading yet to compare). One earlier boot of this image was void: the Wi-Fi PCIe link did not come up (1 of 71 logged boots).
 - CORRECTION: wjoin2 did NOT rule Bluetooth out. s8bt=0 only removed the iOS stand-in; btprobe=5 still powered the chip and left its
   patch RAM running. Test with the chip untouched (btprobe=0 s8bt=0): wx14.
+- wx14 (Bluetooth chip never powered by us, btprobe=0 s8bt=0): same failure, and no coexistence message. Bluetooth is not the cause.
+- 0294 readouts. r1 (hotspot), 2.7 s after the join request: rssi -57, access point named, channel 11 (chanspec 0x100b): associated and
+  hearing it ("radio goes deaf" was wrong). Counters: unicast data frames from it rxdtucastmbss 2 at 2.7 s, 112 by failure, but rxframe 0
+  (none delivered); rxnobuf 8, rxf1ovfl 189, rxfrag frozen after 2.7 s. r2 (5 GHz reference): rxdtucastmbss 10 = rxframe 10.
+  Cause candidate: we post 32 host receive buffers; the firmware reports max_host_rxbufs 511. Fix 0295 (480 buffers at 0x8c100000).
