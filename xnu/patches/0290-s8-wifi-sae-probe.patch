@@ -1,0 +1,59 @@
+S8: ask the Wi-Fi firmware once whether it can do a WPA3 (SAE) login and log the answers.
+
+--- a/bsd/dev/s8_wifi.c
++++ b/bsd/dev/s8_wifi.c
+@@ -1098,6 +1098,45 @@
+ 	}
+ }
+ 
++/*
++ * Patch 0290: can this firmware do a WPA3 (SAE) login? Asked once, right after the radio is up, and only logged. Samsung's S8 driver has no
++ * SAE path to copy, so the firmware has to say it itself: its capability list, whether the SAE and external-authentication variables exist
++ * (status "unsupported" = unknown name), and whether it takes the SAE key management and authentication values. Both values are put back.
++ */
++static void w3_sae_probe(void)
++{
++	static const char *const names[] = { "wpa_auth", "sup_wpa", "mfp", "sae_password", "sae_pwe", "auth_status", "extsae" };
++	static const uint8_t z4[4] = { 0, 0, 0, 0 };
++	static const uint8_t sae_akm[4] = { 0, 0, 4, 0 };       /* WPA3_AUTH_SAE_PSK 0x40000 */
++	static const uint8_t sae_auth[4] = { 3, 0, 0, 0 };      /* 802.11 authentication: SAE */
++	struct w2_resp rs;
++	unsigned i;
++	int rc;
++
++	rc = w2_iovar("cap", WLC_GET_VAR_, 1024, 2500, &rs);
++	w3_status("SAE probe: cap", rc, &rs);
++	if (rc == 0 && rs.cmplt && rs.status == 0) {
++		uint32_t n = rs.resp_len > 1024 ? 1024 : rs.resp_len, o;
++
++		for (o = 0; o < n; o += 200) {
++			w2_out("W3: SAE cap: ");
++			w2_text(w3_resp(&rs) + o, n - o > 200 ? 200 : n - o);
++			w2_out("\n");
++		}
++	}
++	for (i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
++		rc = w2_iovar(names[i], WLC_GET_VAR_, 256, 2500, &rs);
++		w3_status(names[i], rc, &rs);
++	}
++	rc = w2_ioctl(165u, "SAE probe: SET_WPA_AUTH SAE", sae_akm, 4, 4, 4, 2500, &rs);
++	w3_status("SAE probe: SET_WPA_AUTH 0x40000", rc, &rs);
++	rc = w2_ioctl(22u, "SAE probe: SET_AUTH SAE", sae_auth, 4, 4, 4, 2500, &rs);
++	w3_status("SAE probe: SET_AUTH 3", rc, &rs);
++	(void)w2_ioctl(22u, "SAE probe: SET_AUTH back", z4, 4, 4, 4, 2500, &rs);
++	(void)w2_ioctl(165u, "SAE probe: SET_WPA_AUTH back", z4, 4, 4, 4, 2500, &rs);
++	w2_fl();
++}
++
+ /* 'country' get: wl_country_t { country_abbrev[4], rev s32, ccode[4] }; "#n" / "#a" = no CLM country data */
+ static void w3_get_country(const char *when)
+ {
+@@ -1737,6 +1776,8 @@
+ 		}
+ 	}
+ 	kv("W3: UP OK (GET_UP reads 1)", up_ok);
++	if (up_ok)
++		w3_sae_probe();                         /* patch 0290 */
+ 	w2_fl();
+ 
+ 	/* 4. diagnostics before the scan */
