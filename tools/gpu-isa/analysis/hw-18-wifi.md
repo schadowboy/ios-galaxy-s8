@@ -206,3 +206,11 @@ attaching to the running dongle, ioctl channel only, logging the firmware versio
   reset; 26 received frames dropped with a full queue.
 - Settings on the phone (hand9, same day): the number keys work now (see `tools/s8-qemu/docs/status-2026-12-05.md`), but no ASSOCIATE
   request reached the driver after the password entry.
+
+## 2026-12-05: join from Settings, and what the firmware says about WPA3
+- Join of a WPA2/WPA3 transition network from Settings: wifid "Failed to associate: -3903" right after request 422, no ASSOCIATE. iOS
+  prefers SAE; the driver has none. Kernel workaround 0289: offer iOS only the PSK suites, accept 422. Not yet confirmed by a join.
+- Probe 0290 on the phone (image probe1, kernel 2c22a69): capability list (75 words) names no SAE, supplicant or external-auth feature;
+  sup_wpa, sae_password, sae_pwe, auth_status, extsae = BCME_UNSUPPORTED. SET_WPA_AUTH 0x40000 and SET_AUTH 3 return OK, which only shows
+  the values are accepted. Samsung S8 wl_cfg80211.c (public tree) defines WPA3_AUTH_SAE_PSK but no SAE connect path was found.
+- So: no known way to do a real WPA3 login with this firmware. WPA3-only networks stay unsupported. Untried: other firmware builds.
