@@ -77,3 +77,12 @@ Both hunks failed ("patch failed: iokit/conf/files.arm64:19" and "iokit/KernelCo
 - files.arm64: after patch 0167 the S8 block reads S8Mali.cpp, S8Rtc.cpp, S8Scaler.cpp (S8Agx.cpp was removed), then SweetHID.cpp, IOHIDEvent.cpp, IOHIDEventServiceQueue.cpp; the S8Thermal.cpp line goes after S8Scaler.cpp with 3 lines of context each side. (0200/0201 add their S8Backlight/S8Vsync lines in the same block: apply order is by number, so 0190 comes first.)
 - KernelConfigTables.cpp: the true text around the SweetBattery personality is unknown here (patches 0016..0155 edit it, base file not available offline). Either regenerate the hunk from the Mac's tree (read dxb/xnu/iokit/KernelConfigTables.cpp on the runner) or avoid the personality: create the service from an existing stand-in's start() (as S8Scaler is created by its provider) so no table edit is needed.
 Value is low for now (thermalmonitord only reads a die temperature); parked behind the performance work.
+
+## Throttle levels on the phone, 2026-12-05 (kernel of 0296, unattended boots, no panic, no failed frequency change)
+- cpu1, `s8therm_max=60 s8gputmu=1 s8gpudvfs=546000 s8gputrip=40`: CPU thresholds 60/70/80, reset 90; temperature 41..63 C;
+  CPU level 0<->1 engaged and released (53 changes into level 1). GPU cap 455 MHz at 41 C, 338 MHz at 50 C.
+- cpu2, `s8therm_max=50 s8gputmu=1 s8gpudvfs=546000 s8gputrip=30`: thresholds 50/60/70, reset 80; temperature 41..62 C;
+  CPU levels 0->1->2 and back 2->1->0. GPU cap 338 MHz at 41 C, 260 MHz at 50 C.
+- Not exercised: CPU level 3 (needs 70 C at the lowest setting, not reached without load); GPU release back to a higher cap
+  (the temperature only rose during these runs).
+- `s8mct=1` printed nothing because 0185 uses kprintf, which is not in the log; 0297 changes it to printf.

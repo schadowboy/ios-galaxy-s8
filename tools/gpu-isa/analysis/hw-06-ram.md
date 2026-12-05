@@ -54,3 +54,13 @@ pa_index two-range + table sizing; 0197 pmap_next_page/pmap_free_pages second ra
   0xC0400000+228M carve-out). The exact initrd address and the shim/S-Boot location were NOT verified.
   Range 1 (0x80100000-0xB1000000) very likely overlaps the initrd copy, so it is unusable until
   the initrd and ess_setup 0x86000000 are carved out.
+
+## Patch 0297 (2026-12-05): second managed region - written, applies to the replayed series, NOT yet built or run
+Replaces the planned 0195..0198: ranges are fixed in the kernel (osfmk/arm64/s8_ram2.c), no loader or ADT change.
+- Ranges (mask bits 0..3): 0x93000000+480 MiB, 0xB1200000+182 MiB, 0xD1400000+296 MiB, 0xEAC00000+136 MiB = 1094 MiB.
+  0x80000000..0x93000000 stays out entirely (S-Boot, loader, sec_debug, initrd, DTB, Wi-Fi DMA, core trampoline, log ring).
+- `s8ramtest=<mask>`: pattern write after 15 s through uncached mappings, verified at once and twice more 45 s apart. Run first.
+- `s8ram2=<mask>`: own physical aperture entries, pa_valid/pa_index extended (page indices behind the main range), pv tables
+  sized for the span, pmap_object offsets by page index, s8mali_pa_ok accepts the ranges, hw.memsize grows, pages handed over
+  with vm_page_create at EARLY_BOOT. Default off. max_mem is left alone.
+- Risk: a fault in the aperture setup is in arm_init and may leave no automatic return to recovery.

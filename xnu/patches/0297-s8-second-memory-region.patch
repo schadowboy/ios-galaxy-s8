@@ -1,0 +1,487 @@
+diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
+index ae55a6f..6eb3cea 100644
+--- a/osfmk/arm/pmap/pmap.c
++++ b/osfmk/arm/pmap/pmap.c
+@@ -1467,7 +1467,7 @@ pmap_set_xprr_perm(
+ {
+ 	pvh_assert_locked(pai);
+ 
+-	const vm_offset_t kva = phystokv(vm_first_phys + (pmap_paddr_t)ptoa(pai));
++	const vm_offset_t kva = phystokv(s8_pai_to_pa(pai));
+ 	pt_entry_t * const ptep = pmap_pte(kernel_pmap, kva);
+ 
+ 	pmap_set_pte_xprr_perm(ptep, expected_perm, new_perm);
+@@ -2685,7 +2685,7 @@ pmap_init(
+ 	 *	structures for pages we allocate to be page tables in
+ 	 *	pmap_expand().
+ 	 */
+-	_vm_object_allocate(mem_size, pmap_object);
++	_vm_object_allocate(mem_size + s8r_span, pmap_object);
+ 	pmap_object->copy_strategy = MEMORY_OBJECT_COPY_NONE;
+ 
+ 	/*
+@@ -3927,7 +3927,7 @@ pmap_set_ptov_ap(unsigned int pai __unused, unsigned int ap __unused, boolean_t
+ {
+ #if __ARM_PTE_PHYSMAP__
+ 	pvh_assert_locked(pai);
+-	vm_offset_t kva = phystokv(vm_first_phys + (pmap_paddr_t)ptoa(pai));
++	vm_offset_t kva = phystokv(s8_pai_to_pa(pai));
+ 	pt_entry_t *pte_p = pmap_pte(kernel_pmap, kva);
+ 
+ 	pt_entry_t tmplate = *pte_p;
+@@ -7461,6 +7461,9 @@ pmap_disconnect(
+ boolean_t
+ pmap_has_managed_page(ppnum_t first, ppnum_t last)
+ {
++	if (s8r_overlaps(ptoa_64(first), ptoa_64(last) + PAGE_SIZE)) { /* S8 (0297) */
++		return TRUE;
++	}
+ 	if (ptoa(first) >= vm_last_phys) {
+ 		return FALSE;
+ 	}
+diff --git a/osfmk/arm/pmap/pmap_data.c b/osfmk/arm/pmap/pmap_data.c
+index d8592c4..980220a 100644
+--- a/osfmk/arm/pmap/pmap_data.c
++++ b/osfmk/arm/pmap/pmap_data.c
+@@ -616,7 +616,7 @@ pmap_data_bootstrap(void)
+ 	 * needed to cover all of kernel-managed physical memory.
+ 	 */
+ 	const uint32_t num_leaf_page_tables =
+-	    (uint32_t)(mem_size / ((PAGE_SIZE / sizeof(pt_entry_t)) * ARM_PGBYTES));
++	    (uint32_t)((mem_size + s8r_bytes) / ((PAGE_SIZE / sizeof(pt_entry_t)) * ARM_PGBYTES));
+ 
+ 	/**
+ 	 * There should be one PTD per page table (times 2 since we want twice the
+@@ -631,7 +631,7 @@ pmap_data_bootstrap(void)
+ 	vm_size_t ptd_root_table_size = num_ptd_pages * PAGE_SIZE;
+ 
+ 	/* Number of VM pages that span all of kernel-managed memory. */
+-	const unsigned int npages = (unsigned int)atop(mem_size);
++	const unsigned int npages = (unsigned int)(atop(mem_size) + atop(s8r_span)); /* S8 (0297) */
+ 
+ 	/* The pv_head_table and pp_attr_table both have one entry per VM page. */
+ 	const vm_size_t pp_attr_table_size = npages * sizeof(pp_attr_t);
+@@ -1222,7 +1222,7 @@ pmap_enqueue_pages(vm_page_t mem)
+ 	vm_object_lock(pmap_object);
+ 	while (mem != VM_PAGE_NULL) {
+ 		const vm_object_offset_t offset =
+-		    (vm_object_offset_t) ((ptoa(VM_PAGE_GET_PHYS_PAGE(mem))) - gPhysBase);
++		    (vm_object_offset_t)ptoa(pa_index((pmap_paddr_t)ptoa(VM_PAGE_GET_PHYS_PAGE(mem)))); /* S8 (0297) */
+ 
+ 		vm_page_insert_wired(mem, pmap_object, offset, VM_KERN_MEMORY_PTE);
+ 		m_prev = mem;
+@@ -1545,7 +1545,7 @@ pmap_pages_free(pmap_paddr_t pa, __assert_only unsigned size)
+ 		 * Remove the page from the pmap's VM object and return it back to the
+ 		 * VM's global free list of pages.
+ 		 */
+-		mem = vm_page_lookup(pmap_object, (pa - gPhysBase));
++		mem = vm_page_lookup(pmap_object, ptoa(pa_index(pa))); /* S8 (0297) */
+ 		assert(mem != VM_PAGE_NULL);
+ 		assert(VM_PAGE_WIRED(mem));
+ 		vm_page_lock_queues();
+diff --git a/osfmk/arm/pmap/pmap_data.h b/osfmk/arm/pmap/pmap_data.h
+index 2883f63..1659b60 100644
+--- a/osfmk/arm/pmap/pmap_data.h
++++ b/osfmk/arm/pmap/pmap_data.h
+@@ -54,6 +54,7 @@
+  */
+ #include <arm/pmap.h>
+ #include <arm/pmap/pmap_pt_geometry.h>
++#include <arm/pmap/s8_ram2.h>
+ 
+ /**
+  * These values represent the first and last kernel-managed physical addresses.
+@@ -74,7 +75,7 @@ extern pmap_paddr_t vm_first_phys, vm_last_phys;
+ static inline bool
+ pa_valid(pmap_paddr_t pa)
+ {
+-	return (pa >= vm_first_phys) && (pa < vm_last_phys);
++	return ((pa >= vm_first_phys) && (pa < vm_last_phys)) || s8r_contains(pa); /* S8 (0297) */
+ }
+ 
+ /**
+@@ -97,9 +98,22 @@ pa_valid(pmap_paddr_t pa)
+ static inline unsigned int
+ pa_index(pmap_paddr_t pa)
+ {
++	if (__improbable(pa < vm_first_phys)) { /* S8 (0297): the low bank ranges follow the main one */
++		return s8r_first_pai + (unsigned int)atop(pa - s8r_lo);
++	}
+ 	return (unsigned int)atop(pa - vm_first_phys);
+ }
+ 
++/** S8 (0297): the inverse of pa_index(). */
++static inline pmap_paddr_t
++s8_pai_to_pa(unsigned int pai)
++{
++	if (__improbable(s8r_count != 0 && pai >= s8r_first_pai)) {
++		return s8r_lo + (pmap_paddr_t)ptoa(pai - s8r_first_pai);
++	}
++	return vm_first_phys + (pmap_paddr_t)ptoa(pai);
++}
++
+ /* See the definition of pv_head_table for more information. */
+ extern pv_entry_t **pv_head_table;
+ 
+diff --git a/osfmk/arm/pmap/s8_ram2.h b/osfmk/arm/pmap/s8_ram2.h
+new file mode 100755
+index 0000000..12474ba
+--- /dev/null
++++ b/osfmk/arm/pmap/s8_ram2.h
+@@ -0,0 +1,65 @@
++/*
++ * s8_ram2.h - Exynos 8895 (dreamlte): the parts of the low DRAM bank that XNU manages besides its own (high) bank.
++ *
++ * XNU describes kernel-managed memory as one range starting at gPhysBase. The extra ranges all lie below it; they hold no kernel image,
++ * get their own physical aperture mappings, take the page indices behind those of the main range and are handed to the VM late in boot.
++ * boot-arg s8ram2=<mask of ranges> (default 0: nothing changes), boot-arg s8ramtest=<mask> only pattern tests the ranges.
++ */
++#ifndef _ARM_PMAP_S8_RAM2_H_
++#define _ARM_PMAP_S8_RAM2_H_
++
++#include <stdbool.h>
++#include <stdint.h>
++
++#define S8R_MAX 4
++
++struct s8r_range {
++	uint64_t pa;
++	uint64_t len;
++};
++
++extern struct s8r_range s8r[S8R_MAX];   /* enabled ranges, s8r_count of them */
++extern uint32_t s8r_count;
++extern uint64_t s8r_lo;                 /* lowest enabled address */
++extern uint64_t s8r_span;               /* from s8r_lo to the end of the highest enabled range: the page tables cover this */
++extern uint64_t s8r_bytes;              /* sum of the enabled ranges */
++extern uint32_t s8r_first_pai;          /* page index of s8r_lo */
++
++void s8_ram2_early(uint64_t main_size);
++
++static inline bool
++s8r_contains(uint64_t pa)
++{
++	for (uint32_t i = 0; i < s8r_count; i++) {
++		if (pa - s8r[i].pa < s8r[i].len) {
++			return true;
++		}
++	}
++	return false;
++}
++
++/* does [pa, pa + len) lie inside one enabled range */
++static inline bool
++s8r_covers(uint64_t pa, uint64_t len)
++{
++	for (uint32_t i = 0; i < s8r_count; i++) {
++		if (pa - s8r[i].pa < s8r[i].len && len <= s8r[i].len - (pa - s8r[i].pa)) {
++			return true;
++		}
++	}
++	return false;
++}
++
++/* does [start, end) touch an enabled range */
++static inline bool
++s8r_overlaps(uint64_t start, uint64_t end)
++{
++	for (uint32_t i = 0; i < s8r_count; i++) {
++		if (start < s8r[i].pa + s8r[i].len && end > s8r[i].pa) {
++			return true;
++		}
++	}
++	return false;
++}
++
++#endif /* _ARM_PMAP_S8_RAM2_H_ */
+diff --git a/osfmk/arm64/arm_vm_init.c b/osfmk/arm64/arm_vm_init.c
+index 57e6096..a7df2c6 100644
+--- a/osfmk/arm64/arm_vm_init.c
++++ b/osfmk/arm64/arm_vm_init.c
+@@ -44,6 +44,7 @@
+ #include <arm64/sweet_early.h>
+ #include <arm/cpu_data_internal.h>
+ #include <arm/misc_protos.h>
++#include <arm/pmap/s8_ram2.h>
+ #include <pexpert/arm64/boot.h>
+ #include <pexpert/device_tree.h>
+ 
+@@ -1603,6 +1604,11 @@ arm_vm_physmap_init(boot_args *args)
+ 	arm_vm_physmap_slide(temp_ptov_table, (args->topOfKernelData - gPhysBase + gVirtBase),
+ 	    real_avail_end - args->topOfKernelData, AP_RWNA, ARM64_GRANULE_ALLOW_BLOCK | ARM64_GRANULE_ALLOW_HINT); // rest of physmem
+ 
++	/* S8 (0297): the low bank ranges, page mapped; the address handed in is the (wrapping) linear alias of their physical address */
++	for (uint32_t i = 0; i < s8r_count; i++) {
++		arm_vm_physmap_slide(temp_ptov_table, (vm_map_address_t)(gVirtBase + (s8r[i].pa - gPhysBase)), s8r[i].len, AP_RWNA, 0);
++	}
++
+ 	assert((temp_ptov_table[ptov_index - 1].va + temp_ptov_table[ptov_index - 1].len) <= physmap_end);
+ 
+ 	// Sort in descending order of segment length.  LUT traversal is linear, so largest (most likely used)
+@@ -1893,6 +1899,10 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+ 	} else {
+ 		max_mem_actual = mem_actual;
+ 	}
++	s8_ram2_early(mem_size); /* S8 (0297): ranges of the low bank, none unless boot-arg s8ram2 */
++	max_mem_actual += s8r_bytes;
++	/* room in the physical aperture for them, each possibly shifted to a block boundary */
++	const vm_size_t s8r_va = s8r_bytes + s8r_count * ARM64_PHYSMAP_ALIGNMENT_PADDING;
+ 	if (mem_size >= ((VM_MAX_KERNEL_ADDRESS - VM_MIN_KERNEL_ADDRESS) / 2)) {
+ 		panic("Unsupported memory configuration %lx", mem_size);
+ 	}
+@@ -1931,8 +1941,8 @@ arm_vm_init(uint64_t memory_size, boot_args * args)
+ 	static_memory_end = phystokv(args->topOfKernelData);
+ 	physmap_end = physmap_base + real_phys_size + ARM64_PHYSMAP_ALIGNMENT_PADDING;
+ #else
+-	static_memory_end = physmap_base + mem_size + ARM64_PHYSMAP_ALIGNMENT_PADDING; // worst possible case for block alignment
+-	physmap_end = physmap_base + real_phys_size + ARM64_PHYSMAP_ALIGNMENT_PADDING;
++	static_memory_end = physmap_base + mem_size + s8r_va + ARM64_PHYSMAP_ALIGNMENT_PADDING; // worst possible case for block alignment
++	physmap_end = physmap_base + real_phys_size + s8r_va + ARM64_PHYSMAP_ALIGNMENT_PADDING;
+ #endif // ARM_LARGE_MEMORY
+ #endif
+ 
+diff --git a/osfmk/arm64/s8_ram2.c b/osfmk/arm64/s8_ram2.c
+new file mode 100755
+index 0000000..15938ad
+--- /dev/null
++++ b/osfmk/arm64/s8_ram2.c
+@@ -0,0 +1,165 @@
++/*
++ * s8_ram2.c - hardware item #6, the second 2 GiB of the Galaxy S8 (see arm/pmap/s8_ram2.h).
++ *
++ * Candidate ranges: the low bank of exynos8895-dreamlte (0x80000000..0xBC800000 and 0xC0000000..0x100000000) without the
++ * reserved-memory nodes of Samsung's device tree, and without 0x80000000..0x93000000 altogether, where S-Boot, the loader, the sec_debug
++ * area, the initrd, the DTB, the Wi-Fi DMA regions, the secondary core trampoline and the log ring live.
++ *
++ * boot-arg s8ramtest=<mask>: write an address dependent pattern into the ranges through uncached mappings after 15 s, verify it at once
++ *   and again twice, 45 s apart. A range that something else (firmware, another bus master) uses shows mismatches; a range the secure
++ *   world protects takes an abort on first access (the last "S8RAM: test write" line names the chunk).
++ * boot-arg s8ram2=<mask>: give the ranges to XNU. Ignored while s8ramtest is set.
++ */
++#include <kern/misc_protos.h>
++#include <kern/startup.h>
++#include <kern/thread.h>
++#include <libkern/section_keywords.h>
++#include <machine/machine_routines.h>
++#include <mach/vm_param.h>
++#include <pexpert/pexpert.h>
++#include <vm/vm_page.h>
++#include <arm/pmap/s8_ram2.h>
++
++extern void IOSleep(unsigned milliseconds);
++
++static const struct s8r_range s8r_candidates[S8R_MAX] = {
++	{ 0x93000000ULL, 0x1E000000ULL },       /* bit 0: 480 MiB, up to TIMA at 0xB1000000 */
++	{ 0xB1200000ULL, 0x0B600000ULL },       /* bit 1: 182 MiB, up to the secure world hole at 0xBC800000 */
++	{ 0xD1400000ULL, 0x12800000ULL },       /* bit 2: 296 MiB, up to ION at 0xE3C00000 */
++	{ 0xEAC00000ULL, 0x08800000ULL },       /* bit 3: 136 MiB, up to 0xF3400000 */
++};
++
++SECURITY_READ_ONLY_LATE(struct s8r_range) s8r[S8R_MAX];
++SECURITY_READ_ONLY_LATE(uint32_t) s8r_count;
++SECURITY_READ_ONLY_LATE(uint64_t) s8r_lo;
++SECURITY_READ_ONLY_LATE(uint64_t) s8r_span;
++SECURITY_READ_ONLY_LATE(uint64_t) s8r_bytes;
++SECURITY_READ_ONLY_LATE(uint32_t) s8r_first_pai;
++static SECURITY_READ_ONLY_LATE(uint32_t) s8r_test_mask;
++
++/* called by arm_vm_init before the physical aperture and the pmap tables are sized; no printing here */
++void
++s8_ram2_early(uint64_t main_size)
++{
++	uint32_t mask = 0;
++	uint64_t end = 0;
++
++	if (PE_parse_boot_argn("s8ramtest", &s8r_test_mask, sizeof(s8r_test_mask)) && s8r_test_mask != 0) {
++		return;
++	}
++	if (!PE_parse_boot_argn("s8ram2", &mask, sizeof(mask))) {
++		return;
++	}
++	for (uint32_t i = 0; i < S8R_MAX; i++) {
++		if (!(mask & (1u << i))) {
++			continue;
++		}
++		if (s8r_count == 0) {
++			s8r_lo = s8r_candidates[i].pa;
++		}
++		s8r[s8r_count++] = s8r_candidates[i];
++		s8r_bytes += s8r_candidates[i].len;
++		end = s8r_candidates[i].pa + s8r_candidates[i].len;
++	}
++	if (s8r_count != 0) {
++		s8r_span = end - s8r_lo;
++		s8r_first_pai = (uint32_t)atop_64(main_size);
++	}
++}
++
++#define S8R_CHUNK 0x1000000ULL          /* 16 MiB */
++
++static uint64_t
++s8r_pattern(uint64_t pa)
++{
++	return (pa ^ 0xA5A5A5A55A5A5A5AULL) * 0x9E3779B97F4A7C15ULL;
++}
++
++/* one pass over every selected range: write the pattern, or compare against it; returns the number of wrong words */
++static uint64_t
++s8r_pass(int write, const char *what)
++{
++	uint64_t total = 0, done = 0;
++
++	for (uint32_t i = 0; i < S8R_MAX; i++) {
++		if (!(s8r_test_mask & (1u << i))) {
++			continue;
++		}
++		for (uint64_t off = 0; off < s8r_candidates[i].len; off += S8R_CHUNK) {
++			uint64_t pa = s8r_candidates[i].pa + off;
++			uint64_t n = s8r_candidates[i].len - off < S8R_CHUNK ? s8r_candidates[i].len - off : S8R_CHUNK;
++			uint64_t bad = 0, first = 0, got = 0;
++
++			if (write) {
++				printf("S8RAM: test write 0x%llx +0x%llx\n", pa, n);
++				IOSleep(20);
++			}
++			vm_offset_t va = ml_io_map_wcomb((vm_offset_t)pa, (vm_size_t)n);
++			if (va == 0) {
++				printf("S8RAM: test cannot map 0x%llx\n", pa);
++				continue;
++			}
++			volatile uint64_t *p = (volatile uint64_t *)va;
++			for (uint64_t w = 0; w < n / 8; w++) {
++				if (write) {
++					p[w] = s8r_pattern(pa + w * 8);
++				} else {
++					uint64_t v = p[w];
++					if (v != s8r_pattern(pa + w * 8)) {
++						if (bad++ == 0) {
++							first = pa + w * 8;
++							got = v;
++						}
++					}
++				}
++			}
++			__asm__ volatile ("dsb sy");
++			ml_io_unmap(va, (vm_size_t)n);
++			done += n;
++			if (bad != 0) {
++				printf("S8RAM: test %s MISMATCH chunk 0x%llx: %llu words, first at 0x%llx holds 0x%llx\n",
++				    what, pa, bad, first, got);
++				total += bad;
++			}
++		}
++	}
++	printf("S8RAM: test %s done: %llu MiB, %llu wrong words\n", what, done >> 20, total);
++	return total;
++}
++
++static void
++s8r_test_thread(void *arg __unused, wait_result_t wr __unused)
++{
++	IOSleep(15000);
++	printf("S8RAM: test of the low bank, mask 0x%x\n", s8r_test_mask);
++	(void)s8r_pass(1, "write");
++	(void)s8r_pass(0, "verify 1");
++	IOSleep(45000);
++	(void)s8r_pass(0, "verify 2");
++	IOSleep(45000);
++	(void)s8r_pass(0, "verify 3");
++	for (;;) {
++		IOSleep(3600000);
++	}
++}
++
++static void
++s8_ram2_init(void)
++{
++	if (s8r_test_mask != 0) {
++		thread_t th;
++
++		if (kernel_thread_start(s8r_test_thread, NULL, &th) == KERN_SUCCESS) {
++			thread_deallocate(th);
++		}
++		return;
++	}
++	for (uint32_t i = 0; i < s8r_count; i++) {
++		vm_page_create((ppnum_t)atop_64(s8r[i].pa), (ppnum_t)atop_64(s8r[i].pa + s8r[i].len));
++		printf("S8RAM: gave 0x%llx +0x%llx (%llu MiB) to the VM\n", s8r[i].pa, s8r[i].len, s8r[i].len >> 20);
++	}
++	if (s8r_count != 0) {
++		printf("S8RAM: %llu MiB added, page index base %u, %u free pages now\n", s8r_bytes >> 20, s8r_first_pai, vm_page_free_count);
++	}
++}
++STARTUP(EARLY_BOOT, STARTUP_RANK_LAST, s8_ram2_init);
+diff --git a/osfmk/conf/files b/osfmk/conf/files
+index bf26c76..8becff6 100644
+--- a/osfmk/conf/files
++++ b/osfmk/conf/files
+@@ -200,6 +200,7 @@ osfmk/kern/s8_mali.c		standard
+ osfmk/kern/s8_mali_drv.c	standard
+ osfmk/kern/s8_acpm.c		standard
+ osfmk/kern/s8_mct.c		standard
++osfmk/arm64/s8_ram2.c		standard
+ osfmk/kern/hibernate.c		optional hibernation
+ osfmk/kern/remote_time.c        standard
+ osfmk/kern/memset_s.c		standard
+diff --git a/osfmk/kern/s8_mali_drv.c b/osfmk/kern/s8_mali_drv.c
+index 53b2042..b4057dd 100755
+--- a/osfmk/kern/s8_mali_drv.c
++++ b/osfmk/kern/s8_mali_drv.c
+@@ -156,11 +156,13 @@ extern void S8AgxStart(void);           /* iokit/Kernel/arm/S8Agx.cpp */
+  * Every PA that comes from IOMemoryDescriptor::getPhysicalSegment or pmap_find_phys is checked against
+  * [gPhysBase, gPhysBase + gPhysSize) here before it is used for anything (page tables, flushes by PA).
+  */
++#include <arm/pmap/s8_ram2.h>
+ bool s8mali_pa_ok(uint64_t pa, uint64_t len);
+ bool
+ s8mali_pa_ok(uint64_t pa, uint64_t len)
+ {
+-	return pa >= (uint64_t)gPhysBase && len <= (uint64_t)gPhysSize && pa - (uint64_t)gPhysBase <= (uint64_t)gPhysSize - len;
++	return (pa >= (uint64_t)gPhysBase && len <= (uint64_t)gPhysSize && pa - (uint64_t)gPhysBase <= (uint64_t)gPhysSize - len) ||
++	       s8r_covers(pa, len); /* 0297: buffers may now come from the low bank */
+ }
+ 
+ /* PA of a wired kernel VA from the kernel pmap, 0 when it is not mapped; no range check (the caller does it) */
+diff --git a/osfmk/kern/s8_mct.c b/osfmk/kern/s8_mct.c
+index 585f859..4bfb965 100644
+--- a/osfmk/kern/s8_mct.c
++++ b/osfmk/kern/s8_mct.c
+@@ -4,6 +4,7 @@
+  * per-core local timers (nothing calls them yet). UNTESTED on hardware.
+  * Layout from Linux drivers/clocksource/exynos_mct.c; local timer n -> GIC SPI 459+n (exynos8895.dtsi).
+  */
++#include <kern/misc_protos.h>
+ #include <kern/startup.h>
+ #include <kern/clock.h>
+ #include <pexpert/pexpert.h>
+@@ -45,7 +46,7 @@ mct_l_wait(unsigned n, uint32_t mask)
+ 			return;
+ 		}
+ 	}
+-	kprintf("S8MCT: L%u wstat timeout mask 0x%x\n", n, mask);
++	printf("S8MCT: L%u wstat timeout mask 0x%x\n", n, mask);
+ }
+ 
+ /* mode 2 helpers (no caller yet): one-shot interrupt after 'cycles' local ticks on timer n */
+@@ -88,7 +89,7 @@ s8_mct_init(void)
+ 	}
+ 	s8_mct_base = ml_io_map(MCT_PHYS, MCT_SIZE);
+ 	if (!s8_mct_base) {
+-		kprintf("S8MCT: map failed\n");
++		printf("S8MCT: map failed\n");
+ 		return;
+ 	}
+ 	/* reads only: global counter twice to derive its rate against mach_absolute_time */
+@@ -99,10 +100,10 @@ s8_mct_init(void)
+ 		a1 = mach_absolute_time();
+ 	} while (a1 - a0 < 240000);	/* ~10 ms at 24 MHz timebase */
+ 	uint32_t c1 = mct_rd(MCT_G_CNT_L);
+-	kprintf("S8MCT: mode %u G_CNT_U 0x%x G_CNT_L 0x%x->0x%x (d %u in %llu abs) G_TCON 0x%x G_INT_ENB 0x%x\n",
++	printf("S8MCT: mode %u G_CNT_U 0x%x G_CNT_L 0x%x->0x%x (d %u in %llu abs) G_TCON 0x%x G_INT_ENB 0x%x\n",
+ 	    s8_mct_mode, mct_rd(MCT_G_CNT_U), c0, c1, c1 - c0, a1 - a0, mct_rd(MCT_G_TCON), mct_rd(MCT_G_INT_ENB));
+ 	for (unsigned n = 0; n < 8; n++) {
+-		kprintf("S8MCT: L%u TCNTB 0x%x ICNTB 0x%x TCON 0x%x INT_ENB 0x%x CSTAT 0x%x\n", n,
++		printf("S8MCT: L%u TCNTB 0x%x ICNTB 0x%x TCON 0x%x INT_ENB 0x%x CSTAT 0x%x\n", n,
+ 		    mct_rd(MCT_L(n) + MCT_L_TCNTB), mct_rd(MCT_L(n) + MCT_L_ICNTB), mct_rd(MCT_L(n) + MCT_L_TCON),
+ 		    mct_rd(MCT_L(n) + MCT_L_INT_ENB), mct_rd(MCT_L(n) + MCT_L_INT_CSTAT));
+ 	}
