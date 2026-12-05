@@ -1,0 +1,28 @@
+S8: the card capabilities answer is the bit map alone; with a version in front iOS refused every WPA2 join as not supported.
+
+--- a/iokit/IOKit/network/s8_apple80211.h
++++ b/iokit/IOKit/network/s8_apple80211.h
+@@ -240,11 +240,18 @@
+ 	case S8A_IOC_ASSOCIATE_RESULT:          /* no buffer: the value is the result (0 not ready, 1 joined, else failed) */
+ 		w[1] = s8wl_join_result();
+ 		return 8;
+-	case S8A_IOC_CARD_CAPABILITIES:         /* version, capability bit map */
+-		buf[4] = 0xeb;                  /* WEP, TKIP, AES-CCM, power management, ... (the map itlwm gives Apple's daemons) */
+-		buf[5] = 0x7e;
+-		buf[6] = 0x03;
+-		return 4 + 11;
++	case S8A_IOC_CARD_CAPABILITIES:
++		/*
++		 * Patch 0291: the 13 bytes are the capability bit map alone, with no version in front. Read from iOS 16.7's framework: binding asks
++		 * for 13 bytes into its handle, and _performAssociation tests byte 0 (bit 0 WEP, 1 TKIP, 3 AES-CCM) and byte 1 (bits 5 and 6 before
++		 * it takes a network's WPA2 / WPA element). With a version first, byte 1 read 0 and every join from iOS ended "not supported" (-3903)
++		 * without a request to the driver. Byte 9 bit 4 (SAE) stays clear.
++		 */
++		bzero(buf, 16);
++		buf[0] = 0xeb;                  /* WEP, TKIP, AES-CCM, power management, ... (the map itlwm gives Apple's daemons) */
++		buf[1] = 0x7e;
++		buf[2] = 0x03;
++		return 13;
+ 	case S8A_IOC_STATE: {
+ 		struct s8wl_link l;
+ 

@@ -214,3 +214,7 @@ attaching to the running dongle, ioctl channel only, logging the firmware versio
   sup_wpa, sae_password, sae_pwe, auth_status, extsae = BCME_UNSUPPORTED. SET_WPA_AUTH 0x40000 and SET_AUTH 3 return OK, which only shows
   the values are accepted. Samsung S8 wl_cfg80211.c (public tree) defines WPA3_AUTH_SAE_PSK but no SAE connect path was found.
 - So: no known way to do a real WPA3 login with this firmware. WPA3-only networks stay unsupported. Untried: other firmware builds.
+- Correction (2026-12-05, probe1 boot): both join attempts still gave -3903 with request 422 answered 0 and no ASSOCIATE, so SAE and
+  422 were not the (only) cause. Found: _Apple80211BindToInterfaceWithIOCTL reads request 12 as 13 bytes of bare bit map into the handle,
+  and _performAssociation needs byte 1 bit 5 for a network with an RSN element; our reply had a version first, byte 1 = 0. Fix 0291
+  (0289 stays needed for transition networks: SAE bit is clear). Not yet confirmed on the phone.
