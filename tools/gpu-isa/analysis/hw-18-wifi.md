@@ -283,3 +283,7 @@ attaching to the running dongle, ioctl channel only, logging the firmware versio
   and invalidates the instruction cache. boot-arg s8icfix=0 disables it; "S8IC:" lines count the traps. Not yet built or run.
 - j296a / j296b (kernel out-v296, unattended 180 s): builds and boots, no panic, userland crash list as before. No "S8IC:" line: nothing ran
   generated code in these boots, so the fix itself is still untested.
+- j296u (kernel out-v296, used by hand, 180 s): 0296 CONFIRMED against the crashes: "S8IC:" reports over 1000 cache instructions done for generated
+  code, no com.apple.WebKit crash (6 in the earlier run), no SIGILL, no panic. User: Google apparently loads but Safari shows black; no Wi-Fi symbol.
+  captiveagent's web check ended "Success" (it took about 37 s from opening the stream to the first bytes). The black page is not explained: the
+  log of that boot does not include the browser processes' own messages.
