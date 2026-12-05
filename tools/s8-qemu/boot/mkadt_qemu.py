@@ -29,6 +29,10 @@ if os.path.exists(a.d22ap):
 d.DRAM_SIZE = a.dram_size
 d.DRAM_BASE = a.dram_base
 root = d.build(tuple(int(v) for v in a.canvas.split('x')))
+# The emulator has no network hardware. libMobileGestalt then waits 5 s for an IONetworkController on every UniqueDeviceID question, and lsd
+# asks once per bundle (analysis/datamigrator-wait.md: ~800 s of boot). A Wi-Fi address in /chosen answers it at once. Emulator only: on the
+# phone the kernel's Wi-Fi interface is the real answer. Locally administered stand-in address.
+d.set_prop(d.child(root, 'chosen'), 'mac-address-wifi0', bytes((0x02, 0x53, 0x38, 0x57, 0x46, 0x01)))
 cpus = d.child(root, 'cpus')
 cpus.children = cpus.children[:a.cpus]
 blob = adt.serialize(root)
