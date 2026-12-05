@@ -1,0 +1,98 @@
+S8: switch off the probe request / response firmware events that crowd out the handshake frame; count events during a join.
+
+--- a/bsd/dev/s8_wifi.c
++++ b/bsd/dev/s8_wifi.c
+@@ -1227,6 +1227,33 @@
+ 	}
+ }
+ 
++/*
++ * Patch 0293: every firmware event was switched on, with 8 event buffers. On 2.4 GHz the probe request / response notices (44, 71, 72)
++ * arrive all the time, and the access point's first handshake frame comes up as an event too: it was lost ("dngl_sendpkt: dropped pkt" on
++ * the firmware console, never an EAPOL event). Those notices are switched off. boot-arg s8wlevoff=N,N,.. replaces the list (0 = none).
++ */
++static void s8k_evmask(uint8_t *mask, uint32_t len)
++{
++	char list[64], name[8];
++	const char *p = list;
++	uint32_t unused;
++
++	if (w4_arg(PE_boot_args(), "s8wlevoff=", list, sizeof(list)) == 0) {
++		list[0] = '4', list[1] = '4', list[2] = ',', list[3] = '7', list[4] = '1';
++		list[5] = ',', list[6] = '7', list[7] = '2', list[8] = 0;
++	}
++	while (s8k_next(&p, name, sizeof(name), &unused)) {
++		uint32_t n = 0, i;
++
++		for (i = 0; name[i] >= '0' && name[i] <= '9'; i++)
++			n = n * 10 + (uint32_t)(name[i] - '0');
++		if (n != 0 && n < len * 8) {
++			mask[n >> 3] &= (uint8_t)~(1u << (n & 7));
++			w2_k("S8K: firmware event switched off", n);
++		}
++	}
++}
++
+ /* 'country' get: wl_country_t { country_abbrev[4], rev s32, ccode[4] }; "#n" / "#a" = no CLM country data */
+ static void w3_get_country(const char *when)
+ {
+@@ -2662,6 +2689,16 @@
+ static void w6_on_eapol(uintptr_t b);	/* W6 below: remember the handshake frame the event carries */
+ 
+ static int w4_trace;                    /* patch 0292: how many further events of other kinds to print (set by a join) */
++static uint32_t w4_evn[128];            /* patch 0293: events by type since the last join began */
++
++static void s8k_evcounts(void)
++{
++	uint32_t i;
++
++	for (i = 0; i < 128; i++)
++		if (w4_evn[i])
++			printf("S8K: event %u seen %u times\n", i, w4_evn[i]);
++}
+ 
+ /* look at the event BEFORE w3_on_event (that one counts it, logs it and re-posts / clears the buffer) */
+ static void w4_on_event(uintptr_t d)
+@@ -2674,6 +2711,8 @@
+ 		et = w3_be32(b + 28);
+ 		st = w3_be32(b + 32);
+ 		rsn = w3_be32(b + 36);
++		if (et < 128u)
++			w4_evn[et]++;
+ 		if (et == WLC_E_SET_SSID) {
+ 			w4_set_ssid_st = st;
+ 			w2_k("W4: EVENT SET_SSID status (0 = joined BSS)", st);
+@@ -3185,6 +3224,7 @@
+ 	/* all event bits on (escan worked with the default mask; join events may be masked) */
+ 	for (i = 0; i < 16; i++)
+ 		mask[i] = 0xff;
++	s8k_evmask(mask, 16);                   /* patch 0293 */
+ 	rc = w3_setvar("event_msgs", mask, 16, &rs);
+ 	w3_status("SET event_msgs all", rc, &rs);
+ 
+@@ -4052,7 +4092,8 @@
+ 		s8en_joining = 0;
+ 		if (cmd == 1) {
+ 			cons_at = w2_ram_ptr(w2_cons) ? w2_t32(w2_cons + 16) : 0;
+-			w4_trace = 80;
++			w4_trace = 24;
++			bzero(w4_evn, sizeof(w4_evn));
+ 			asked = 0;
+ 			s8k_run("s8wlset=", 0);
+ 			bzero(&w6_sup, sizeof(w6_sup));
+@@ -4116,6 +4157,7 @@
+ 		lck_mtx_unlock(s8en_lock);
+ 		s8en_result = 1;
+ 		printf("S8WIFI: joined on request (link %s)\n", s8en_link.valid ? "up" : "not reported");
++		s8k_evcounts();
+ 		w2_console(w2_cons, cons_at, "W4: firmware console during the join: ");
+ 		s8net_event(9);         /* APPLE80211_M_ASSOC_DONE */
+ 		s8net_link(s8en_link.valid);
+@@ -4131,6 +4173,7 @@
+ 		lck_mtx_lock(s8en_lock);
+ 		s8k_run("s8wlget=", 1);
+ 		lck_mtx_unlock(s8en_lock);
++		s8k_evcounts();
+ 		w2_console(w2_cons, cons_at, "W4: firmware console during the failed join: ");
+ 		s8net_event(9);
+ 	}
