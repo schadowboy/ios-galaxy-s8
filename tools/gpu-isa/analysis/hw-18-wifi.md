@@ -245,3 +245,7 @@ attaching to the running dongle, ioctl channel only, logging the firmware versio
   wrong; "dropped pkt" came 1 ms BEFORE the association response here, so it is not message 1.
 - Console in wx3, wx5, wx7, wx8, wx12 at the join: "wl1: wlc_bmac_coex_flush_a2dp_buffers: BT still active" (wl1 = second radio slice).
   Next (wx13): channel and RSSI read 3 s after association, no retry, to see whether the radio hears the access point at all.
+- wx13 (3 s after association, no retry): WLC_GET_CHANNEL hw 11 / target 11 (right channel), WLC_GET_RSSI 0 (no successful control
+  reading yet to compare). One earlier boot of this image was void: the Wi-Fi PCIe link did not come up (1 of 71 logged boots).
+- CORRECTION: wjoin2 did NOT rule Bluetooth out. s8bt=0 only removed the iOS stand-in; btprobe=5 still powered the chip and left its
+  patch RAM running. Test with the chip untouched (btprobe=0 s8bt=0): wx14.
