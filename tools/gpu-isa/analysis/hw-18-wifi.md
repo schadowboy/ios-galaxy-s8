@@ -241,3 +241,7 @@ attaching to the running dongle, ioctl channel only, logging the firmware versio
   run time, mpc 0: all the same failure. wx10 invalid (nmode refused, BCME_NOTDOWN).
 - Console in wx8/wx9/wx11: "dngl_sendpkt: dropped pkt" within 6 ms of "txpwr advertised by STA" (association response), where message 1
   is due. 8 event buffers; seven events arrive in that burst. Hypothesis (not shown): message 1 finds no free event buffer. Test: wx12.
+- wx12 (events 54/87/88/117 also off, 3 notices before message 1 would be due): still no message 1. The event-buffer hypothesis is
+  wrong; "dropped pkt" came 1 ms BEFORE the association response here, so it is not message 1.
+- Console in wx3, wx5, wx7, wx8, wx12 at the join: "wl1: wlc_bmac_coex_flush_a2dp_buffers: BT still active" (wl1 = second radio slice).
+  Next (wx13): channel and RSSI read 3 s after association, no retry, to see whether the radio hears the access point at all.
