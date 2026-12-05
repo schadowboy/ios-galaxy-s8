@@ -1,0 +1,99 @@
+S8: networks in WPA2/WPA3 transition mode are offered to iOS as WPA2-PSK, the half this driver can join; accept request 422.
+
+--- a/iokit/IOKit/network/s8_apple80211.h
++++ b/iokit/IOKit/network/s8_apple80211.h
+@@ -55,6 +55,74 @@
+ 	return (ch > 14 ? 0x10u : 0x8u) | 0x2u | 0x80u;         /* band, 20 MHz, active scan */
+ }
+ 
++/* Patch 0289: writes the RSN element e (el bytes) with only its PSK key management suites (00-0f-ac 2 and 6). 0 = nothing to change. */
++static unsigned
++s8a_rsn_psk_only(uint8_t *o, const uint8_t *e, unsigned el)
++{
++	unsigned p, pairs, akms, first, tail, w, kept = 0;
++
++	if (el < 10) {                          /* id, length, version, group cipher, pairwise count */
++		return 0;
++	}
++	pairs = (unsigned)(e[8] | (e[9] << 8));
++	p = 10 + 4 * pairs;
++	if (pairs > 16 || p + 2 > el) {
++		return 0;
++	}
++	akms = (unsigned)(e[p] | (e[p + 1] << 8));
++	first = p + 2;
++	tail = first + 4 * akms;
++	if (akms > 16 || tail > el) {
++		return 0;
++	}
++	memcpy(o, e, first);
++	w = first;
++	for (unsigned i = 0; i < akms; i++) {
++		const uint8_t *s = e + first + 4 * i;
++
++		if (s[0] == 0x00 && s[1] == 0x0f && s[2] == 0xac && (s[3] == 2 || s[3] == 6)) {
++			memcpy(o + w, s, 4);
++			w += 4;
++			kept++;
++		}
++	}
++	if (kept == 0 || kept == akms) {        /* no PSK at all (leave it to iOS to refuse), or only PSK already */
++		return 0;
++	}
++	memcpy(o + w, e + tail, el - tail);     /* capabilities and what follows them */
++	w += el - tail;
++	o[p] = (uint8_t)kept;
++	o[p + 1] = 0;
++	o[1] = (uint8_t)(w - 2);
++	return w;
++}
++
++/*
++ * Patch 0289: a network in WPA2/WPA3 transition mode advertises PSK and SAE. iOS picks SAE, which this driver does not do, and fails the
++ * join with "not supported" (-3903) without asking the driver. Hand iOS the information elements with only the PSK half. Returns the new
++ * length, never more than len.
++ */
++static unsigned
++s8a_copy_ies(uint8_t *o, const uint8_t *ie, unsigned len)
++{
++	unsigned in = 0, out = 0;
++
++	while (in + 2 <= len && in + 2 + ie[in + 1] <= len) {
++		const uint8_t *e = ie + in;
++		unsigned el = 2u + e[1];
++		unsigned n = e[0] == 0x30 ? s8a_rsn_psk_only(o + out, e, el) : 0;
++
++		if (n == 0) {
++			memcpy(o + out, e, el);
++			n = el;
++		}
++		out += n;
++		in += el;
++	}
++	memcpy(o + out, ie + in, len - in);     /* a cut-off tail is passed on as it came */
++	return out + (len - in);
++}
++
+ /* apple80211_scan_result (published layout, packed) from a scan record */
+ static unsigned
+ s8a_scan_result(const struct s8wl_bss *b, uint8_t *o)
+@@ -76,8 +144,7 @@
+ 	}
+ 	o[96] = b->ssid_len;
+ 	memcpy(o + 97, b->ssid, b->ssid_len);
+-	s8a_put16(o + 138, b->ie_len);
+-	memcpy(o + 140, b->ie, b->ie_len);
++	s8a_put16(o + 138, (int)s8a_copy_ies(o + 140, b->ie, b->ie_len));
+ 	return S8A_SCAN_RESULT_LEN;
+ }
+ 
+@@ -345,7 +412,8 @@
+ 		s8wl_leave();
+ 		err = 0;
+ 	} else if (r->type == S8A_IOC_POWER || r->type == S8A_IOC_HOST_AP_MODE || r->type == S8A_IOC_DISPLAY_STATE ||
+-	    r->type == S8A_IOC_SET_PROPERTY || r->type == S8A_IOC_COUNTRY_CODE) {
++	    r->type == S8A_IOC_SET_PROPERTY || r->type == S8A_IOC_COUNTRY_CODE ||
++	    r->type == 422) {                   /* patch 0289: "disable 6 GHz mode", sent before a join; this radio has no 6 GHz */
+ 		err = 0;
+ 	}
+ 	if (s8a_logged < 6000) {
