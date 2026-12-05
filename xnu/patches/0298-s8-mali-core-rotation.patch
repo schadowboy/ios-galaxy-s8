@@ -1,0 +1,85 @@
+diff --git a/osfmk/kern/s8_mali_drv.c b/osfmk/kern/s8_mali_drv.c
+index b4057dd..73551ad 100755
+--- a/osfmk/kern/s8_mali_drv.c
++++ b/osfmk/kern/s8_mali_drv.c
+@@ -1105,6 +1105,62 @@ describe_fault(uint64_t addr)
+  * powered up and AS0 reprogrammed (the BO pages stay in the tables), so the next job finds it working; the kernel never
+  * panics. *seq is the job's number either way.
+  */
++/*
++ * Patch 0298, boot-arg s8mali_corerot=<n> (default 0: off): every nth job may only use one shader core, the present cores taking turns,
++ * so that each of them has to finish real work on its own. SHADER_READY alone says that a core is powered, not that it executes.
++ * Both functions run under s8d_lock.
++ */
++static int g_corerot = -1;
++static uint32_t g_rot_skip, g_rot_core, g_rot_jobs, g_core_ok, g_core_bad, g_core_done[32];
++
++/* the shader core mask for the next job; *core is the single core it is restricted to, or -1 */
++static uint32_t
++s8mali_job_cores(int *core)
++{
++	*core = -1;
++	if (g_corerot < 0) {
++		uint32_t v = 0;
++
++		g_corerot = PE_parse_boot_argn("s8mali_corerot", &v, sizeof(v)) ? (int)(v & 0xffff) : 0;
++	}
++	if (g_corerot == 0 || g_shader == 0 || ++g_rot_skip < (uint32_t)g_corerot) {
++		return g_shader;
++	}
++	g_rot_skip = 0;
++	do {
++		g_rot_core = (g_rot_core + 1) & 31;
++	} while (!(g_shader & (1u << g_rot_core)));
++	*core = (int)g_rot_core;
++	return 1u << g_rot_core;
++}
++
++static void
++s8mali_job_cores_done(int core, bool finished, uint32_t slot)
++{
++	uint32_t fewest = 0xffffffffu;
++
++	if (core < 0) {
++		return;
++	}
++	if (finished) {
++		g_core_ok |= 1u << core;
++		g_core_done[core]++;
++	} else {
++		g_core_bad |= 1u << core;
++		P("CORES: job on core %d alone (JS%u) did not finish", core, slot);
++	}
++	if ((++g_rot_jobs % 20) != 0) {
++		return;
++	}
++	for (uint32_t i = 0; i < 32; i++) {
++		if ((g_shader & (1u << i)) && g_core_done[i] < fewest) {
++			fewest = g_core_done[i];
++		}
++	}
++	P("CORES: %u single core jobs; cores that finished one 0x%x of 0x%x present, cores with a failure 0x%x, fewest per core %u",
++	    g_rot_jobs, g_core_ok, g_shader, g_core_bad, fewest);
++}
++
+ uint32_t s8mali_gpu_submit(uint64_t chain, bool fragment, uint64_t *seq);
+ uint32_t
+ s8mali_gpu_submit(uint64_t chain, bool fragment, uint64_t *seq)
+@@ -1145,7 +1201,8 @@ s8mali_gpu_submit(uint64_t chain, bool fragment, uint64_t *seq)
+ 	wr(MMU_INT_CLEAR, 0xffffffffu);
+ 	wr(js + JS_HEAD_NEXT_LO, (uint32_t)chain);
+ 	wr(js + JS_HEAD_NEXT_LO + 4, (uint32_t)(chain >> 32));
+-	wr(js + JS_AFFINITY_NEXT_LO, g_shader);
++	int core;
++	wr(js + JS_AFFINITY_NEXT_LO, s8mali_job_cores(&core));
+ 	wr(js + JS_AFFINITY_NEXT_HI, 0);
+ 	wr(js + JS_CONFIG_NEXT, jobcfg);
+ 	wr(GPU_CMD, 5);         /* GPU_COMMAND_CYCLE_COUNT_START (kbase's value; harmless when it is already counting) */
+@@ -1167,6 +1224,7 @@ s8mali_gpu_submit(uint64_t chain, bool fragment, uint64_t *seq)
+ 	c1 = rd(0x090);
+ 	finished = (raw & done) && !(raw & fail);
+ 	g_jobs++;
++	s8mali_job_cores_done(core, finished, slot);
+ 	if (finished) {
+ 		uint64_t ns = 0;
+ 

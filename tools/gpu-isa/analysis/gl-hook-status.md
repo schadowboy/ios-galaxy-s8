@@ -187,3 +187,16 @@ Decoded the 9 thumbnails of the gl43 run (s8mali_lazy=1, big cap 2314, panel 10 
 - hapticprobe=1 (150 ms) gl65: every register step ok (MAX77865 id 0x65 rev 2 on hsi2c_32 0x10970000, MCONFIG 0x82 -> 0xc2, boost FORCE_EN, PWM1 timer counts at 26 MHz, TCNTB1 0x4f4 / TCMPB1 0x1bb = 20.5 kHz 65% duty, TOUT1 pin gpd0-5 already function 2 from S-Boot) but the user felt nothing beyond the stock S-Boot buzz at every reboot. hapticprobe=2 (300 ms) gl66: "Buzzed". So the path (identical to Samsung's max77865_haptic.c: motor_vdd_en is dead code there too) works; 150 ms is simply too short to notice next to the stock buzz. NEXT: a kernel service (S8Haptic) doing the same through the kernel's I2C and PWM access, then find what CoreHaptics/hapticd/backboardd ask for (AppleHapticsSupport, AppleActuatorDeviceUserClient, AppleSPUHapticsManager*; entitlement com.apple.private.aea.haptics.user-access held by backboardd) and answer exactly that.
 - TOUCH (#11), gl64 s8touch2=1 log: ids 0,1,2 many downs (97/36/9): multi-touch works; ids 3,4,5 once (a 3-contact burst low on the screen: three-finger test or an unrejected palm), id 7 at (0,0) once at the start (ghost contact: filter it); palm rejection is silent in the log. User feedback on palm/multi-finger/phantom taps still missing.
 - BUTTONS (#12): already native at the HID level (sweet_hid_key: Power=kHIDUsage_Csmr_Power, Volume Increment/Decrement, Menu=Home from Bixby); log shows Power presses and a Power+VolDown+Bixby chord. No volume HUD expected without audio.
+
+## 2026-12-05 night: frame path, patches 0298 and 0299 (written and apply to the series; NOT yet built or run when this was written)
+Reading of the 0153/0185 code explains the wrong frames of the zero copy flip (gl61) by two ordering faults:
+1. `present()` called `flipHome()` BEFORE copying: the panel buffer, holding an old picture, was on the screen for the length of
+   the copy (about 14-16 ms) every time a swap fell back to copying (14 % of swaps in gl61).
+2. The copy thread could still hold an older record while a newer frame was flipped to, and then copied it and switched back.
+0299: copies go into the panel buffer first (preceded by the shown surface) and the switch follows; swaps are numbered and stale
+copies dropped; the display-off fade copies the shown surface first. Not proven until the user has seen it (flashes are transient).
+0299 also copies frames on the caller plus three helpers bound to logical CPUs 1..3 (`osfmk/kern/s8_pcopy.c`, opt-out
+`sweetfb_nopcopy=1`, `s8par_bind=0`), binds the 0184 sweep helpers the same way, and cleans flipped surfaces on those cores.
+The log line `S8PCOPY: last 128 frame copies N us each` is the measurement (before: 14-16 ms on one thread, gl45).
+0298: `s8mali_corerot=<n>` restricts every nth job to one shader core, rotating; `S8MALI: CORES:` reports which of the 20 cores
+finished work alone and which failed.

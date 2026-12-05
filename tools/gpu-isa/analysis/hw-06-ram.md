@@ -64,3 +64,10 @@ Replaces the planned 0195..0198: ranges are fixed in the kernel (osfmk/arm64/s8_
   sized for the span, pmap_object offsets by page index, s8mali_pa_ok accepts the ranges, hw.memsize grows, pages handed over
   with vm_page_create at EARLY_BOOT. Default off. max_mem is left alone.
 - Risk: a fault in the aperture setup is in arm_init and may leave no automatic return to recovery.
+
+## 2026-12-05 23:13: first run of the memory test (kernel of 0297, image ramt, unattended) and fix 0300
+- Panic before the first word was written: `kmem_alloc(..., 16777216, ...) failed with 3` out of `ml_io_map_wcomb` (a permanent
+  I/O mapping of 16 MiB does not fit). The test code's fault; nothing is known about the memory yet. The panic reset to recovery.
+- 0300 maps 1 MiB at a time with `ml_io_map_unmappable`, and caps the mismatch lines.
+- Same run, `s8mct=1`: the MCT global counter runs at 24 MHz (240002 ticks in 240000 timebase ticks), G_TCON 0x100, all eight
+  local timers idle (TCON 0, INT_ENB 0): free to use as the wake source for deep idle.

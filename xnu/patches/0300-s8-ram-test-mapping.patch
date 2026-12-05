@@ -1,0 +1,59 @@
+diff --git a/osfmk/arm64/s8_ram2.c b/osfmk/arm64/s8_ram2.c
+index 15938ad..9800214 100755
+--- a/osfmk/arm64/s8_ram2.c
++++ b/osfmk/arm64/s8_ram2.c
+@@ -17,6 +17,8 @@
+ #include <machine/machine_routines.h>
+ #include <mach/vm_param.h>
+ #include <pexpert/pexpert.h>
++#include <vm/memory_types.h>
++#include <vm/pmap.h>
+ #include <vm/vm_page.h>
+ #include <arm/pmap/s8_ram2.h>
+ 
+@@ -67,7 +69,7 @@ s8_ram2_early(uint64_t main_size)
+ 	}
+ }
+ 
+-#define S8R_CHUNK 0x1000000ULL          /* 16 MiB */
++#define S8R_CHUNK 0x100000ULL           /* 1 MiB: 0300, a 16 MiB mapping with ml_io_map_wcomb panicked in kmem_alloc */
+ 
+ static uint64_t
+ s8r_pattern(uint64_t pa)
+@@ -80,6 +82,7 @@ static uint64_t
+ s8r_pass(int write, const char *what)
+ {
+ 	uint64_t total = 0, done = 0;
++	uint32_t reported = 0;
+ 
+ 	for (uint32_t i = 0; i < S8R_MAX; i++) {
+ 		if (!(s8r_test_mask & (1u << i))) {
+@@ -90,11 +93,11 @@ s8r_pass(int write, const char *what)
+ 			uint64_t n = s8r_candidates[i].len - off < S8R_CHUNK ? s8r_candidates[i].len - off : S8R_CHUNK;
+ 			uint64_t bad = 0, first = 0, got = 0;
+ 
+-			if (write) {
+-				printf("S8RAM: test write 0x%llx +0x%llx\n", pa, n);
++			if (write && (off & 0xFFFFFFULL) == 0) {
++				printf("S8RAM: test write from 0x%llx\n", pa);
+ 				IOSleep(20);
+ 			}
+-			vm_offset_t va = ml_io_map_wcomb((vm_offset_t)pa, (vm_size_t)n);
++			vm_offset_t va = ml_io_map_unmappable((vm_offset_t)pa, (vm_size_t)n, VM_WIMG_WCOMB);
+ 			if (va == 0) {
+ 				printf("S8RAM: test cannot map 0x%llx\n", pa);
+ 				continue;
+@@ -116,11 +119,11 @@ s8r_pass(int write, const char *what)
+ 			__asm__ volatile ("dsb sy");
+ 			ml_io_unmap(va, (vm_size_t)n);
+ 			done += n;
+-			if (bad != 0) {
++			if (bad != 0 && reported++ < 24) {
+ 				printf("S8RAM: test %s MISMATCH chunk 0x%llx: %llu words, first at 0x%llx holds 0x%llx\n",
+ 				    what, pa, bad, first, got);
+-				total += bad;
+ 			}
++			total += bad;
+ 		}
+ 	}
+ 	printf("S8RAM: test %s done: %llu MiB, %llu wrong words\n", what, done >> 20, total);

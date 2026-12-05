@@ -1,0 +1,393 @@
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+index 383caa7..55d4223 100644
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -92,6 +92,8 @@ extern "C" kern_return_t kernel_thread_start(thread_continue_t continuation, voi
+     thread_t *new_thread);
+ extern "C" void thread_deallocate(thread_t thread);
+ extern "C" void clean_dcache(vm_offset_t addr, unsigned length, boolean_t phys);
++extern "C" void s8_pcopy(uintptr_t dst, uint32_t dstRow, uintptr_t src, uint32_t srcRow, uint32_t bytes, uint32_t rows);   /* patch 0299 */
++extern "C" void s8mali_sync_many(const vm_offset_t *kva, const uint64_t *len, uint32_t n);
+ extern "C" void s8mali_cpu_will_read(uintptr_t kva, size_t len);        /* s8_mali_drv.c (patch 0166): invalidates when s8mali_lazy=1 */
+ 
+ enum {
+@@ -223,6 +225,13 @@ public:
+ 	SweetSurface *fShown;         /* pool surface flipped to last (retained) */
+ 	SweetSurface *fShownPrev;     /* the one before, until fShown's flip is taken */
+ 	uint64_t      fFlips, fCopies;
++	/* patch 0299: the order of swaps, so that a copy never puts an older frame over a newer flip */
++	uint64_t      fSwapSeq;       /* of the swap being handled (CoreAnimation's thread) */
++	uint64_t      fPendingSeq;    /* of fPending, under fLock */
++	uint64_t      fCopySeq;       /* of the record being copied */
++	uint64_t      fFlippedSeq;    /* of the last flip, under fPresentLock */
++	uint64_t      fStaleCopies;
++	void copyShown(void);
+ 	bool          fFpsLog;        /* sweetfb_fpslog: a line every 5 s */
+ 	uint32_t      fShotSecs;      /* sweetfb_shot=<s>: a downsampled thumbnail of the presented frame into the kernel log every <s> seconds */
+ 	uint32_t      fShotCount;
+@@ -521,7 +530,12 @@ AppleCLCD::tryFlip(const uint8_t *rec)
+ 		s->release();
+ 		return false;
+ 	}
+-	clean_dcache((vm_offset_t)kva, s->bytesPerRow * s->height, FALSE);
++	{
++		vm_offset_t va = (vm_offset_t)kva;
++		uint64_t n = (uint64_t)s->bytesPerRow * s->height;
++		s8mali_sync_many(&va, &n, 1);   /* patch 0299: clean (and invalidate) on several cores */
++	}
++	fFlippedSeq = fSwapSeq;
+ 	uint32_t src = fHeight << 16 | (s->bytesPerRow / 4);
+ 	s8_flip_write(fIdma, fDecon, s->scanoutPhys, src);
+ 	fShownSrc = src;
+@@ -630,6 +644,7 @@ AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
+ 		IOLockUnlock(fb->fLock);
+ 		if (step == 0 && fb->fFlip != 0) {
+ 			IOLockLock(fb->fPresentLock);
++			fb->copyShown();        /* patch 0299 */
+ 			fb->flipHome();         /* the fade works on the panel buffer */
+ 			IOLockUnlock(fb->fPresentLock);
+ 		}
+@@ -696,6 +711,7 @@ AppleCLCD::presentLoop(void)
+ 			continue;
+ 		}
+ 		memcpy(rec, fPending, SWEET_FB_SWAP_REC_SIZE);
++		fCopySeq = fPendingSeq;
+ 		fDirty = false;
+ 		fLastPresent = now;
+ 		IOLockUnlock(fLock);
+@@ -792,6 +808,7 @@ AppleCLCD::pauseConsole(void)
+ void
+ AppleCLCD::swap(const uint8_t *rec)
+ {
++	fSwapSeq++;
+ 	if ((++sweet_fb_swap_count % 1000) == 0) {
+ 		IOLog("SWEET FB: %llu swaps (flips %llu, copies %llu)\n", sweet_fb_swap_count, fFlips, fCopies);
+ 	}
+@@ -894,11 +911,13 @@ AppleCLCD::swap(const uint8_t *rec)
+ 		fDirty = false;                 /* shown: nothing to copy */
+ 		fLastPresent = mach_absolute_time();
+ 		memcpy(fPending, rec, SWEET_FB_SWAP_REC_SIZE);
++		fPendingSeq = fSwapSeq;
+ 		IOLockUnlock(fLock);
+ 		return;
+ 	}
+ 	IOLockLock(fLock);
+ 	memcpy(fPending, rec, SWEET_FB_SWAP_REC_SIZE);
++	fPendingSeq = fSwapSeq;
+ 	fDirty = true;
+ 	if (fAsync) {
+ 		IOLockWakeup(fLock, &fDirty, true);
+@@ -913,6 +932,7 @@ AppleCLCD::swap(const uint8_t *rec)
+ 	}
+ 	IOLockUnlock(fLock);
+ 	if (copyNow) {
++		fCopySeq = fSwapSeq;
+ 		present(rec);
+ 	}
+ }
+@@ -945,15 +965,45 @@ sweet_fb_scale(uintptr_t dst, uint32_t dstRow, uint32_t dw, uint32_t dh,
+ 	}
+ }
+ 
++/* patch 0299: the surface on the panel into the panel buffer. Present lock held. */
++void
++AppleCLCD::copyShown(void)
++{
++	if (fShown == NULL) {
++		return;
++	}
++	uintptr_t src = fShown->kernelAddress();
++	if (src != 0) {
++		s8_pcopy(fPixels, fRowBytes, src, fShown->bytesPerRow, fWidth * 4, fHeight);
++	}
++}
++
+ void
+ AppleCLCD::present(const uint8_t *rec)
+ {
+ 	uint32_t mask = get32(rec, 0x104);
+ 	IOLockLock(fPresentLock);
+ 	uint64_t t0 = mach_absolute_time();
+-	flipHome();                     /* copies go into the panel buffer: show it again */
++	if (fCopySeq != 0 && fCopySeq < fFlippedSeq) {
++		/* patch 0299: a newer frame has been flipped to meanwhile */
++		if ((++fStaleCopies % 256) == 1) {
++			IOLog("SWEET FB: %llu copies of frames older than the one flipped to dropped\n", fStaleCopies);
++		}
++		IOLockUnlock(fPresentLock);
++		return;
++	}
++	/*
++	 * Patch 0299: switching back to the panel buffer BEFORE copying showed whatever it last held, for the length of the copy (the wrong
++	 * frames of gl61). While another buffer is on the panel, the panel buffer is brought up to date first and shown afterwards.
++	 */
++	bool flipped = fShown != NULL;
++	if (flipped) {
++		copyShown();            /* a swap need not cover the whole screen */
++	}
+ #if defined(DREAMLTE)
+-	sweet_fb_wait_frame_done();
++	if (!flipped) {
++		sweet_fb_wait_frame_done();
++	}
+ #endif
+ 	pauseConsole();
+ 
+@@ -1036,15 +1086,14 @@ AppleCLCD::present(const uint8_t *rec)
+ 			src = 0;
+ 		}
+ 		if (src != 0 && bpe == 4) {
+-			for (int32_t y = 0; y < h; y++) {
+-				memcpy((void *)(fPixels + (uint64_t)(dy + y) * fRowBytes + (uint64_t)dx * 4),
+-				    (const void *)(src + s->offset + (uint64_t)(sy + y) * s->bytesPerRow + (uint64_t)sx * 4),
+-				    (size_t)w * 4);
+-			}
++			s8_pcopy(fPixels + (uint64_t)dy * fRowBytes + (uint64_t)dx * 4, fRowBytes,
++			    src + s->offset + (uint64_t)sy * s->bytesPerRow + (uint64_t)sx * 4, s->bytesPerRow,
++			    (uint32_t)w * 4, (uint32_t)h);
+ 			fCopies++;
+ 		}
+ 		s->release();
+ 	}
++	flipHome();
+ 	fStatPresentTicks += mach_absolute_time() - t0;
+ 	fStatPresents++;
+ 	IOLockUnlock(fPresentLock);
+diff --git a/osfmk/conf/files b/osfmk/conf/files
+index 8becff6..050d1fb 100644
+--- a/osfmk/conf/files
++++ b/osfmk/conf/files
+@@ -201,6 +201,7 @@ osfmk/kern/s8_mali_drv.c	standard
+ osfmk/kern/s8_acpm.c		standard
+ osfmk/kern/s8_mct.c		standard
+ osfmk/arm64/s8_ram2.c		standard
++osfmk/kern/s8_pcopy.c		standard
+ osfmk/kern/hibernate.c		optional hibernation
+ osfmk/kern/remote_time.c        standard
+ osfmk/kern/memset_s.c		standard
+diff --git a/osfmk/kern/s8_mali_drv.c b/osfmk/kern/s8_mali_drv.c
+index 73551ad..e08ac4e 100755
+--- a/osfmk/kern/s8_mali_drv.c
++++ b/osfmk/kern/s8_mali_drv.c
+@@ -302,11 +302,14 @@ s8sp_run(uint32_t gen)
+ 	}
+ }
+ 
++void s8_bind_helper(uint32_t cpu);        /* s8_pcopy.c */
++
+ static void
+-s8sp_worker(__unused void *arg, __unused wait_result_t wr)
++s8sp_worker(void *arg, __unused wait_result_t wr)
+ {
+ 	uint32_t seen = 0;
+ 
++	s8_bind_helper((uint32_t)(uintptr_t)arg);      /* patch 0299 */
+ 	for (;;) {
+ 		lck_mtx_lock(&s8sp_mtx);
+ 		while (s8sp_gen == seen) {
+@@ -350,7 +353,7 @@ s8mali_sync_many(const vm_offset_t *kva, const uint64_t *len, uint32_t n)
+ 			for (uint32_t w = 0; w < S8SP_WORKERS; w++) {
+ 				thread_t th;
+ 
+-				if (kernel_thread_start_priority(s8sp_worker, NULL, BASEPRI_PREEMPT, &th) == KERN_SUCCESS) {
++				if (kernel_thread_start_priority(s8sp_worker, (void *)(uintptr_t)(w + 1), BASEPRI_PREEMPT, &th) == KERN_SUCCESS) {
+ 					thread_deallocate(th);
+ 					started++;
+ 				}
+diff --git a/osfmk/kern/s8_pcopy.c b/osfmk/kern/s8_pcopy.c
+new file mode 100755
+index 0000000..0126e46
+--- /dev/null
++++ b/osfmk/kern/s8_pcopy.c
+@@ -0,0 +1,191 @@
++/*
++ * s8_pcopy.c - copies of whole frames on several of the Exynos M2 cores (patch 0299).
++ *
++ * The panel copy of SweetFramebuffer moves 17 MB per frame; gl45..gl61 measured 14-16 ms of one thread for it, with nothing saying on
++ * which kind of core it ran (the scheduler does not tell big from little). Here the rows are cut into bands that the caller and three
++ * helper threads, bound to the logical processors 1..3 (Mongoose with s8bigboot=1), take in turn. Same scheme as the parallel cache sweeps
++ * of patch 0184: a generation number in the high half of s8pc_next keeps a late helper from taking a band of the next frame; if a helper
++ * does not finish within 50 ms the caller copies everything itself (a copy can be repeated) and parallel copying is switched off.
++ * boot-args: s8par_bind=0 leaves the helpers unbound, sweetfb_nopcopy=1 copies on the calling thread only.
++ */
++#include <kern/clock.h>
++#include <kern/locks.h>
++#include <kern/misc_protos.h>
++#include <kern/processor.h>
++#include <kern/sched.h>
++#include <kern/sched_prim.h>
++#include <kern/thread.h>
++#include <pexpert/pexpert.h>
++#include <stdint.h>
++#include <string.h>
++
++#define S8PC_WORKERS    3
++#define S8PC_BANDS      32
++#define S8PC_MIN_BYTES  (2u << 20)
++
++static struct {
++	uintptr_t dst, src;
++	uint32_t dst_row, src_row, bytes, rows;
++} s8pc_job;
++static uint32_t s8pc_nbands, s8pc_done, s8pc_gen;
++static uint64_t s8pc_next;      /* (generation << 32) | index of the next band */
++static int s8pc_state;          /* 0 not started, 1 running, -1 off */
++static LCK_GRP_DECLARE(s8pc_grp, "s8_pcopy");
++static LCK_MTX_DECLARE(s8pc_mtx, &s8pc_grp);            /* the generation and the helpers' sleep */
++static LCK_MTX_DECLARE(s8pc_call, &s8pc_grp);           /* one copy at a time */
++
++/* bind the calling kernel thread to one of the first four logical processors, unless boot-arg s8par_bind=0 */
++void s8_bind_helper(uint32_t cpu);
++void
++s8_bind_helper(uint32_t cpu)
++{
++	uint32_t on = 1;
++
++	(void)PE_parse_boot_argn("s8par_bind", &on, sizeof(on));
++	if (on == 0 || cpu >= 4 || processor_array[cpu] == PROCESSOR_NULL) {
++		return;
++	}
++	thread_bind(processor_array[cpu]);
++	thread_block(THREAD_CONTINUE_NULL);
++}
++
++static void
++s8pc_rows(uint32_t first, uint32_t n)
++{
++	uintptr_t d = s8pc_job.dst + (uintptr_t)first * s8pc_job.dst_row;
++	uintptr_t s = s8pc_job.src + (uintptr_t)first * s8pc_job.src_row;
++
++	if (s8pc_job.dst_row == s8pc_job.bytes && s8pc_job.src_row == s8pc_job.bytes) {
++		memcpy((void *)d, (const void *)s, (size_t)n * s8pc_job.bytes);
++	} else {
++		for (uint32_t y = 0; y < n; y++) {
++			memcpy((void *)(d + (uintptr_t)y * s8pc_job.dst_row), (const void *)(s + (uintptr_t)y * s8pc_job.src_row), s8pc_job.bytes);
++		}
++	}
++	__asm__ volatile ("dsb sy" ::: "memory");      /* the band is out of this core's write buffers before it counts as done */
++}
++
++static void
++s8pc_band(uint32_t i)
++{
++	uint32_t first = (uint32_t)((uint64_t)s8pc_job.rows * i / s8pc_nbands);
++	uint32_t end = (uint32_t)((uint64_t)s8pc_job.rows * (i + 1) / s8pc_nbands);
++
++	s8pc_rows(first, end - first);
++}
++
++static void
++s8pc_run(uint32_t gen)
++{
++	for (;;) {
++		uint64_t v = __atomic_load_n(&s8pc_next, __ATOMIC_ACQUIRE);
++		uint32_t i = (uint32_t)v;
++
++		if ((uint32_t)(v >> 32) != gen || i >= __atomic_load_n(&s8pc_nbands, __ATOMIC_ACQUIRE)) {
++			break;
++		}
++		if (!__atomic_compare_exchange_n(&s8pc_next, &v, v + 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
++			continue;
++		}
++		s8pc_band(i);
++		__atomic_fetch_add(&s8pc_done, 1, __ATOMIC_ACQ_REL);
++	}
++}
++
++static void
++s8pc_worker(void *arg, __unused wait_result_t wr)
++{
++	uint32_t seen = 0;
++
++	s8_bind_helper((uint32_t)(uintptr_t)arg);
++	for (;;) {
++		lck_mtx_lock(&s8pc_mtx);
++		while (s8pc_gen == seen) {
++			lck_mtx_sleep(&s8pc_mtx, LCK_SLEEP_DEFAULT, (event_t)&s8pc_gen, THREAD_UNINT);
++		}
++		seen = s8pc_gen;
++		lck_mtx_unlock(&s8pc_mtx);
++		s8pc_run(seen);
++	}
++}
++
++static void
++s8pc_start(void)
++{
++	uint32_t off = 0, started = 0;
++
++	(void)PE_parse_boot_argn("sweetfb_nopcopy", &off, sizeof(off));
++	if (off == 0) {
++		for (uint32_t w = 0; w < S8PC_WORKERS; w++) {
++			thread_t th;
++
++			if (kernel_thread_start_priority(s8pc_worker, (void *)(uintptr_t)(w + 1), BASEPRI_PREEMPT, &th) == KERN_SUCCESS) {
++				thread_deallocate(th);
++				started++;
++			}
++		}
++		printf("S8PCOPY: %u helper threads\n", started);
++	}
++	s8pc_state = started != 0 ? 1 : -1;
++}
++
++/* copy `rows` rows of `bytes` bytes; may block */
++void s8_pcopy(uintptr_t dst, uint32_t dst_row, uintptr_t src, uint32_t src_row, uint32_t bytes, uint32_t rows);
++void
++s8_pcopy(uintptr_t dst, uint32_t dst_row, uintptr_t src, uint32_t src_row, uint32_t bytes, uint32_t rows)
++{
++	uint64_t deadline, t0, t1, ns = 0;
++	uint32_t gen;
++	static uint64_t stat_ns;
++	static uint32_t stat_n;
++
++	if (bytes == 0 || rows == 0) {
++		return;
++	}
++	lck_mtx_lock(&s8pc_call);
++	if (s8pc_state == 0) {
++		s8pc_start();
++	}
++	t0 = mach_absolute_time();
++	s8pc_job.dst = dst;
++	s8pc_job.src = src;
++	s8pc_job.dst_row = dst_row;
++	s8pc_job.src_row = src_row;
++	s8pc_job.bytes = bytes;
++	s8pc_job.rows = rows;
++	if (s8pc_state < 0 || (uint64_t)bytes * rows < S8PC_MIN_BYTES) {
++		s8pc_rows(0, rows);
++	} else {
++		__atomic_store_n(&s8pc_done, 0, __ATOMIC_RELEASE);
++		__atomic_store_n(&s8pc_nbands, rows < S8PC_BANDS ? rows : S8PC_BANDS, __ATOMIC_RELEASE);
++		lck_mtx_lock(&s8pc_mtx);
++		gen = s8pc_gen + 1;
++		__atomic_store_n(&s8pc_next, (uint64_t)gen << 32, __ATOMIC_RELEASE);
++		s8pc_gen = gen;
++		lck_mtx_unlock(&s8pc_mtx);
++		thread_wakeup((event_t)&s8pc_gen);
++		s8pc_run(gen);
++		nanoseconds_to_absolutetime(50 * NSEC_PER_MSEC, &deadline);
++		deadline += mach_absolute_time();
++		while (__atomic_load_n(&s8pc_done, __ATOMIC_ACQUIRE) < s8pc_nbands) {
++			if (mach_absolute_time() >= deadline) {
++				printf("S8PCOPY: a helper did not finish its band in 50 ms: copying everything here, parallel copies off\n");
++				s8pc_state = -1;
++				s8pc_rows(0, rows);
++				break;
++			}
++		}
++	}
++	t1 = mach_absolute_time();
++	if ((uint64_t)bytes * rows >= S8PC_MIN_BYTES) {
++		absolutetime_to_nanoseconds(t1 - t0, &ns);
++		stat_ns += ns;
++		if (++stat_n == 128) {
++			printf("S8PCOPY: last 128 frame copies %llu us each (%u KiB, %s)\n", stat_ns / 128000,
++			    (uint32_t)((uint64_t)bytes * rows >> 10), s8pc_state > 0 ? "parallel" : "one thread");
++			stat_ns = 0;
++			stat_n = 0;
++		}
++	}
++	lck_mtx_unlock(&s8pc_call);
++}
