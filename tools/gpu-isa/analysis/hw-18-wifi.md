@@ -225,3 +225,15 @@ attaching to the running dongle, ioctl channel only, logging the firmware versio
   handshake state 0, no deauth. The successful kernel-started join (jtest1, router) got EAPOL_MSG right after ASSOC. Cause not known.
 - wjoin2 (same, Bluetooth off, s8bt=0): same failure (ASSOC ok, no message 1, SET_SSID 3 on retries). Bluetooth is not the cause.
   Hotspot scanned on channel 11, association reported on channel 6. Successful joins on record that show a channel were 5 GHz (36).
+
+## 2026-12-05 evening: unattended 2.4 GHz experiments (kernel joins, made-up passphrase; message 1 arrives whatever the passphrase)
+- exp24a (hotspot): same failure as from Settings, so iOS request handling is not the cause. exp24b (both NVRAM btc settings 0): the
+  radio saw no network on either band; not a usable coexistence test.
+- 0292 (switches s8wlpre/s8wlset/s8wlget/s8wlnoretry, all events, console), 0293 (probe request events 44/71/72 off).
+- wx1 (counters of nothing new), wx2 (PM 0): hotspot join fails the same way. wx3 (0293): flood gone, still no message 1; association
+  only on the second retry, two attempts before it SET_SSID 3. Event flood was not the cause.
+- wx4, control, 5 GHz guest network: message 1 arrives at once and repeats, then deauth reason 2. The method is valid.
+- wx5, home network with WLC_SET_BAND 2.4: all three attempts SET_SSID 3 (no network), though ordinary scans list it. Never associated.
+- Ruled out as cause: iOS request, Bluetooth, power saving, event flood, weak signal (failed at -15 dBm too), wrong calibration file
+  (staged file is identical to the prep of nvram.txt_r02j_b0, the variant the chip's vendor ID selects).
+- Open suspicion (not shown): 2.4 GHz transmit path. Next: counters and single-chain joins (wx6-wx8).
