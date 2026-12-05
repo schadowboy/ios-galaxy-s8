@@ -26,7 +26,7 @@ start)
 	# S8_SNAP=name resumes a saved snapshot (instance.sh NAME save name) instead of booting a fresh disk overlay
 	DISKMODE=--fresh
 	[ -n "${S8_SNAP:-}" ] && DISKMODE="--snapshot $S8_SNAP"
-	cd $HERE && exec timeout $(( ${S8_MINUTES:-230} * 60 )) bash run.sh --headless $DISKMODE --smp 4 --bootargs "msgbuf=1048576 s8touch2=2 slto_us=5000000 tlto_us=5000000 $*" -- -action reboot=shutdown,shutdown=pause ${S8_EXTRA:-}
+	cd $HERE && exec timeout $(( ${S8_MINUTES:-230} * 60 )) bash run.sh --headless $DISKMODE --smp 4 --bootargs "msgbuf=1048576 s8touch2=2 slto_us=5000000 tlto_us=5000000 $*" -- -action reboot=shutdown,shutdown=pause -machine timescale=${S8_TIMESCALE:-1} ${S8_EXTRA:-}
 	;;
 shot)
 	$Q screendump $S8_WORK/shot.ppm && python3 -I $HERE/devices/ppm2small.py $S8_WORK/shot.ppm "$1" ;;

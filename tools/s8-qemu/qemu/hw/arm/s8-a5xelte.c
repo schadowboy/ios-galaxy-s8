@@ -84,6 +84,9 @@ struct S8MachineState {
     uint64_t fb_base;
     uint64_t fb_size;
     bool crop;             /* Agent E: show only the 1125x2436 UI area */
+    /* The generic timer ticks at S8_CNTFRQ_HZ / timescale while the guest still counts it as S8_CNTFRQ_HZ: guest time runs slower than
+     * the host, so TCG CPUs look timescale times faster and iOS watchdogs (5 s extension check-in) stop firing. */
+    uint64_t timescale;
     /* Boot CPU reset state, set by machine properties (0 = untouched). */
     uint64_t entry;
     uint64_t x[4];
@@ -360,7 +363,7 @@ static void s8_init(MachineState *machine)
 
         object_property_set_int(cpuobj, "mp-affinity", S8_MPIDR_BASE + i,
                                 &error_fatal);
-        object_property_set_int(cpuobj, "cntfrq", S8_CNTFRQ_HZ, &error_fatal);
+        object_property_set_int(cpuobj, "cntfrq", S8_CNTFRQ_HZ / MAX(s->timescale, 1), &error_fatal);
         object_property_set_bool(cpuobj, "has_el3", false, NULL);
         if (object_property_find(cpuobj, "has_el2")) {
             object_property_set_bool(cpuobj, "has_el2", false, NULL);
@@ -497,6 +500,9 @@ static void s8_instance_init(Object *obj)
     object_property_add_uint64_ptr(obj, "fb-base", &s->fb_base,
                                    OBJ_PROP_FLAG_READWRITE);
     object_property_add_uint64_ptr(obj, "fb-size", &s->fb_size,
+                                   OBJ_PROP_FLAG_READWRITE);
+    s->timescale = 1;
+    object_property_add_uint64_ptr(obj, "timescale", &s->timescale,
                                    OBJ_PROP_FLAG_READWRITE);
     object_property_add_uint64_ptr(obj, "entry", &s->entry,
                                    OBJ_PROP_FLAG_READWRITE);
