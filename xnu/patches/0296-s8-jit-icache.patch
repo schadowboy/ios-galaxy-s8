@@ -1,0 +1,146 @@
+S8: clean the data cache for JIT tasks' instruction cache maintenance (iOS leaves "dc cvau" out; the Exynos cores need it).
+
+--- a/osfmk/arm64/pcb.c
++++ b/osfmk/arm64/pcb.c
+@@ -56,6 +56,7 @@
+ #include <arm/cpuid.h>
+ 
+ #include <vm/vm_map.h>
++#include <pexpert/pexpert.h>
+ #include <vm/vm_protos.h>
+ 
+ #include <sys/kdebug.h>
+@@ -122,10 +123,39 @@
+  *
+  */
+ 
++/*
++ * S8 (patch 0296): iOS user code makes generated code executable with "ic ivau" alone, never "dc cvau" (Apple processors keep the two
++ * caches coherent). The Exynos 8895's cores do not: the new instructions stay in the data cache and stale ones are executed (WebKit:
++ * SIGILL on a valid instruction, jumps to 0). While a task that has a MAP_JIT region runs, SCTLR_EL1.UCI is clear, so that its cache
++ * instructions trap and sleh.c does the missing clean as well. Other tasks are not touched. boot-arg s8icfix=0 switches this off.
++ */
++void s8_icfix_apply(int jit);
++void
++s8_icfix_apply(int jit)
++{
++	static int on = -1;
++	uint64_t v, n;
++
++	if (on < 0) {
++		int a = 1;
++
++		(void)PE_parse_boot_argn("s8icfix", &a, sizeof(a));
++		on = a != 0;
++	}
++	v = __builtin_arm_rsr64("SCTLR_EL1");
++	n = (jit && on) ? (v & ~SCTLR_UCI_ENABLED) : (v | SCTLR_UCI_ENABLED);
++	if (n != v) {
++		__builtin_arm_wsr64("SCTLR_EL1", n);
++		__builtin_arm_isb(ISB_SY);
++	}
++}
++
+ static inline void
+ machine_switch_pmap_and_extended_context(thread_t old, thread_t new)
+ {
+ 	pmap_t new_pmap;
++
++	s8_icfix_apply(new->map->jit_entry_exists);
+ 
+ 
+ 
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -1699,7 +1699,57 @@
+ }
+ 
+ 
+-__attribute__((noreturn))
++/*
++ * S8 (patch 0296): an EL0 "ic ivau" / "dc cvau" / "dc cvac" / "dc civac" that trapped because SCTLR_EL1.UCI is clear (JIT tasks).
++ * The line is cleaned through the kernel's own mapping of its page, so a mapping that disappears meanwhile cannot fault the kernel;
++ * "ic ivau" also invalidates the whole instruction cache on all processors, which needs no address and covers every alias.
++ */
++static boolean_t
++s8_icfix_emulate(arm_saved_state_t *state, uint32_t instr)
++{
++	static uint32_t count;
++	uint32_t crm = (instr >> 8) & 0xf, rt = instr & 0x1f, n;
++	uint64_t va;
++	ppnum_t pn;
++	char c;
++
++	if ((instr & 0xfffff0e0u) != 0xd50b7020u || (crm != 5 && crm != 10 && crm != 11 && crm != 14)) {
++		return FALSE;
++	}
++	va = rt == 31 ? 0 : get_saved_state_reg(state, rt);
++	pn = pmap_find_phys(current_thread()->map->pmap, va);
++	if (pn == 0) {
++		/* bring the page in; an address the process cannot read faults, as the instruction itself would */
++		if (copyin((user_addr_t)(va & ~63ULL), &c, 1) != 0) {
++			mach_exception_data_type_t codes[2] = {KERN_INVALID_ADDRESS, (mach_exception_data_type_t)va};
++
++			exception_triage(EXC_BAD_ACCESS, codes, 2);
++			return TRUE;
++		}
++		pn = pmap_find_phys(current_thread()->map->pmap, va);
++	}
++	if (pn != 0 && isphysmem(ptoa(pn))) {
++		vm_offset_t kva = phystokv(ptoa(pn)) + (vm_offset_t)(va & PAGE_MASK & ~63ULL);
++
++		if (crm == 14) {
++			FlushPoC_DcacheRegion(kva, 64);
++		} else if (crm == 10) {
++			CleanPoC_DcacheRegion(kva, 64);
++		} else {
++			CleanPoU_DcacheRegion(kva, 64);
++		}
++	}
++	if (crm == 5) {
++		__asm__ volatile ("dsb ish\n ic ialluis\n dsb ish\n isb");
++	}
++	n = os_atomic_inc(&count, relaxed);
++	if (n == 1 || n == 1000 || (n & 0xfffff) == 0) {
++		printf("S8IC: %u user cache instructions done for JIT tasks (last: CRm %u)\n", n, crm);
++	}
++	add_saved_state_pc(state, 4);
++	return TRUE;
++}
++
+ static void
+ handle_msr_trap(arm_saved_state_t *state, uint32_t esr)
+ {
+@@ -1718,6 +1768,10 @@
+ 
+ 	COPYIN(get_saved_state_pc(state), (char *)&instr, sizeof(instr));
+ 	codes[1] = instr;
++
++	if (s8_icfix_emulate(state, instr)) {
++		return;
++	}
+ 
+ 	exception_triage(exception, codes, numcodes);
+ 	__builtin_unreachable();
+--- a/osfmk/vm/vm_map.c
++++ b/osfmk/vm/vm_map.c
+@@ -113,6 +113,7 @@
+ #include <vm/vm_protos.h>
+ #include <vm/vm_shared_region.h>
+ #include <vm/vm_map_store.h>
++extern void s8_icfix_apply(int);       /* S8 (patch 0296), osfmk/arm64/pcb.c */
+ 
+ #include <san/kasan.h>
+ 
+@@ -16808,6 +16809,11 @@
+ 		    VM_MAP_POLICY_ALLOW_MULTIPLE_JIT(map)) {
+ 			new_entry->used_for_jit = TRUE;
+ 			map->jit_entry_exists = TRUE;
++			if (map == current_map()) {     /* S8 (patch 0296), see osfmk/arm64/pcb.c */
++				disable_preemption();
++				s8_icfix_apply(1);
++				enable_preemption();
++			}
+ 		}
+ 	}
+ 

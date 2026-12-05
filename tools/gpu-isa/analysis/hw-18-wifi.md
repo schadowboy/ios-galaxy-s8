@@ -274,3 +274,10 @@ attaching to the running dongle, ioctl channel only, logging the firmware versio
   arrived was not shown by this log.
 - Status bar: wifid logged captiveChanged=1 40 s after the join, captiveagent ran; the missing symbol is not explained yet.
   "connectx() - failed necp_set_socket_domain_attributes" is only a printf in the kernel, the connect goes on.
+
+## 0296: likely cause of the Safari (WebKit JIT) crashes
+- Disassembly of iOS's libsystem_platform _sys_icache_invalidate: only "ic ivau" + barriers, no "dc cvau". Apple cores keep the instruction and
+  data caches coherent; the Exynos 8895 cores (ARMv8.0) need the data cache cleaned first. Generated code can therefore run stale instructions,
+  which fits SIGILL / jumps to 0 inside generated regions. Not proven until a boot with the fix loads pages without those crashes.
+- 0296: while a task with a MAP_JIT region runs, SCTLR_EL1.UCI is clear; its cache instructions trap and the kernel cleans the data cache line
+  and invalidates the instruction cache. boot-arg s8icfix=0 disables it; "S8IC:" lines count the traps. Not yet built or run.

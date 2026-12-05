@@ -228,3 +228,6 @@ Verified so far: only that bt_probe.c compiles with the loader flags. Nothing ab
   walked past its 32-entry buffer, parsed stack memory as contacts and left one down for good. Fixed in 0285 (compile-checked, not built).
 - hand2: after the Wi-Fi password prompt opened, Settings' main thread logged nothing more and ignored taps; cause unknown (stack sampling is set
   up in the hand3 image).
+- btv295 (2026-12-05, kernel out-v295, unattended 180 s, s8btfull=1, logs of bluetoothd and BlueTool): re-verified inside iOS on the current kernel.
+  Both ports published, bluetoothd drives the chip (HCI log), its scans report advertising events (several per scan), no bluetoothd or BlueTool
+  crash, no "Bluetooth fatal", no panic. Still not seen: the Settings Bluetooth page used by hand, classic inquiry, pairing, connecting.
