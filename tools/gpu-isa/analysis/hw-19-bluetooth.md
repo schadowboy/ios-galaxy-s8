@@ -231,3 +231,6 @@ Verified so far: only that bt_probe.c compiles with the loader flags. Nothing ab
 - btv295 (2026-12-05, kernel out-v295, unattended 180 s, s8btfull=1, logs of bluetoothd and BlueTool): re-verified inside iOS on the current kernel.
   Both ports published, bluetoothd drives the chip (HCI log), its scans report advertising events (several per scan), no bluetoothd or BlueTool
   crash, no "Bluetooth fatal", no panic. Still not seen: the Settings Bluetooth page used by hand, classic inquiry, pairing, connecting.
+- btv295 also shows Bluetooth being switched off from the Settings app (session com.apple.Preferences, "turning power off") about two minutes in,
+  i.e. the phone was used by hand during that boot. The setting persists: j296a / j296b start with Bluetooth off (power state 0, no scans).
+  This is not a difference between the kernels. It also shows the Settings switch reaching bluetoothd.

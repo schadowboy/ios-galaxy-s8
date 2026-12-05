@@ -281,3 +281,5 @@ attaching to the running dongle, ioctl channel only, logging the firmware versio
   which fits SIGILL / jumps to 0 inside generated regions. Not proven until a boot with the fix loads pages without those crashes.
 - 0296: while a task with a MAP_JIT region runs, SCTLR_EL1.UCI is clear; its cache instructions trap and the kernel cleans the data cache line
   and invalidates the instruction cache. boot-arg s8icfix=0 disables it; "S8IC:" lines count the traps. Not yet built or run.
+- j296a / j296b (kernel out-v296, unattended 180 s): builds and boots, no panic, userland crash list as before. No "S8IC:" line: nothing ran
+  generated code in these boots, so the fix itself is still untested.
