@@ -94,3 +94,14 @@ Replaces the planned 0195..0198: ranges are fixed in the kernel (osfmk/arm64/s8_
 - 0301: the check accepts the added ranges; `S8RAM: use at N s:` lines every 30 s (low bank pages mapped, free pages in all);
   `s8burn=<s>` (+`s8burnat=`) CPU load for the thermal steps; the first `S8PCOPY` timing line after 16 copies; `FAULTDUMP` lines
   (job header, framebuffer descriptor) for the first three failed GPU jobs. Changed files compile locally; not yet run.
+
+## 2026-12-06 00:22-00:37: s8ram2 on the phone panics; attribution; 0302 diagnostics
+- Kernel of 0301, image all2 (`s8ram2=15 s8burn=75 s8therm_max=60`): panic about 40 s in, `pmap.c:3238 Assertion failed:
+  (tt_free_entry_t*)pmap->tt_entry_free == NULL` out of `pmap_destroy` (a task exiting). At 30 s no low bank page was mapped.
+- all3ram (`s8ram2=15`, no load): the phone was away for the same 132 s; it saved no log (the pulled one is all2's, byte for
+  byte). all3burn (`s8burn=75 s8therm_max=60`, no s8ram2): full run, no panic. So the extra memory is the suspect; cause open.
+- all3burn also: 480 single core GPU jobs, every one of the 20 cores at least 24, no failure; `S8PCOPY` 1644 us per copy of
+  10705 KiB on four cores (16 copies, idle screen); thermal step 0 -> 1 at 61 C, peak 65 C, steps 2 and 3 not reached.
+- 0302: `S8PTFREE` dump of the leftover subtables before that check, `S8PTLOW` for the first page table pages from the low
+  bank, memory use line every 5 s; `isphysmem` in arm/caches.c and the check in vm_map.c's contiguous path now accept the low
+  bank (both assumed one bank; found by reading, not shown to be the panic).

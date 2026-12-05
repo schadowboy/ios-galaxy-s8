@@ -1,0 +1,121 @@
+diff --git a/osfmk/arm/caches.c b/osfmk/arm/caches.c
+index b5b3ba9..e3d25ff 100644
+--- a/osfmk/arm/caches.c
++++ b/osfmk/arm/caches.c
+@@ -46,6 +46,14 @@
+ #include <vm/pmap.h>
+ 
+ #include <arm/misc_protos.h>
++#include <arm/pmap/s8_ram2.h>
++
++/*
++ * S8 (0302): the low bank ranges (0297) are ordinary memory with their own aperture mappings, found by phystokv(). The stock test only
++ * knows the main bank; without this, instruction cache maintenance by physical address skips pages of those ranges.
++ */
++#undef isphysmem
++#define isphysmem(a) ((((vm_address_t)(a) - gPhysBase) < gPhysSize) || s8r_contains((uint64_t)(a)))
+ 
+ /*
+  * dcache_incoherent_io_flush64() dcache_incoherent_io_store64() result info
+diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
+index f80dbe3..4129fce 100644
+--- a/osfmk/arm/pmap/pmap.c
++++ b/osfmk/arm/pmap/pmap.c
+@@ -3160,6 +3160,41 @@ pmap_deallocate_all_leaf_tts(pmap_t pmap, tt_entry_t * first_ttep, unsigned leve
+  * where "alternate_accounting" includes "iokit" and "purgeable" memory.
+  */
+ 
++/* S8 (0302): a pmap is being destroyed while subtables are still on its free list: say what they are before the check below fails */
++static void
++s8_ptfree_dump(pmap_t pmap)
++{
++	const pt_attr_t * const pt_attr = pmap_get_pt_attr(pmap);
++	tt_free_entry_t *e = (tt_free_entry_t *)pmap->tt_entry_free;
++
++	printf("S8PTFREE: pmap %p type %d keeps free subtables; page 0x%llx, subtable 0x%llx, %d subtables per descriptor\n", pmap,
++	    (int)pmap->type, (uint64_t)PAGE_SIZE, (uint64_t)pt_attr_page_size(pt_attr), (int)PT_INDEX_MAX);
++	for (unsigned int n = 0; e != NULL && n < 12; n++, e = e->next) {
++		const pmap_paddr_t pa = ml_static_vtop((vm_offset_t)e);
++		pv_entry_t **pvh = pai_to_pvh(pa_index(pa));
++		pt_desc_t *ptdp = pvh_test_type(pvh, PVH_TYPE_PTDP) ? pvh_ptd(pvh) : NULL;
++
++		printf("S8PTFREE: %u: va %p pa 0x%llx (%s bank, page index %u) next %p, descriptor %p of pmap %p\n", n, e, (uint64_t)pa,
++		    s8r_contains(pa) ? "low" : "main", pa_index(pa), e->next, ptdp, ptdp != NULL ? ptdp->pmap : NULL);
++		for (unsigned int i = 0; ptdp != NULL && i < PT_INDEX_MAX; i++) {
++			printf("S8PTFREE: %u:   subtable %u: refcnt %u wired %u va 0x%llx\n", n, i, (unsigned)ptdp->ptd_info[i].refcnt,
++			    (unsigned)ptdp->ptd_info[i].wiredcnt, (uint64_t)ptdp->va[i]);
++		}
++	}
++}
++
++/* S8 (0302): the first page table pages that come from the low bank, so a later failure can be set against them */
++static void
++s8_note_low_table(pmap_t pmap, pmap_paddr_t pa, unsigned int level)
++{
++	static uint32_t seen;
++
++	if (s8r_contains(pa) && os_atomic_inc(&seen, relaxed) <= 8) {
++		printf("S8PTLOW: page table page from the low bank, pa 0x%llx va 0x%llx level %u pmap %p\n", (uint64_t)pa,
++		    (uint64_t)phystokv(pa), level, pmap);
++	}
++}
++
+ /*
+  *	Retire the given physical map from service.
+  *	Should only be called if the map contains
+@@ -3235,6 +3270,9 @@ pmap_destroy_internal(
+ 		pmap->ttep = 0;
+ 	}
+ 
++	if (__improbable(pmap->tt_entry_free != NULL)) {
++		s8_ptfree_dump(pmap);
++	}
+ 	assert((tt_free_entry_t*)pmap->tt_entry_free == NULL);
+ 
+ 	if (__improbable(pmap->type == PMAP_TYPE_NESTED)) {
+@@ -3537,6 +3575,7 @@ pmap_tt_allocate(
+ 
+ 		PMAP_ZINFO_PALLOC(pmap, PAGE_SIZE);
+ 
++		s8_note_low_table(pmap, pa, level);
+ 		pvh_update_head_unlocked(pai_to_pvh(pa_index(pa)), ptdp, PVH_TYPE_PTDP);
+ 		/* Clear all PVH flags when using a page for a PTD to avoid tripping unexpected page flag usage checks. */
+ 		pvh_set_flags(pai_to_pvh(pa_index(pa)), 0);
+diff --git a/osfmk/arm64/s8_ram2.c b/osfmk/arm64/s8_ram2.c
+index 9958bb3..d4a0b7f 100755
+--- a/osfmk/arm64/s8_ram2.c
++++ b/osfmk/arm64/s8_ram2.c
+@@ -152,8 +152,8 @@ extern uint32_t s8_pmap_low_mapped(void);
+ static void
+ s8r_use_thread(void *arg __unused, wait_result_t wr __unused)
+ {
+-	for (uint32_t t = 30;; t += 30) {
+-		IOSleep(30000);
++	for (uint32_t t = 5;; t += 5) { /* 0302: every 5 s, the first panic came between two 30 s lines */
++		IOSleep(5000);
+ 		const uint32_t mapped = s8_pmap_low_mapped();
+ 
+ 		printf("S8RAM: use at %u s: %u of %llu low bank pages mapped (%llu MiB), %u pages free in all\n", t, mapped,
+diff --git a/osfmk/vm/vm_map.c b/osfmk/vm/vm_map.c
+index 891100e..f37923a 100644
+--- a/osfmk/vm/vm_map.c
++++ b/osfmk/vm/vm_map.c
+@@ -99,6 +99,7 @@
+ #include <vm/vm_page.h>
+ #include <vm/vm_pageout.h>
+ #include <vm/pmap.h>
++#include <arm/pmap/s8_ram2.h> /* S8 (0302) */
+ #include <vm/vm_kern.h>
+ #include <ipc/ipc_port.h>
+ #include <kern/sched_prim.h>
+@@ -5208,7 +5209,9 @@ vm_map_enter_cpm(
+ 		assert(!m->vmp_tabled);
+ 		assert(VM_PAGE_WIRED(m));
+ 		assert(m->vmp_busy);
+-		assert(VM_PAGE_GET_PHYS_PAGE(m) >= (avail_start >> PAGE_SHIFT) && VM_PAGE_GET_PHYS_PAGE(m) <= (avail_end >> PAGE_SHIFT));
++		/* S8 (0302): a contiguous run may come from the low bank ranges (0297), which lie below avail_start */
++		assert((VM_PAGE_GET_PHYS_PAGE(m) >= (avail_start >> PAGE_SHIFT) && VM_PAGE_GET_PHYS_PAGE(m) <= (avail_end >> PAGE_SHIFT)) ||
++		    s8r_contains(ptoa_64(VM_PAGE_GET_PHYS_PAGE(m))));
+ 
+ 		m->vmp_busy = FALSE;
+ 		vm_page_insert(m, cpm_obj, offset);
