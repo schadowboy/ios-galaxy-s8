@@ -84,3 +84,13 @@ Replaces the planned 0195..0198: ranges are fixed in the kernel (osfmk/arm64/s8_
 - Frame copy: `S8PCOPY: 3 helper threads` started; its timing line needs 128 copies and the idle screen made 23. The fps lines
   average 10.5 ms per copy in the 1125x2436 mode, which is not comparable with the older full-panel figures. Not measured yet.
 - Not exercised by an unattended boot: touch, buttons, joining Wi-Fi (no credentials in the image), RTC write-back, deep idle.
+
+## 2026-12-06 00:00: s8ram2 would not have booted; found in the emulator, fixed in 0301
+- Emulator (both banks modelled), kernel of 0300 with `s8ram2=15`: halt 7 ms into the boot. The same kernel without the switch
+  reaches iOS. Cause: the check `pa >= gPhysBase` in `arm_vm_page_granular_helper` (arm_vm_init.c), which the page mapped low bank
+  ranges cannot meet. Never tried on the phone.
+- Proof before spending a build: an emulator-only copy of that kernel with the one assert branch replaced by NOP boots iOS with
+  `S8RAM: 1094 MiB added` (197003 free pages at hand-over), no panic in 330 s, 298 programs started (control: 301).
+- 0301: the check accepts the added ranges; `S8RAM: use at N s:` lines every 30 s (low bank pages mapped, free pages in all);
+  `s8burn=<s>` (+`s8burnat=`) CPU load for the thermal steps; the first `S8PCOPY` timing line after 16 copies; `FAULTDUMP` lines
+  (job header, framebuffer descriptor) for the first three failed GPU jobs. Changed files compile locally; not yet run.

@@ -1,0 +1,275 @@
+diff --git a/osfmk/arm/pmap/pmap.c b/osfmk/arm/pmap/pmap.c
+index 6eb3cea..f80dbe3 100644
+--- a/osfmk/arm/pmap/pmap.c
++++ b/osfmk/arm/pmap/pmap.c
+@@ -7458,6 +7458,23 @@ pmap_disconnect(
+ 	return pmap_get_refmod(pn);   /* return ref/chg status */
+ }
+ 
++/* S8 (0301): how many pages of the low bank ranges are mapped (or hold a page table) right now; read without locks, for the log only */
++uint32_t s8_pmap_low_mapped(void);
++uint32_t
++s8_pmap_low_mapped(void)
++{
++	uint32_t n = 0;
++
++	for (uint32_t i = 0; i < s8r_count; i++) {
++		const unsigned int first = pa_index(s8r[i].pa);
++
++		for (unsigned int k = 0; k < (unsigned int)atop_64(s8r[i].len); k++) {
++			n += pv_head_table[first + k] != NULL;
++		}
++	}
++	return n;
++}
++
+ boolean_t
+ pmap_has_managed_page(ppnum_t first, ppnum_t last)
+ {
+diff --git a/osfmk/arm64/arm_vm_init.c b/osfmk/arm64/arm_vm_init.c
+index a7df2c6..1abb9dd 100644
+--- a/osfmk/arm64/arm_vm_init.c
++++ b/osfmk/arm64/arm_vm_init.c
+@@ -1027,7 +1027,8 @@ arm_vm_page_granular_helper(vm_offset_t start, vm_offset_t _end, vm_offset_t va,
+ 		if ((pa + len) > real_avail_end) {
+ 			_end -= (pa + len - real_avail_end);
+ 		}
+-		assert((start - gVirtBase + gPhysBase - pa_offset) >= gPhysBase);
++		/* S8 (0301): the low bank ranges (0297) lie below gPhysBase; without this the check stopped the kernel 7 ms into the boot */
++		assert((start - gVirtBase + gPhysBase - pa_offset) >= gPhysBase || s8r_contains(start - gVirtBase + gPhysBase - pa_offset));
+ 
+ 		/* Round up to the nearest PAGE_SIZE boundary when creating mappings:
+ 		 * PAGE_SIZE may be a multiple of ARM_PGBYTES, and we don't want to leave
+diff --git a/osfmk/arm64/s8_ram2.c b/osfmk/arm64/s8_ram2.c
+index 9800214..9958bb3 100755
+--- a/osfmk/arm64/s8_ram2.c
++++ b/osfmk/arm64/s8_ram2.c
+@@ -146,6 +146,21 @@ s8r_test_thread(void *arg __unused, wait_result_t wr __unused)
+ 	}
+ }
+ 
++/* 0301: does iOS use what it was given? Every 30 s: low bank pages that are mapped, and the free pages of the whole system */
++extern uint32_t s8_pmap_low_mapped(void);
++
++static void
++s8r_use_thread(void *arg __unused, wait_result_t wr __unused)
++{
++	for (uint32_t t = 30;; t += 30) {
++		IOSleep(30000);
++		const uint32_t mapped = s8_pmap_low_mapped();
++
++		printf("S8RAM: use at %u s: %u of %llu low bank pages mapped (%llu MiB), %u pages free in all\n", t, mapped,
++		    atop_64(s8r_bytes), ptoa_64(mapped) >> 20, vm_page_free_count);
++	}
++}
++
+ static void
+ s8_ram2_init(void)
+ {
+@@ -163,6 +178,11 @@ s8_ram2_init(void)
+ 	}
+ 	if (s8r_count != 0) {
+ 		printf("S8RAM: %llu MiB added, page index base %u, %u free pages now\n", s8r_bytes >> 20, s8r_first_pai, vm_page_free_count);
++		thread_t th;
++
++		if (kernel_thread_start(s8r_use_thread, NULL, &th) == KERN_SUCCESS) {
++			thread_deallocate(th);
++		}
+ 	}
+ }
+ STARTUP(EARLY_BOOT, STARTUP_RANK_LAST, s8_ram2_init);
+diff --git a/osfmk/conf/files b/osfmk/conf/files
+index 050d1fb..38562b2 100644
+--- a/osfmk/conf/files
++++ b/osfmk/conf/files
+@@ -202,6 +202,7 @@ osfmk/kern/s8_acpm.c		standard
+ osfmk/kern/s8_mct.c		standard
+ osfmk/arm64/s8_ram2.c		standard
+ osfmk/kern/s8_pcopy.c		standard
++osfmk/kern/s8_burn.c		standard
+ osfmk/kern/hibernate.c		optional hibernation
+ osfmk/kern/remote_time.c        standard
+ osfmk/kern/memset_s.c		standard
+diff --git a/osfmk/kern/s8_burn.c b/osfmk/kern/s8_burn.c
+new file mode 100755
+index 0000000..8f1012a
+--- /dev/null
++++ b/osfmk/kern/s8_burn.c
+@@ -0,0 +1,95 @@
++/*
++ * s8_burn.c - a load generator for the thermal tests (patch 0301): boot-arg s8burn=<seconds, at most 120> keeps eight kernel threads
++ * copying and multiplying, starting s8burnat=<seconds after kernel start, default 25>. The threads run below the priority of any program,
++ * so they take only time nothing else wants. Without s8burn nothing is started. The thermal governor stays in charge: its trip points
++ * and its reset temperature are unchanged. Lines start with "S8BURN:".
++ */
++#include <kern/clock.h>
++#include <kern/kalloc.h>
++#include <kern/misc_protos.h>
++#include <kern/startup.h>
++#include <kern/thread.h>
++#include <pexpert/pexpert.h>
++#include <stdint.h>
++#include <string.h>
++
++extern void IOSleep(unsigned milliseconds);
++
++#define S8BURN_THREADS  8
++#define S8BURN_BYTES    (256u << 10)
++#define S8BURN_PRIORITY 20
++
++static uint64_t s8burn_end;
++static uint64_t s8burn_rounds;
++static uint32_t s8burn_left, s8burn_at = 25, s8burn_secs;
++
++static void
++s8burn_thread(void *arg, __unused wait_result_t wr)
++{
++	uint8_t *buf = kalloc_data(2 * S8BURN_BYTES, Z_WAITOK | Z_ZERO);
++	uint64_t x = (uintptr_t)arg + 1;
++
++	while (buf != NULL && mach_absolute_time() < s8burn_end) {
++		for (uint32_t i = 0; i < 20000; i++) {
++			x = x * 0x9E3779B97F4A7C15ULL + (x >> 29);
++		}
++		memcpy(buf, buf + S8BURN_BYTES, S8BURN_BYTES);
++		buf[x % S8BURN_BYTES] = (uint8_t)x;
++		memcpy(buf + S8BURN_BYTES, buf, S8BURN_BYTES);
++		__atomic_fetch_add(&s8burn_rounds, 1, __ATOMIC_RELAXED);
++	}
++	if (buf != NULL) {
++		kfree_data(buf, 2 * S8BURN_BYTES);
++	}
++	__atomic_fetch_sub(&s8burn_left, 1, __ATOMIC_ACQ_REL);
++	thread_terminate_self();
++}
++
++static void
++s8burn_control(__unused void *arg, __unused wait_result_t wr)
++{
++	uint64_t span;
++	uint32_t started = 0;
++
++	IOSleep(s8burn_at * 1000);
++	nanoseconds_to_absolutetime((uint64_t)s8burn_secs * NSEC_PER_SEC, &span);
++	s8burn_end = mach_absolute_time() + span;
++	for (uint32_t i = 0; i < S8BURN_THREADS; i++) {
++		thread_t th;
++
++		__atomic_fetch_add(&s8burn_left, 1, __ATOMIC_ACQ_REL);
++		if (kernel_thread_start_priority(s8burn_thread, (void *)(uintptr_t)i, S8BURN_PRIORITY, &th) == KERN_SUCCESS) {
++			thread_deallocate(th);
++			started++;
++		} else {
++			__atomic_fetch_sub(&s8burn_left, 1, __ATOMIC_ACQ_REL);
++		}
++	}
++	printf("S8BURN: begin, %u threads for %u s\n", started, s8burn_secs);
++	while (__atomic_load_n(&s8burn_left, __ATOMIC_ACQUIRE) != 0) {
++		IOSleep(5000);
++		printf("S8BURN: %llu rounds, %u threads left\n", __atomic_load_n(&s8burn_rounds, __ATOMIC_RELAXED),
++		    __atomic_load_n(&s8burn_left, __ATOMIC_ACQUIRE));
++	}
++	printf("S8BURN: end\n");
++	thread_terminate_self();
++}
++
++static void
++s8burn_init(void)
++{
++	thread_t th;
++	uint32_t v = 0;
++
++	if (!PE_parse_boot_argn("s8burn", &v, sizeof(v)) || v == 0) {
++		return;
++	}
++	s8burn_secs = v > 120 ? 120 : v;
++	if (PE_parse_boot_argn("s8burnat", &v, sizeof(v))) {
++		s8burn_at = v > 600 ? 600 : v;
++	}
++	if (kernel_thread_start(s8burn_control, NULL, &th) == KERN_SUCCESS) {
++		thread_deallocate(th);
++	}
++}
++STARTUP(EARLY_BOOT, STARTUP_RANK_LAST, s8burn_init);
+diff --git a/osfmk/kern/s8_mali_drv.c b/osfmk/kern/s8_mali_drv.c
+index e08ac4e..693ff8e 100755
+--- a/osfmk/kern/s8_mali_drv.c
++++ b/osfmk/kern/s8_mali_drv.c
+@@ -1102,6 +1102,40 @@ describe_fault(uint64_t addr)
+ 	P("  fault address 0x%llx is in no live BO", addr);
+ }
+ 
++/* 0301: the kernel's view of a GPU address through the GPU's own page tables, NULL when unmapped or not RAM; lock held */
++static const uint64_t *
++gpu_peek(uint64_t gpu)
++{
++	if (gpu < VA_START || gpu >= VA_END || t_l3[gpu >> 21].va == 0) {
++		return NULL;
++	}
++	const uint64_t pte = ((volatile uint64_t *)t_l3[gpu >> 21].va)[(gpu >> 12) & 511];
++	const uint64_t pa = pte & PTE_ADDRESS;
++
++	if (pte == 0 || !s8mali_pa_ok(pa, MALI_PG)) {
++		return NULL;
++	}
++	const vm_offset_t kva = phystokv(pa) + (gpu & (MALI_PG - 1));
++
++	return (const uint64_t *)kva;
++}
++
++/* 0301: 32 bytes per line, at most up to the end of the 4 KiB page, of the memory a failed job pointed the GPU at */
++static void
++dump_gpu(const char *what, uint64_t gpu, uint32_t lines)
++{
++	const uint64_t *p = gpu_peek(gpu);
++
++	if (p == NULL) {
++		P("  FAULTDUMP %s 0x%llx: not mapped for the GPU, or not RAM", what, gpu);
++		return;
++	}
++	FlushPoC_DcacheRegion((vm_offset_t)p & ~(vm_offset_t)(MALI_PG - 1), MALI_PG);
++	for (uint32_t i = 0; i < lines && (gpu & (MALI_PG - 1)) + (i + 1) * 32 <= MALI_PG; i++) {
++		P("  FAULTDUMP %s +0x%02x: %016llx %016llx %016llx %016llx", what, i * 32, p[i * 4], p[i * 4 + 1], p[i * 4 + 2], p[i * 4 + 3]);
++	}
++}
++
+ /*
+  * One job chain from GPU address `chain` (fragment -> JS0 with FS requirement, else JS1), run to its end before this
+  * returns. 0 = done; else the slot's JS_STATUS or 0xff for no answer within a second. On failure the GPU is soft-reset,
+@@ -1262,6 +1296,16 @@ s8mali_gpu_submit(uint64_t chain, bool fragment, uint64_t *seq)
+ 			    rd(AS0 + AS_FAULTSTATUS), chain, g_faults);
+ 			describe_fault(fa);
+ 		}
++		if (g_faults <= 3) {    /* 0301: the job header and, for a fragment job, the framebuffer descriptor it names */
++			dump_gpu("job", chain & ~63ULL, 8);
++			if (fragment) {
++				const uint64_t *job = gpu_peek(chain & ~63ULL);
++
++				if (job != NULL) {
++					dump_gpu("fbd", job[5] & ~63ULL, 16);
++				}
++			}
++		}
+ 		(void)gpu_reset();
+ 		if (!cores_on() || !as0_update()) {
+ 			P("after the reset the GPU did not come back");
+diff --git a/osfmk/kern/s8_pcopy.c b/osfmk/kern/s8_pcopy.c
+index 0126e46..131ba51 100755
+--- a/osfmk/kern/s8_pcopy.c
++++ b/osfmk/kern/s8_pcopy.c
+@@ -180,9 +180,13 @@ s8_pcopy(uintptr_t dst, uint32_t dst_row, uintptr_t src, uint32_t src_row, uint3
+ 	if ((uint64_t)bytes * rows >= S8PC_MIN_BYTES) {
+ 		absolutetime_to_nanoseconds(t1 - t0, &ns);
+ 		stat_ns += ns;
+-		if (++stat_n == 128) {
+-			printf("S8PCOPY: last 128 frame copies %llu us each (%u KiB, %s)\n", stat_ns / 128000,
++		/* 0301: the first line after 16 copies, so that an idle screen gives a figure too; then every 128 */
++		static uint32_t stat_every = 16;
++
++		if (++stat_n == stat_every) {
++			printf("S8PCOPY: last %u frame copies %llu us each (%u KiB, %s)\n", stat_n, stat_ns / (1000ULL * stat_n),
+ 			    (uint32_t)((uint64_t)bytes * rows >> 10), s8pc_state > 0 ? "parallel" : "one thread");
++			stat_every = 128;
+ 			stat_ns = 0;
+ 			stat_n = 0;
+ 		}
