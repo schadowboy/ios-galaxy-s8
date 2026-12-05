@@ -1,0 +1,19 @@
+S8: with sweetfb_scale=1 the logical screen is stretched over the whole panel, so touch must map the whole panel to the whole logical
+screen, as in native mode, and not to a centred window.
+
+--- a/bsd/dev/a5xelte_touch.c
++++ b/bsd/dev/a5xelte_touch.c
+@@ -2413,6 +2413,13 @@
+ 	s8bt_start();           /* patch 0216: /dev/uart.bluetooth (boot-arg s8bt, default off) */
+ 	(void)PE_parse_boot_argn("s8touch", &enabled, sizeof(enabled));
+ 	(void)PE_parse_boot_argn("sweetfb_native", &s8ts_native, sizeof(s8ts_native));
++	{
++		int scale = 0;  /* patch 0288: SweetFramebuffer stretches the logical screen over the whole panel */
++
++		if (PE_parse_boot_argn("sweetfb_scale", &scale, sizeof(scale)) && scale != 0) {
++			s8ts_native = 1;
++		}
++	}
+ 	(void)PE_parse_boot_argn("s8touch2", &s8ts_v2, sizeof(s8ts_v2));
+ 	if (!enabled) {
+ 		printf("S8 TOUCH: disabled\n");

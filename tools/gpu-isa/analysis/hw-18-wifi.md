@@ -199,3 +199,10 @@ attaching to the running dongle, ioctl channel only, logging the firmware versio
   auto-reset (clean2t) booted without panic: en0 present with the link down (nothing asks it to join), scans work, wifid, bluetoothd and
   SpringBoard started, Bluetooth host traffic runs.
 - Working rule from the user (2026-12-03): batch kernel changes; every push starts a full build on the Mac.
+- jtest1 (2026-12-05, out-v287, root v56, 1125x2436 screen, s8wljoin=1, 180 s): the join through the request path PASSES again (5 of 5
+  settings accepted, handshake, link up), DHCP frames flow both ways. NO IPv4 address: the DHCP server offers iOS an address outside the
+  server's own subnet and then refuses the request for exactly that address (4 rounds of request and NAK), the same pattern as
+  join2/join3. join4/join7 passed because iOS reused a stored lease; this boot started with a discover. Link went down before the
+  reset; 26 received frames dropped with a full queue.
+- Settings on the phone (hand9, same day): the number keys work now (see `tools/s8-qemu/docs/status-2026-12-05.md`), but no ASSOCIATE
+  request reached the driver after the password entry.
