@@ -262,3 +262,6 @@ attaching to the running dongle, ioctl channel only, logging the firmware versio
   out in 60 s, none dropped. iOS got NO IPv4: the router offers an address from another subnet than its own and then refuses it (the
   join2/join3 pattern). Suspect: the router's stored entry for the phone's factory MAC; not shown. Test: another MAC address.
 - Not yet done: join of the 2.4 GHz hotspot with its real passphrase (user types it; image wjoin4 on the phone).
+- real2 (same real join, temporary locally administered address via s8wlpre=cur_etheraddr!..): joined; DHCP offer from the right subnet,
+  ACK, en0 has 1 IPv4 address; iOS sent 495 IPv4 packets, 2400 frames each way, none dropped. So the earlier "no address" came from the
+  router's treatment of the factory address, not from the driver. Not checked: that web pages load.
