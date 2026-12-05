@@ -254,3 +254,11 @@ attaching to the running dongle, ioctl channel only, logging the firmware versio
   hearing it ("radio goes deaf" was wrong). Counters: unicast data frames from it rxdtucastmbss 2 at 2.7 s, 112 by failure, but rxframe 0
   (none delivered); rxnobuf 8, rxf1ovfl 189, rxfrag frozen after 2.7 s. r2 (5 GHz reference): rxdtucastmbss 10 = rxframe 10.
   Cause candidate: we post 32 host receive buffers; the firmware reports max_host_rxbufs 511. Fix 0295 (480 buffers at 0x8c100000).
+
+## 2026-12-05 19:00: 2.4 GHz cause found and fixed (0295, kernel e48eb0e)
+- r1 (hotspot, made-up passphrase) with 480 receive buffers: message 1 arrives (7 times), message 2 sent, access point disconnects as
+  expected for a wrong passphrase; rxframe = rxdtucastmbss, no FIFO overflow. r2 (5 GHz, same) unchanged. Cause: 32 host receive buffers.
+- real1 (kernel join with the real passphrase, 5 GHz guest network): complete 4-way handshake, link up, about 2000 frames in and 1750
+  out in 60 s, none dropped. iOS got NO IPv4: the router offers an address from another subnet than its own and then refuses it (the
+  join2/join3 pattern). Suspect: the router's stored entry for the phone's factory MAC; not shown. Test: another MAC address.
+- Not yet done: join of the 2.4 GHz hotspot with its real passphrase (user types it; image wjoin4 on the phone).
