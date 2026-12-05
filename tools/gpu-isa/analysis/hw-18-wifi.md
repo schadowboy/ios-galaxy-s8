@@ -265,3 +265,12 @@ attaching to the running dongle, ioctl channel only, logging the firmware versio
 - real2 (same real join, temporary locally administered address via s8wlpre=cur_etheraddr!..): joined; DHCP offer from the right subnet,
   ACK, en0 has 1 IPv4 address; iOS sent 495 IPv4 packets, 2400 frames each way, none dropped. So the earlier "no address" came from the
   router's treatment of the factory address, not from the driver. Not checked: that web pages load.
+
+## 2026-12-05 21:35: join of the 2.4 GHz hotspot from Settings (wjoin4, kernel e48eb0e)
+- User typed the password in Settings: 4-way handshake complete, DHCP ACK, en0 has 1 IPv4 address, about 1600 frames in / 1300 out in
+  under a minute, none dropped by the driver. User: connected; no Wi-Fi symbol in the status bar; Safari on google.com kept loading.
+- Safari: com.apple.WebKit crashed 6 times after the join (5 x SIGSEGV pc 0, 1 x SIGILL, both from run-time generated code), stack in
+  WebCore style matching during finishedParsing. Reading: browser engine JIT fault, not the link; cause not known. Whether any web data
+  arrived was not shown by this log.
+- Status bar: wifid logged captiveChanged=1 40 s after the join, captiveagent ran; the missing symbol is not explained yet.
+  "connectx() - failed necp_set_socket_domain_attributes" is only a printf in the kernel, the connect goes on.
