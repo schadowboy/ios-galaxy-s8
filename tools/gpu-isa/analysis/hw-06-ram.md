@@ -71,3 +71,16 @@ Replaces the planned 0195..0198: ranges are fixed in the kernel (osfmk/arm64/s8_
 - 0300 maps 1 MiB at a time with `ml_io_map_unmappable`, and caps the mismatch lines.
 - Same run, `s8mct=1`: the MCT global counter runs at 24 MHz (240002 ticks in 240000 timebase ticks), G_TCON 0x100, all eight
   local timers idle (TCON 0, INT_ENB 0): free to use as the wake source for deep idle.
+
+## 2026-12-05 23:36: first complete memory test on the phone (kernel of 0300, image all1, unattended, all hardware switches)
+- `s8ramtest=15`: 1094 MiB of the low bank (all four ranges) written and verified three times (about 45 s apart): 0 wrong words.
+  This tests the ranges through a write-combined mapping while iOS ran from the high bank; it does not yet show that iOS can use
+  them (`s8ram2`).
+- Same boot, per module: A53 and big-cluster frequency changes without a failure; `s8mali_corerot=4`: 120 jobs restricted to one
+  core, every present core (0x17771777) finished at least 6, no failure; battery gauge, charger registers, APM mailbox, UFS,
+  Wi-Fi attach/scan, Bluetooth port and HCI traffic seen as before. No panic. Peak sensor reading 64 C, so no throttle step.
+- One GPU job fault: job 13 (fragment, JS0), translation fault reading address 0. The same fault (job 11 or 13, address 0) is in
+  the logs gl25, gl36, gl42, gl50 and gl109 from before core rotation, so it is not from this batch. Later jobs ran. Open.
+- Frame copy: `S8PCOPY: 3 helper threads` started; its timing line needs 128 copies and the idle screen made 23. The fps lines
+  average 10.5 ms per copy in the 1125x2436 mode, which is not comparable with the older full-panel figures. Not measured yet.
+- Not exercised by an unattended boot: touch, buttons, joining Wi-Fi (no credentials in the image), RTC write-back, deep idle.
