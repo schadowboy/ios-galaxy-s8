@@ -142,3 +142,10 @@ XNU patch plan (0185-0189, all default off behind `s8mct=1`):
 - 20.5 s later, with the probe thread inside CPU_SUSPEND(power_state 0) on cpu 7, and for the 8 s the watcher looked: cpu7 CONFIGURATION 0x8000000f, STATUS 0x1007000f, unchanged. So the core stays powered (nibble 0xF); STATUS bit 28 is set where a running core shows none (cpu0) and cpu4 shows bit 29: probably standby-WFI indicators. [E for the values, G for the bit meaning]
 - The decrementer armed for 2 ms (ip2) did not wake it, and the call never returned in the whole boot (cpu 7 reads 100 % busy in S8SCHED from 30 s on). [E]
 - Next in 0309: the watcher sends an IPI (SIGPnop) to cpu 7 after 3 s. If the call then returns, IPI wake works and the timer wake is what is missing (the MCT wake source plan, 0185); if not, EL3's standby needs another wake source.
+
+## 2026-12-07 ip4 (IPI wake): CPU_SUSPEND from the kernel is a dead end here, evidence now complete
+
+- With the probe thread inside CPU_SUSPEND(power_state 0) on cpu 7: decrementer armed (ip2/ip3/ip4), PMU status watched for 8 s (core stays powered, CONFIGURATION 0xF, STATUS 0x1007000f, unchanged) and an IPI (SIGPnop, cpu_signal rc 0) sent 3 s into the watch (ip4): the call never returned in the whole boot (cpu 7 shows 100 % busy in S8SCHED from 30 s on). [E: logs sweetlog-ip2/ip3/ip4.txt]
+- So neither a timer nor an IPI wakes a core that issued CPU_SUSPEND to this EL3; the core is lost until the next reset (the rest of the system keeps running on 7 cores, no panic). [E for the observation, G for the cause: EL3 presumably parks the core in a standby that only a secure/group-0 event or its own sequence ends.]
+- Closed: PSCI CPU_SUSPEND as a deep idle route. Do NOT run s8idleprobe again except to test a new wake idea (it costs the probed core until the next reboot).
+- Open, not started: the PMU hotplug route (CONFIGURATION := 0 for an idle core, := 0xF to bring it back through the kernel's normal secondary start), see the previous entry. Wake takes a full core power-up.
