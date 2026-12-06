@@ -160,3 +160,8 @@ XNU patch plan (0185-0189, all default off behind `s8mct=1`):
 
 - hp2 (0310 with ml_cpu_can_exit allowed): `S8PANIC: A5XELTE CPU: CPU quiesce is not implemented @SweetCPU.cpp:495`, cpu 2 (mpidr 0x102), kernel_task. So processor_exit(6) got through the scheduler side and called SweetCPU::quiesceCPU(), which is still the stub from patch 0018/0101. [E: sweetlog-hp2.txt] The boot ended in the panic reset (132 s), no harm.
 - 0310 now implements quiesceCPU for the test: with s8hotplug set it issues PSCI CPU_OFF (0x84000002) and parks in WFE; without the boot-arg the panic stays. Next boot hp3: does the core go off (PMU), and does processor_start (SweetCPU::startCPU: CPU_ON + PMU power-up) bring it back, with timings.
+
+## 2026-12-07 hp3: CPU_OFF path hangs in cpu_exit_wait (no sleep token)
+
+- hp3 (0310 with quiesceCPU doing PSCI CPU_OFF): no panic, but the S8HOT thread never got past `processor_exit`; the line after "before exit" never printed, and the scheduler showed cpu 6 at 0 % busy from 50 s on while the other seven cores stayed loaded. So cpu 6 did go away (CPU_OFF accepted) while the shutdown caller waits forever in cpu_exit_wait(). [E: S8HOT and S8SCHED lines, sweetlog-hp3.txt] The PMU register of cpu 6 was not read after the exit because the thread was stuck.
+- Cause: without USE_APPLEARMSMP polling hardware, cpu_exit_wait() waits for the core's cpu_sleep_token == ARM_CPU_ON_SLEEP_PATH, which arm_sleep sets; the stub did not. 0310 now sets the token and cleans its line before CPU_OFF (s8_hotplug_quiesce in s8_hotplug.c, called from SweetCPU::quiesceCPU). Next boot hp4.

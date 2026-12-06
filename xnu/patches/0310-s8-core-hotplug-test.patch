@@ -12,10 +12,10 @@ index 87ab977..1654084 100644
  osfmk/kern/memset_s.c		standard
 diff --git a/osfmk/kern/s8_hotplug.c b/osfmk/kern/s8_hotplug.c
 new file mode 100755
-index 0000000..4c49079
+index 0000000..6ba169c
 --- /dev/null
 +++ b/osfmk/kern/s8_hotplug.c
-@@ -0,0 +1,105 @@
+@@ -0,0 +1,127 @@
 +/*
 + * s8_hotplug.c - take a core offline through XNU and bring it back (patch 0310)
 + *
@@ -34,6 +34,8 @@ index 0000000..4c49079
 +#include <kern/sched_prim.h>
 +#include <kern/clock.h>
 +#include <pexpert/pexpert.h>
++#include <arm/cpu_internal.h>
++#include <arm/cpu_data_internal.h>
 +
 +extern void IOSleep(unsigned milliseconds);
 +extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
@@ -41,6 +43,26 @@ index 0000000..4c49079
 +int s8_hotplug_allowed;         /* read by ml_cpu_can_exit() (osfmk/arm/cpu_common.c) */
 +static uint32_t s8h_cpu;
 +static volatile uint8_t *s8h_pmu;
++
++/*
++ * Called by SweetCPU::quiesceCPU() on the core that is going offline (interrupts off, state saved, caches cleaned by cpu_sleep()).
++ * processor_shutdown() waits in cpu_exit_wait() for this core's sleep token (the non-Apple branch), so set it, clean its line so the
++ * other cores see it although this core's cache is lost, and power the core down with PSCI CPU_OFF (0x84000002). Does not return.
++ */
++void s8_hotplug_quiesce(void);
++void
++s8_hotplug_quiesce(void)
++{
++	cpu_data_t *cd = getCpuDatap();
++	register uint64_t x0 __asm__("x0") = 0x84000002UL;
++
++	cd->cpu_sleep_token = ARM_CPU_ON_SLEEP_PATH;
++	__asm__ volatile ("dsb sy; dc civac, %0; dsb sy" : : "r"(&cd->cpu_sleep_token) : "memory");
++	__asm__ volatile ("smc #0" : "+r"(x0) : : "x1", "x2", "x3", "x4", "x5", "x6", "x7", "memory");
++	for (;;) {
++		__asm__ volatile ("wfe");
++	}
++}
 +
 +static uint64_t
 +s8h_us(uint64_t t0)
@@ -142,24 +164,23 @@ diff --git a/osfmk/arm/cpu_common.c b/osfmk/arm/cpu_common.c
 diff --git a/iokit/Kernel/arm/SweetCPU.cpp b/iokit/Kernel/arm/SweetCPU.cpp
 --- a/iokit/Kernel/arm/SweetCPU.cpp
 +++ b/iokit/Kernel/arm/SweetCPU.cpp
-@@ -492,6 +492,21 @@
+@@ -489,9 +489,20 @@
+ 	return KERN_SUCCESS;
+ }
+ 
++extern "C" void s8_hotplug_quiesce(void);       /* osfmk/kern/s8_hotplug.c (patch 0310) */
++extern "C" int s8_hotplug_allowed;
++
  void
  SweetCPU::quiesceCPU(void)
  {
 +	/*
-+	 * S8 (patch 0310, hotplug test, boot-arg s8hotplug): this core was taken offline by processor_exit(). Power it down with PSCI
-+	 * CPU_OFF (0x84000002), which does not return; it is started again by startCPU() like at boot. Without the boot-arg the old
-+	 * panic stays.
++	 * S8 (patch 0310, hotplug test, boot-arg s8hotplug): this core was taken offline by processor_exit(). s8_hotplug_quiesce()
++	 * marks it on the sleep path and powers it down with PSCI CPU_OFF; it does not return. The core is started again by
++	 * startCPU() like at boot. Without the boot-arg the old panic stays.
 +	 */
-+	extern int s8_hotplug_allowed;
-+
 +	if (s8_hotplug_allowed) {
-+		register uint64_t x0 __asm__("x0") = 0x84000002UL;
-+
-+		__asm__ volatile ("dsb sy; smc #0" : "+r"(x0) : : "x1", "x2", "x3", "x4", "x5", "x6", "x7", "memory");
-+		for (;;) {
-+			__asm__ volatile ("wfe");
-+		}
++		s8_hotplug_quiesce();
 +	}
  	panic(CPU_PORT_NAME " CPU: CPU quiesce is not implemented");
  }
