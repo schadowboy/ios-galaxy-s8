@@ -200,3 +200,11 @@ copies dropped; the display-off fade copies the shown surface first. Not proven 
 The log line `S8PCOPY: last 128 frame copies N us each` is the measurement (before: 14-16 ms on one thread, gl45).
 0298: `s8mali_corerot=<n>` restricts every nth job to one shader core, rotating; `S8MALI: CORES:` reports which of the 20 cores
 finished work alone and which failed.
+
+## 2026-12-06 night: glshare=1 (frames drawn straight into the IOSurface memory by the GPU, no copy-out) measured on the current kernel (boot gs1, kernel v310 = patches to 0309, libs8gl as installed)
+
+- Control (boots ip1 and gclk1, glshare off): every frame "1 picture copied out", mean frame 86-92 ms of which 18.5-19.5 ms copying out (glReadPixels into the IOSurface), 0 drawn in place. [E: python tools of the job dir, fr.py over the frame lines.]
+- gs1 (glshare=1 glerrors=1 sweetfb_shot=5): 77 of 77 frame lines "0 copied out, N drawn in place", mean copy-out 51 us, mean frame 61 ms (-30 %), handing on 2.4 ms, waiting 0.45 ms. Swaps/s over the run 7.7-11.7 (the boot is CPU heavy, so not a clean fps comparison). 0 GPU faults, 0 panics, no S8PANIC.
+- GL errors 0x501 only on surfaces whose pitch is not 64-aligned (e.g. 194x237 pitch 776, 60x60 pitch 256, and also 1125x2436 pitch 4500 and 1271x1823 pitch 5088 once each): those fall back to the copy path as designed. [E]
+- Picture check from the sweetfb_shot=5 thumbnails (96x197, decoded with tools/shot-decode.py): Settings Wi-Fi page and the keyboard come out with the right layout, colours and no torn or missing regions at that size. [E for what the thumbnails show; fine detail not judged, only the user's eyes could.]
+- The hook reads glshare from the kernel's boot-args string (arg_get), so it has to stay on the boot line (not covered by the 0308 defaults). Default in the hook source is still 0.
