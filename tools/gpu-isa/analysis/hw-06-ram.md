@@ -168,3 +168,15 @@ Replaces the planned 0195..0198: ranges are fixed in the kernel (osfmk/arm64/s8_
   them at once.
 - 0306: before a fragment job with a pre/post frame shader the kernel cleans and invalidates that descriptor's renderer
   state, blend descriptors and shader page (`PRELOADSYNC` lines; `s8mali_nopresync=1` turns it off). Not yet run on the phone.
+
+## 2026-12-06 03:40-05:00: 0306 on the phone (kernel of dff974e)
+- Preload sweep on (fix1-4, fix12, fix13; `s8ram2=15`, burn or core rotation): no GPU fault in any of the six, no panic; `PRELOADSYNC`
+  shows the job: renderer state 0xb724000, shader 0xa004200. fix3 (`s8mali_corerot=4`): 640 single core jobs, every core at least 32,
+  no failure.
+- Sweep off (`s8mali_nopresync=1`; off8..off12, cool start): fault in 1 of 5 (off11, same job 13 signature, JOBHIST identical).
+  Before 0306 the fault showed in 6 of 9 boots, and in 0 of 3 with every buffer swept (`s8mali_syncall=1`). Fault rate is
+  below 100 % and varies; 0 of 9 boots with a sweep (6 preload sweep, 3 full sweep) against 7 of 14 without is the evidence,
+  not a proof.
+- off5, off6, fix7 died at about 70 s without a log: they started at 70-71 C and the test images reset at 70 C
+  (`s8therm_max=40`). Not related to the fix. `hwrun.sh` now waits in recovery for 48 C (zone0 of /sys/class/thermal) first.
+  Peak with `s8therm_max=40` is 67-68 C, so use 45 (reset 75) for load tests.
