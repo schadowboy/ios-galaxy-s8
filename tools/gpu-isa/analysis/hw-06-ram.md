@@ -151,3 +151,11 @@ Replaces the planned 0195..0198: ranges are fixed in the kernel (osfmk/arm64/s8_
   (framebuffer word 0 = 1, "always") and faults. Job 12 before it (four IDVS jobs) finished; tiler context and heap look normal.
 - The frame shader descriptor starts 64 bytes before a page end, so the dump showed only its first half. 0305 dumps across
   pages, follows its pointers two levels (texture -> surfaces) and shows the AFBC header of the colour buffer. Not yet run.
+
+## 2026-12-06: job 13 fault, whole descriptor (dcd1, kernel of 0305)
+- All structures of the pre frame draw are present and plausible when read after the fault: positions, texture (1125x2436, its
+  surface is the frame's own AFBC header, whose first entries point into the AFBC body), sampler, renderer state and shader,
+  varyings, viewport, thread storage, tiler heap. No zero pointer found in what was dumped (the blend descriptor behind the
+  renderer state was not dumped; the AFBC header only at its start).
+- Fault rate so far: all1, ctl1, full1, full2, hunt2, dcd1 had it; all3burn, gpu1, hunt1 not.
+- Next: three boots with `s8mali_syncall=1` (every buffer cleaned and invalidated around every job) to test stale memory.
