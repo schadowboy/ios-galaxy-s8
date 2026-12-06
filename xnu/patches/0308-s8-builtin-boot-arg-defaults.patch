@@ -1,0 +1,169 @@
+diff --git a/pexpert/gen/bootargs.c b/pexpert/gen/bootargs.c
+--- a/pexpert/gen/bootargs.c
++++ b/pexpert/gen/bootargs.c
+@@ -28,6 +28,45 @@
+ #include <pexpert/pexpert.h>
+ #include <pexpert/device_tree.h>
+ 
++/*
++ * S8 (patch 0308): built-in defaults for the switches of the Galaxy S8 port, so the boot line does not have to carry them (it is
++ * limited to 607 characters). A switch on the real boot line always wins, so s8gpudvfs=0 or s8ram2=0 turn one off again. Only names
++ * starting with s8 or sweetfb_ are looked up here. Loader switches (s8bigboot, s8recov, wifiprobe, btprobe, s8rtc) and the root
++ * disk arguments stay on the boot line: the kernel does not read them.
++ */
++static char s8_defaults[] =
++    "s8mali_drv=1 s8dvfs=1 s8dvfs_ms=100 s8dvfs_big=2314 s8gpudvfs=1 s8gputmu=1 s8ram2=15 s8panicwait=30 s8touch2=2 s8wifi=6 s8bt=2 s8bg_little=1 "
++    "sweetfb_hz=60 sweetfb_async=1 s8_inject=/usr/local/lib/libs8gl.dylib:backboardd";
++/* The unified debug set: all of these are logging only. Switched off by s8debug=0 on the boot line. */
++static char s8_debug_defaults[] = "sweetfb_fpslog=1 s8sched=600 s8loaderlog=1";
++
++static boolean_t PE_parse_boot_argn_internal(char *args, const char *arg_string, void *arg_ptr, int max_len, boolean_t force_string);
++
++static boolean_t
++s8_parse_boot_argn(const char *name, void *arg_ptr, int max_len, boolean_t force_string)
++{
++	boolean_t found = PE_parse_boot_argn_internal(PE_boot_args(), name, arg_ptr, max_len, force_string);
++
++	if (found || name[0] != 's') {
++		return found;
++	}
++	if (name[1] != '8' && !(name[1] == 'w' && name[2] == 'e' && name[3] == 'e' && name[4] == 't' && name[5] == 'f' && name[6] == 'b' && name[7] == '_')) {
++		return found;
++	}
++	found = PE_parse_boot_argn_internal(s8_defaults, name, arg_ptr, max_len, force_string);
++	if (!found) {
++		uint32_t dbg = 1;
++
++		if (!PE_parse_boot_argn_internal(PE_boot_args(), "s8debug", &dbg, sizeof(dbg), FALSE)) {
++			dbg = 1;
++		}
++		if (dbg != 0) {
++			found = PE_parse_boot_argn_internal(s8_debug_defaults, name, arg_ptr, max_len, force_string);
++		}
++	}
++	return found;
++}
++
+ #if defined(CONFIG_XNUPOST)
+ #include <tests/xnupost.h>
+ #endif
+@@ -193,7 +232,7 @@
+ 	void            *arg_ptr,
+ 	int                     max_len)
+ {
+-	return PE_parse_boot_argn_internal(PE_boot_args(), arg_string, arg_ptr, max_len, FALSE);
++	return s8_parse_boot_argn(arg_string, arg_ptr, max_len, FALSE);
+ }
+ 
+ boolean_t
+@@ -202,7 +241,7 @@
+ 	char            *arg_ptr,
+ 	int                     strlen)
+ {
+-	return PE_parse_boot_argn_internal(PE_boot_args(), arg_string, arg_ptr, strlen, TRUE);
++	return s8_parse_boot_argn(arg_string, arg_ptr, strlen, TRUE);
+ }
+ 
+ #if defined(CONFIG_XNUPOST)
+diff --git a/osfmk/conf/files b/osfmk/conf/files
+index 38562b2..883b2df 100644
+--- a/osfmk/conf/files
++++ b/osfmk/conf/files
+@@ -203,6 +203,7 @@ osfmk/kern/s8_mct.c		standard
+ osfmk/arm64/s8_ram2.c		standard
+ osfmk/kern/s8_pcopy.c		standard
+ osfmk/kern/s8_burn.c		standard
++osfmk/kern/s8_loaderlog.c	standard
+ osfmk/kern/hibernate.c		optional hibernation
+ osfmk/kern/remote_time.c        standard
+ osfmk/kern/memset_s.c		standard
+diff --git a/osfmk/kern/s8_loaderlog.c b/osfmk/kern/s8_loaderlog.c
+new file mode 100755
+index 0000000..5631fe6
+--- /dev/null
++++ b/osfmk/kern/s8_loaderlog.c
+@@ -0,0 +1,84 @@
++/*
++ * s8_loaderlog.c - the loader's console text in the kernel log (patch 0308)
++ *
++ * The loader (shim/dreamlte/loader.c) writes everything it prints to a ramoops console zone at physical 0x92080000 (size 0x80000,
++ * 12 byte header: signature, start, size, then the text). Until now that text was visible only on the screen. A few seconds after
++ * boot this thread maps the zone read-only and prints the text into the kernel log, line by line, each line starting with "LOADER: ",
++ * so one log pull holds the loader's hardware probes (idle probe, Wi-Fi/Bluetooth stages, PMIC rails, ...) next to the kernel's.
++ * Boot-arg s8loaderlog=0 turns it off; it is part of the s8debug set. At most 600 lines of 200 characters are printed.
++ */
++#include <kern/misc_protos.h>
++#include <kern/startup.h>
++#include <kern/thread.h>
++#include <arm64/proc_reg.h>
++#include <pexpert/pexpert.h>
++#include <pexpert/arm64/board_config.h>
++
++extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
++extern void IOSleep(unsigned milliseconds);
++
++#define S8LL_PA         0x92080000UL
++#define S8LL_SIZE       0x80000UL
++#define S8LL_MAX_LINES  600
++#define S8LL_LINE       200
++
++static void
++s8ll_thread(void *arg __unused, wait_result_t wr __unused)
++{
++	IOSleep(8000);
++	volatile const uint8_t *z = (volatile const uint8_t *)ml_io_map(S8LL_PA, S8LL_SIZE);
++
++	if (z == NULL) {
++		printf("LOADER: cannot map the loader log zone\n");
++		thread_terminate_self();
++	}
++	uint32_t sig = z[0] | (z[1] << 8) | (z[2] << 16) | ((uint32_t)z[3] << 24);
++	uint32_t start = z[4] | (z[5] << 8) | (z[6] << 16) | ((uint32_t)z[7] << 24);
++	uint32_t size = z[8] | (z[9] << 8) | (z[10] << 16) | ((uint32_t)z[11] << 24);
++
++	printf("LOADER: zone signature 0x%x start %u size %u\n", sig, start, size);
++	if (size == 0 || size > S8LL_SIZE - 12 || start >= S8LL_SIZE - 12) {
++		printf("LOADER: no usable text in the zone\n");
++		thread_terminate_self();
++	}
++	/* a ring: when it has wrapped the oldest text starts at 'start'; the loader's own text is far below the ring size, so read from 0 */
++	char line[S8LL_LINE + 1];
++	unsigned n = 0, lines = 0;
++
++	for (uint32_t i = 0; i < size && lines < S8LL_MAX_LINES; i++) {
++		uint8_t c = z[12 + i];
++
++		if (c == '\n' || n == S8LL_LINE) {
++			line[n] = 0;
++			if (n) {
++				printf("LOADER: %s\n", line);
++				lines++;
++			}
++			n = 0;
++			if (c == '\n') {
++				continue;
++			}
++		}
++		if (c >= 0x20 && c < 0x7f) {
++			line[n++] = (char)c;
++		}
++	}
++	printf("LOADER: end, %u lines\n", lines);
++	thread_terminate_self();
++}
++
++static void
++s8_loaderlog_init(void)
++{
++	uint32_t v = 0;
++	thread_t th;
++
++	/* on only through the boot line or the s8debug set (built-in defaults, patch 0308) */
++	if (!PE_parse_boot_argn("s8loaderlog", &v, sizeof(v)) || v == 0) {
++		return;
++	}
++	if (kernel_thread_start(s8ll_thread, NULL, &th) == KERN_SUCCESS) {
++		thread_deallocate(th);
++	}
++}
++STARTUP(EARLY_BOOT, STARTUP_RANK_LAST, s8_loaderlog_init);
