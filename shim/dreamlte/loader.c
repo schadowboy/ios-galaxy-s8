@@ -13,6 +13,7 @@
  * /sys/fs/pstore/console-ramoops-0 (tools/dreamlte-log-pull.ps1).
  */
 #include <stdint.h>
+void idle_probe(void (*kv)(const char *, uint64_t), void (*out)(const char *), void (*flush)(void), unsigned mode, uint64_t mpidr);
 #include "../fdt.h"
 #include "../font.h"
 #include "ufs_probe.h"
@@ -548,6 +549,23 @@ uint64_t dl_main(uintptr_t dtb, uint64_t el, uint64_t sctlr)
 	pmic_rails(kv, out, "after probe");
 	if (mexp)
 		mngs_exp_restore(kv, out, gpu0_flush);
+	{	/* hw #4: idleprobe=1|2 (s8x_04_idleprobe.c), default off */
+		unsigned ip = 0;
+		for (int i = 0; i + 11 < BOOT_LINE_LENGTH && p->cmdline[i]; i++) {
+			const char *k = "idleprobe=";
+			int m = 0;
+			while (k[m] && p->cmdline[i + m] == k[m])
+				m++;
+			if (k[m] || (i && p->cmdline[i - 1] != ' '))
+				continue;
+			ip = p->cmdline[i + 10] == '1' ? 1 : p->cmdline[i + 10] == '2' ? 2 : p->cmdline[i + 10] == '3' ? 3 : 0;
+			break;
+		}
+		if (ip) {
+			idle_probe(kv, out, gpu0_flush, ip, 0x101);
+			gpu0_flush();
+		}
+	}
 	if (a53_mhz && !arc)
 		(void)a53_set_freq(kv, out, a53_mhz);	/* A53FREQ: lines; never leaves a half state */
 	else if (a53_mhz)

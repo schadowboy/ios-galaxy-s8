@@ -33,13 +33,18 @@ __asm__(
 "	.balign 8\n"
 "	.globl idle_entry\n"
 "idle_entry:\n"
-"	adr	x19, idle_blk\n"
-"	adr	x20, idle_mode\n"
+/* adrp+add, not adr: the loader is larger than the 1 MiB reach of adr (build error on 2026-12-06) */
+"	adrp	x19, idle_blk\n"
+"	add	x19, x19, :lo12:idle_blk\n"
+"	adrp	x20, idle_mode\n"
+"	add	x20, x20, :lo12:idle_mode\n"
 "	ldr	x20, [x20]\n"
 "	mov	x9, #1\n"
 "	str	x9, [x19]\n"
 "	dc	civac, x19\n"
 "	dsb	sy\n"
+"	cmp	x20, #3\n"			/* mode 3: skip the standby step, go straight to the core power-down */
+"	b.eq	idle_pd\n"
 	/* 1. standby (power_state 0): no context loss, returns in place on wake or error */
 "	movz	x0, #0x0001\n"
 "	movk	x0, #0xc400, lsl #16\n"
@@ -55,6 +60,7 @@ __asm__(
 "	cmp	x20, #2\n"
 "	b.ne	idle_park\n"
 	/* 2. core power-down (power_state 0x10000, as Linux exynos8895 C2) */
+"idle_pd:\n"
 "	movz	x0, #0x0001\n"
 "	movk	x0, #0xc400, lsl #16\n"
 "	movz	x1, #0x1, lsl #16\n"
@@ -72,7 +78,8 @@ __asm__(
 	/* warm-boot entry after a real power-down: x0 = context id */
 "	.balign 8\n"
 "idle_resume:\n"
-"	adr	x19, idle_blk\n"
+"	adrp	x19, idle_blk\n"
+"	add	x19, x19, :lo12:idle_blk\n"
 "	str	x0, [x19, #32]\n"
 "	mov	x9, #0x52\n"
 "	str	x9, [x19, #24]\n"
@@ -127,7 +134,7 @@ void idle_probe(void (*kv)(const char *, uint64_t), void (*out)(const char *), v
 	uint64_t self;
 	__asm__ volatile("mrs %0, mpidr_el1" : "=r"(self));
 	self &= 0xffffUL;
-	if (mode < 1 || mode > 2) {
+	if (mode < 1 || mode > 3) {
 		out("IDLE: bad mode, skipped\n");
 		return;
 	}
@@ -158,8 +165,23 @@ void idle_probe(void (*kv)(const char *, uint64_t), void (*out)(const char *), v
 		flush();
 		return;
 	}
-	out("IDLE: stage1 entered, standby SMC issued\n");
+	out(mode == 3 ? "IDLE: stage1 entered, power-down SMC issued (mode 3)\n" : "IDLE: stage1 entered, standby SMC issued\n");
 	flush();
+	if (mode == 3) {
+		/* no wake source: the core either comes back with an error rc, restarts at idle_resume, or stays down */
+		if (ip_wait(0, 3, 500))
+			kv("IDLE: powerdown rc (returned in place)", idle_blk[2]);
+		else
+			out("IDLE: powerdown SMC did not return in place (core is down or parked)\n");
+		ip_wait(3, 0, 500);
+		ip_inv();
+		kv("IDLE: resume marker", idle_blk[3]);
+		kv("IDLE: resume ctx (x0)", idle_blk[4]);
+		kv("IDLE: AFF_INFO after", (uint64_t)ip_smc(PSCI_AFF_INFO, mpidr, 0, 0));
+		out("IDLE: done\n");
+		flush();
+		return;
+	}
 	/* standby only returns on a wake event; no IRQ is routed to it here, so a timeout is a valid result */
 	if (ip_wait(0, 2, 500)) {
 		kv("IDLE: standby rc", idle_blk[1]);

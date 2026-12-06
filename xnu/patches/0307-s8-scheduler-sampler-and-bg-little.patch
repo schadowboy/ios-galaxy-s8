@@ -1,0 +1,163 @@
+diff --git a/osfmk/conf/files b/osfmk/conf/files
+index 38562b2..456c2fd 100644
+--- a/osfmk/conf/files
++++ b/osfmk/conf/files
+@@ -203,6 +203,7 @@ osfmk/kern/s8_mct.c		standard
+ osfmk/arm64/s8_ram2.c		standard
+ osfmk/kern/s8_pcopy.c		standard
+ osfmk/kern/s8_burn.c		standard
++osfmk/kern/s8_schedstat.c	standard
+ osfmk/kern/hibernate.c		optional hibernation
+ osfmk/kern/remote_time.c        standard
+ osfmk/kern/memset_s.c		standard
+diff --git a/osfmk/kern/s8_schedstat.c b/osfmk/kern/s8_schedstat.c
+new file mode 100755
+index 0000000..8c55b35
+--- /dev/null
++++ b/osfmk/kern/s8_schedstat.c
+@@ -0,0 +1,118 @@
++/*
++ * s8_schedstat.c - where does iOS put its threads? (patch 0307)
++ *
++ * The kernel has one processor set and no scheduler that knows big from little cores: logical CPUs 0-3 are the Mongoose cores, 4-7 the
++ * Cortex-A53 cores, and the stock scheduler fills the lowest CPU numbers first. This only watches. Boot-arg s8sched=<seconds> (at most 600,
++ * default off) samples every processor 20 times a second and prints every 10 s, per cluster, how often a CPU was idle and which QoS class
++ * ran on it:
++ *   S8SCHED: <n> s: big idle 61% | UI 5% IN 3% DF 4% UT 6% BG 7% MT 1% -- | little idle 40% | UI ...
++ * (QoS: UI user interactive, IN user initiated, DF default/legacy, UT utility, BG background, MT maintenance, -- unspecified, K kernel
++ * threads without QoS.) Reading another CPU's active thread without a lock is racy; thread structures are never unmapped, so the numbers
++ * are only slightly noisy, never harmful.
++ */
++#include <kern/misc_protos.h>
++#include <kern/startup.h>
++#include <kern/thread.h>
++#include <kern/processor.h>
++#include <kern/sched_prim.h>
++#include <mach/thread_policy.h>
++#include <pexpert/pexpert.h>
++
++extern void IOSleep(unsigned milliseconds);
++
++#define S8S_CLUSTERS 2
++#define S8S_QOS 8      /* 0 unspecified, 1 maintenance, 2 background, 3 utility, 4 default/legacy, 5 initiated, 6 interactive, 7 kernel/no thread policy */
++
++int s8_bg_little;       /* boot-arg s8bg_little=1: see choose_processor in sched_prim.c */
++static uint32_t s8s_seconds;
++static uint32_t s8s_idle[S8S_CLUSTERS], s8s_total[S8S_CLUSTERS], s8s_qos[S8S_CLUSTERS][S8S_QOS];
++static uint32_t s8s_cpu_busy[16], s8s_samples;
++
++static void
++s8s_sample(void)
++{
++	for (int cpu = 0; cpu < 8; cpu++) {
++		processor_t p = processor_array[cpu];
++		const int cl = cpu < 4 ? 0 : 1;
++
++		if (p == PROCESSOR_NULL) {
++			continue;
++		}
++		s8s_total[cl]++;
++		thread_t t = p->active_thread;
++
++		if (t == THREAD_NULL || t == p->idle_thread || p->state == PROCESSOR_IDLE) {
++			s8s_idle[cl]++;
++			continue;
++		}
++		s8s_cpu_busy[cpu]++;
++		unsigned q = (unsigned)t->effective_policy.thep_qos;
++
++		s8s_qos[cl][q < 7 ? q : 7]++;
++	}
++	s8s_samples++;
++}
++
++static void
++s8s_print(uint32_t at)
++{
++	static const char *const names[S8S_QOS] = { "--", "MT", "BG", "UT", "DF", "IN", "UI", "K" };
++	char line[200];
++
++	for (int cl = 0; cl < S8S_CLUSTERS; cl++) {
++		const uint32_t total = s8s_total[cl] ? s8s_total[cl] : 1;
++		int n = snprintf(line, sizeof(line), "S8SCHED: %u s: %s idle %u%%", at, cl ? "little" : "big", 100 * s8s_idle[cl] / total);
++
++		for (int q = 6; q >= 0; q--) {
++			if (s8s_qos[cl][q] * 1000 / total >= 5 && n < (int)sizeof(line) - 12) {
++				n += snprintf(line + n, sizeof(line) - (size_t)n, " %s %u%%", names[q], 100 * s8s_qos[cl][q] / total);
++			}
++		}
++		if (s8s_qos[cl][7] * 1000 / total >= 5 && n < (int)sizeof(line) - 12) {
++			n += snprintf(line + n, sizeof(line) - (size_t)n, " K %u%%", 100 * s8s_qos[cl][7] / total);
++		}
++		printf("%s\n", line);
++	}
++	printf("S8SCHED: %u s: busy per CPU %u %u %u %u | %u %u %u %u (percent of %u samples)\n", at,
++	    100 * s8s_cpu_busy[0] / (s8s_samples ? s8s_samples : 1), 100 * s8s_cpu_busy[1] / (s8s_samples ? s8s_samples : 1),
++	    100 * s8s_cpu_busy[2] / (s8s_samples ? s8s_samples : 1), 100 * s8s_cpu_busy[3] / (s8s_samples ? s8s_samples : 1),
++	    100 * s8s_cpu_busy[4] / (s8s_samples ? s8s_samples : 1), 100 * s8s_cpu_busy[5] / (s8s_samples ? s8s_samples : 1),
++	    100 * s8s_cpu_busy[6] / (s8s_samples ? s8s_samples : 1), 100 * s8s_cpu_busy[7] / (s8s_samples ? s8s_samples : 1), s8s_samples);
++	bzero(s8s_idle, sizeof(s8s_idle));
++	bzero(s8s_total, sizeof(s8s_total));
++	bzero(s8s_qos, sizeof(s8s_qos));
++	bzero(s8s_cpu_busy, sizeof(s8s_cpu_busy));
++	s8s_samples = 0;
++}
++
++static void
++s8s_thread(void *arg __unused, wait_result_t wr __unused)
++{
++	for (uint32_t t = 0; t < s8s_seconds;) {
++		for (int i = 0; i < 200; i++) {
++			IOSleep(50);
++			s8s_sample();
++		}
++		t += 10;
++		s8s_print(t);
++	}
++	thread_terminate_self();
++}
++
++static void
++s8_schedstat_init(void)
++{
++	uint32_t v = 0;
++	thread_t th;
++
++	s8_bg_little = PE_parse_boot_argn("s8bg_little", &v, sizeof(v)) && v != 0;
++	v = 0;
++	if (!PE_parse_boot_argn("s8sched", &v, sizeof(v)) || v == 0) {
++		return;
++	}
++	s8s_seconds = v > 600 ? 600 : v;
++	if (kernel_thread_start(s8s_thread, NULL, &th) == KERN_SUCCESS) {
++		thread_deallocate(th);
++	}
++}
++STARTUP(EARLY_BOOT, STARTUP_RANK_LAST, s8_schedstat_init);
+diff --git a/osfmk/kern/sched_prim.c b/osfmk/kern/sched_prim.c
+--- a/osfmk/kern/sched_prim.c
++++ b/osfmk/kern/sched_prim.c
+@@ -5246,7 +5246,22 @@
+ 		/* there shouldn't be a pending AST if the processor is idle */
+ 		assert((idle_primary_map & pset->pending_AST_URGENT_cpu_mask) == 0);
+ 
+-		int cpuid = lsb_first(idle_primary_map);
++		int cpuid;
++		{
++			/*
++			 * S8 (patch 0307): boot-arg s8bg_little=1 sends maintenance, background and utility QoS threads to an idle Cortex-A53
++			 * (logical CPUs 4-7) first, keeping the Mongoose cores (0-3, which the lowest-number-first rule fills first) for
++			 * the rest. A soft preference: when no A53 is idle the usual choice stands.
++			 */
++			extern int s8_bg_little;
++			unsigned qos = (unsigned)thread->effective_policy.thep_qos;
++
++			if (s8_bg_little && qos >= THREAD_QOS_MAINTENANCE && qos <= THREAD_QOS_UTILITY && (idle_primary_map & 0xf0ULL) != 0) {
++				cpuid = lsb_first(idle_primary_map & 0xf0ULL);
++			} else {
++				cpuid = lsb_first(idle_primary_map);
++			}
++		}
+ 		if (cpuid >= 0) {
+ 			processor = processor_array[cpuid];
+ 			return processor;
