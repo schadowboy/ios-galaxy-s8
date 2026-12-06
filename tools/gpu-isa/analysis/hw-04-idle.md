@@ -108,3 +108,10 @@ XNU patch plan (0185-0189, all default off behind `s8mct=1`):
 1. Apply the hook plus the Makefile entry and build the loader.
 2. Boot once with `idleprobe=1`, then with `idleprobe=2`, and read the `IDLE:` lines.
 3. Then write 0185 from the design above, using mk-base.sh / chk-patch3.sh.
+
+## 2026-12-06 evening: loader probe run on the phone (boot idle1c, kernel with 0308), result and change of plan
+
+- The loader probe (idleprobe=1, target MPIDR 0x101, boot MPIDR 0x100) printed: `AFF_INFO before = 0xffffffff`, `CPU_ON rc = 0x0`, `secondary never entered stub`. [E: measured; the lines reached the kernel log through patch 0308's LOADER: dump of the loader's ramoops console zone.]
+- Same as smp_probe.c v3-v6 found earlier: PSCI CPU_ON returns 0 on this firmware and never starts a core, and AFFINITY_INFO is NOT_SUPPORTED (-1). So the loader probe cannot reach a core; the idle result is neither positive nor negative. [E] for the three lines, [G] for the reading.
+- New plan: patch 0309 issues PSCI_VERSION, PSCI_FEATURES(CPU_SUSPEND / CPU_OFF) and CPU_SUSPEND(power_state 0, standby) from the kernel on a core that is already running (boot-arg s8idleprobe=<cpu>, thread bound to that cpu, interrupts masked, wake = the next tick). Core power-down (0x10000) and its resume stub only after standby is seen to work.
+- Also found: the Mac build silently skips a patch that does not apply ("Skipping patch ... already upstream, previously applied, or malformed"). 0308 was skipped once because its osfmk/conf/files context lacked the 0307 line. After each push, grep the build log for "Skipping patch" with the new patch numbers (waitbuild309.sh does this).

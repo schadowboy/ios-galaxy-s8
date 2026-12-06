@@ -1,0 +1,103 @@
+diff --git a/osfmk/conf/files b/osfmk/conf/files
+index 55abdde..87ab977 100644
+--- a/osfmk/conf/files
++++ b/osfmk/conf/files
+@@ -205,6 +205,7 @@ osfmk/kern/s8_pcopy.c		standard
+ osfmk/kern/s8_burn.c		standard
+ osfmk/kern/s8_schedstat.c	standard
+ osfmk/kern/s8_loaderlog.c	standard
++osfmk/kern/s8_idleprobe.c	standard
+ osfmk/kern/hibernate.c		optional hibernation
+ osfmk/kern/remote_time.c        standard
+ osfmk/kern/memset_s.c		standard
+diff --git a/osfmk/kern/s8_idleprobe.c b/osfmk/kern/s8_idleprobe.c
+new file mode 100755
+index 0000000..97d5044
+--- /dev/null
++++ b/osfmk/kern/s8_idleprobe.c
+@@ -0,0 +1,85 @@
++/*
++ * s8_idleprobe.c - does PSCI CPU_SUSPEND work from the kernel? (patch 0309)
++ *
++ * The loader probe (shim/dreamlte/s8x_04_idleprobe.c) cannot answer this: PSCI CPU_ON returns 0 on this firmware but never starts a
++ * core (shim/dreamlte/smp_probe.c, v3-v6), so no target core ever ran its stub. Here the call is made on a core the kernel already
++ * runs. Boot-arg s8idleprobe=<cpu 1..7> (default off) starts a thread 20 s after boot that binds itself to that CPU, masks interrupts
++ * and issues, five times, SMC PSCI_VERSION / PSCI_FEATURES(CPU_SUSPEND) once and then CPU_SUSPEND with power_state 0 (standby, no
++ * context loss, returns in place). The wake event is whatever interrupt comes next (the scheduler tick, a timer). Printed per call:
++ * return code and time spent inside the call. A standby that returns after a tick with rc 0 shows EL3 accepts the call and
++ * the core sat in the lowest state without losing context; rc -1 (NOT_SUPPORTED) or an immediate return shows it does not.
++ * Core power-down (power_state 0x10000, needs the resume stub) is NOT tried here.
++ */
++#include <kern/misc_protos.h>
++#include <kern/startup.h>
++#include <kern/thread.h>
++#include <kern/processor.h>
++#include <kern/sched_prim.h>
++#include <kern/clock.h>
++#include <pexpert/pexpert.h>
++
++extern void IOSleep(unsigned milliseconds);
++
++static uint32_t s8ip_cpu;
++
++static int64_t
++s8ip_smc(uint64_t fn, uint64_t a1, uint64_t a2, uint64_t a3)
++{
++	register uint64_t x0 __asm__("x0") = fn;
++	register uint64_t x1 __asm__("x1") = a1;
++	register uint64_t x2 __asm__("x2") = a2;
++	register uint64_t x3 __asm__("x3") = a3;
++
++	__asm__ volatile ("smc #0" : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3) : : "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12",
++	    "x13", "x14", "x15", "x16", "x17", "memory");
++	return (int64_t)x0;
++}
++
++static void
++s8ip_thread(void *arg __unused, wait_result_t wr __unused)
++{
++	IOSleep(20000);
++	processor_t p = processor_array[s8ip_cpu];
++
++	if (p == PROCESSOR_NULL) {
++		printf("S8IDLE: cpu %u does not exist\n", s8ip_cpu);
++		thread_terminate_self();
++	}
++	thread_bind(p);
++	thread_block(THREAD_CONTINUE_NULL);
++	printf("S8IDLE: bound to cpu %u (running on %d)\n", s8ip_cpu, cpu_number());
++	printf("S8IDLE: PSCI_VERSION 0x%llx, FEATURES(CPU_SUSPEND) 0x%llx, FEATURES(CPU_OFF) 0x%llx\n",
++	    (unsigned long long)s8ip_smc(0x84000000UL, 0, 0, 0), (unsigned long long)s8ip_smc(0x8400000AUL, 0xC4000001UL, 0, 0),
++	    (unsigned long long)s8ip_smc(0x8400000AUL, 0x84000002UL, 0, 0));
++	for (int i = 0; i < 5; i++) {
++		boolean_t was = ml_set_interrupts_enabled(FALSE);
++		uint64_t t0 = mach_absolute_time();
++		int64_t rc = s8ip_smc(0xC4000001UL, 0, 0, 0);
++		uint64_t t1 = mach_absolute_time();
++
++		(void)ml_set_interrupts_enabled(was);
++		uint64_t ns;
++		absolutetime_to_nanoseconds(t1 - t0, &ns);
++		printf("S8IDLE: standby %d: rc %lld, %llu us inside the call (cpu %d)\n", i, (long long)rc, (unsigned long long)(ns / 1000), cpu_number());
++		IOSleep(200);
++	}
++	printf("S8IDLE: done\n");
++	thread_bind(PROCESSOR_NULL);
++	thread_terminate_self();
++}
++
++static void
++s8_idleprobe_init(void)
++{
++	uint32_t v = 0;
++	thread_t th;
++
++	if (!PE_parse_boot_argn("s8idleprobe", &v, sizeof(v)) || v == 0 || v > 7) {
++		return;
++	}
++	s8ip_cpu = v;
++	if (kernel_thread_start(s8ip_thread, NULL, &th) == KERN_SUCCESS) {
++		thread_deallocate(th);
++	}
++}
++STARTUP(EARLY_BOOT, STARTUP_RANK_LAST, s8_idleprobe_init);
