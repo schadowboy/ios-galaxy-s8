@@ -176,14 +176,23 @@ diff --git a/osfmk/arm/cpu_common.c b/osfmk/arm/cpu_common.c
 diff --git a/iokit/Kernel/arm/SweetCPU.cpp b/iokit/Kernel/arm/SweetCPU.cpp
 --- a/iokit/Kernel/arm/SweetCPU.cpp
 +++ b/iokit/Kernel/arm/SweetCPU.cpp
-@@ -387,10 +387,18 @@
- #endif
+@@ -322,10 +322,14 @@
+ 	IOCPU::free();
  }
  
 +extern "C" void s8_hotplug_quiesce(void);       /* osfmk/kern/s8_hotplug.c (patch 0310) */
 +extern "C" int s8_hotplug_allowed;
 +
- kern_return_t
+ void
+ SweetCPU::initCPU(bool boot)
+ {
+-	if (!boot) {
++	/* S8 (patch 0310): a core restarted after processor_exit() under s8hotplug comes up as "not boot" and takes the boot path */
++	if (!boot && !s8_hotplug_allowed) {
+ 		panic(CPU_PORT_NAME " CPU: cpu=%u resume is not implemented", getCPUNumber());
+ 	}
+ 	assert(cpu_number() == (int)getCPUNumber());
+@@ -391,6 +395,11 @@
  SweetCPU::startCPU(vm_offset_t start_paddr, vm_offset_t arg_paddr)
  {
  	const ml_topology_cpu_t *cpu = &ml_get_topology_info()->cpus[getCPUNumber()];
@@ -195,7 +204,7 @@ diff --git a/iokit/Kernel/arm/SweetCPU.cpp b/iokit/Kernel/arm/SweetCPU.cpp
  	/* cpu_start() passes NULL,NULL: x20/x21 are set by LowResetVectorBase. */
  	if (start_paddr != 0 || arg_paddr != 0 || cpu->phys_id == A5_BOOT_MPIDR ||
  	    __atomic_load_n(&initialized, __ATOMIC_ACQUIRE) != 0) {
-@@ -492,6 +500,14 @@
+@@ -492,6 +501,14 @@
  void
  SweetCPU::quiesceCPU(void)
  {
