@@ -1,0 +1,121 @@
+diff --git a/osfmk/conf/files b/osfmk/conf/files
+index 87ab977..1654084 100644
+--- a/osfmk/conf/files
++++ b/osfmk/conf/files
+@@ -206,6 +206,7 @@ osfmk/kern/s8_burn.c		standard
+ osfmk/kern/s8_schedstat.c	standard
+ osfmk/kern/s8_loaderlog.c	standard
+ osfmk/kern/s8_idleprobe.c	standard
++osfmk/kern/s8_hotplug.c	standard
+ osfmk/kern/hibernate.c		optional hibernation
+ osfmk/kern/remote_time.c        standard
+ osfmk/kern/memset_s.c		standard
+diff --git a/osfmk/kern/s8_hotplug.c b/osfmk/kern/s8_hotplug.c
+new file mode 100755
+index 0000000..45b61d6
+--- /dev/null
++++ b/osfmk/kern/s8_hotplug.c
+@@ -0,0 +1,103 @@
++/*
++ * s8_hotplug.c - take a core offline through XNU and bring it back (patch 0310)
++ *
++ * Deep idle through PSCI CPU_SUSPEND is a dead end on this phone (hw-04-idle.md, ip2-ip4): the core never wakes. The other route is
++ * what the stock kernel does for a long idle: power the core off (PSCI CPU_OFF and the PMU CONFIGURATION register of the core)
++ * and start it again later with the normal secondary start (SweetCPU::startCPU: CPU_ON plus the PMU power-up). This is the test of
++ * that cycle: boot-arg s8hotplug=<cpu 1..7> (default off) starts a thread 40 s after boot that, three times, does
++ * processor_exit_reason() on that CPU, waits, reads its PMU status, then processor_start_reason(), and logs each step with the time it
++ * took. Everything is logged as "S8HOT:". The thread runs on cpu 0 (bound). If the core does not come back it stays off until the
++ * next reboot; the rest of the system carries on.
++ */
++#include <kern/misc_protos.h>
++#include <kern/startup.h>
++#include <kern/thread.h>
++#include <kern/processor.h>
++#include <kern/sched_prim.h>
++#include <kern/clock.h>
++#include <pexpert/pexpert.h>
++
++extern void IOSleep(unsigned milliseconds);
++extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
++
++static uint32_t s8h_cpu;
++static volatile uint8_t *s8h_pmu;
++
++static uint64_t
++s8h_us(uint64_t t0)
++{
++	uint64_t ns;
++
++	absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
++	return ns / 1000;
++}
++
++static void
++s8h_pmu_print(const char *when)
++{
++	const unsigned c = s8h_cpu >= 4 ? 1 : 0, n = s8h_cpu & 3;
++	const unsigned off = 0x2000 + (c * 4 + n) * 0x80;
++
++	if (s8h_pmu != NULL) {
++		printf("S8HOT: %s: PMU cpu%u CONFIGURATION 0x%x STATUS 0x%x\n", when, s8h_cpu, *(volatile uint32_t *)(s8h_pmu + off),
++		    *(volatile uint32_t *)(s8h_pmu + off + 4));
++	}
++}
++
++static void
++s8h_thread(void *arg __unused, wait_result_t wr __unused)
++{
++	IOSleep(40000);
++	processor_t p = processor_array[s8h_cpu];
++
++	if (p == PROCESSOR_NULL) {
++		printf("S8HOT: cpu %u does not exist\n", s8h_cpu);
++		thread_terminate_self();
++	}
++	s8h_pmu = (volatile uint8_t *)ml_io_map(0x16480000UL, 0x10000);
++	thread_bind(processor_array[0]);
++	thread_block(THREAD_CONTINUE_NULL);
++	printf("S8HOT: running on cpu %d, target cpu %u state %d\n", cpu_number(), s8h_cpu, (int)p->state);
++	for (int round = 0; round < 3; round++) {
++		s8h_pmu_print("before exit");
++		uint64_t t0 = mach_absolute_time();
++		kern_return_t kr = processor_exit_reason(p, REASON_SYSTEM, 0);
++
++		printf("S8HOT: round %d: processor_exit rc %d after %llu us, state %d\n", round, kr, (unsigned long long)s8h_us(t0), (int)p->state);
++		IOSleep(500);
++		s8h_pmu_print("500 ms after exit");
++		if (kr != KERN_SUCCESS) {
++			break;
++		}
++		IOSleep(2500);
++		s8h_pmu_print("3 s after exit");
++		t0 = mach_absolute_time();
++		kr = processor_start_reason(p, REASON_SYSTEM, 0);
++		printf("S8HOT: round %d: processor_start rc %d after %llu us, state %d\n", round, kr, (unsigned long long)s8h_us(t0), (int)p->state);
++		IOSleep(500);
++		s8h_pmu_print("500 ms after start");
++		printf("S8HOT: round %d: state %d\n", round, (int)p->state);
++		if (kr != KERN_SUCCESS) {
++			break;
++		}
++	}
++	printf("S8HOT: done\n");
++	thread_bind(PROCESSOR_NULL);
++	thread_terminate_self();
++}
++
++static void
++s8_hotplug_init(void)
++{
++	uint32_t v = 0;
++	thread_t th;
++
++	if (!PE_parse_boot_argn("s8hotplug", &v, sizeof(v)) || v == 0 || v > 7) {
++		return;
++	}
++	s8h_cpu = v;
++	if (kernel_thread_start(s8h_thread, NULL, &th) == KERN_SUCCESS) {
++		thread_deallocate(th);
++	}
++}
++STARTUP(EARLY_BOOT, STARTUP_RANK_LAST, s8_hotplug_init);
