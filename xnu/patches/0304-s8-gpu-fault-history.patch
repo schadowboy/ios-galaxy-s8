@@ -1,0 +1,164 @@
+diff --git a/osfmk/kern/s8_mali_drv.c b/osfmk/kern/s8_mali_drv.c
+index 693ff8e..0a3f438 100755
+--- a/osfmk/kern/s8_mali_drv.c
++++ b/osfmk/kern/s8_mali_drv.c
+@@ -1136,6 +1136,125 @@ dump_gpu(const char *what, uint64_t gpu, uint32_t lines)
+ 	}
+ }
+ 
++/*
++ * 0304: the last jobs before a fault. For a chain: the job types along it (a hex digit each, first job lowest: 4 compute, 5 vertex,
++ * 7 tiler, 9 fragment). For a fragment job: the framebuffer's first word (pre/post frame shader modes), its tiler context and that
++ * context's polygon list pointer, before the job and after it.
++ */
++#define S8H_N 16
++static struct s8h_job {
++	uint64_t seq, chain, types, fb0, tiler, poly_before, poly_after;
++	uint32_t slot, us, ok;
++} s8h[S8H_N];
++
++static uint64_t
++s8h_word(uint64_t gpu)
++{
++	const uint64_t *p = gpu_peek(gpu & ~7ULL);
++
++	if (p == NULL) {
++		return ~0ULL;
++	}
++	FlushPoC_DcacheRegion((vm_offset_t)p, sizeof(*p));
++	return *p;
++}
++
++static void
++s8h_begin(uint64_t seq, uint32_t slot, uint64_t chain)
++{
++	struct s8h_job *h = &s8h[seq % S8H_N];
++	uint64_t job = chain;
++
++	*h = (struct s8h_job){ .seq = seq, .chain = chain, .slot = slot };
++	for (uint32_t i = 0; i < 16 && job != 0; i++) {
++		const uint64_t w = s8h_word((job & ~63ULL) + 16);
++
++		if (w == ~0ULL) {
++			break;
++		}
++		h->types |= ((w >> 1) & 0xf) << (4 * i);
++		job = s8h_word((job & ~63ULL) + 24);
++		if (job == ~0ULL) {
++			break;
++		}
++	}
++	if (slot == 0) {
++		const uint64_t fbd = s8h_word((chain & ~63ULL) + 40);
++
++		if (fbd != ~0ULL) {
++			h->fb0 = s8h_word(fbd & ~63ULL);
++			h->tiler = s8h_word((fbd & ~63ULL) + 0x38);
++			h->poly_before = h->tiler != 0 && h->tiler != ~0ULL ? s8h_word(h->tiler) : 0;
++		}
++	}
++}
++
++static void
++s8h_end(uint64_t seq, bool finished, uint64_t ticks)
++{
++	struct s8h_job *h = &s8h[seq % S8H_N];
++	uint64_t ns = 0;
++
++	absolutetime_to_nanoseconds(ticks, &ns);
++	h->us = (uint32_t)(ns / 1000);
++	h->ok = finished;
++	if (h->slot == 0 && h->tiler != 0 && h->tiler != ~0ULL) {
++		h->poly_after = s8h_word(h->tiler);
++	}
++}
++
++static void
++s8h_dump(uint64_t seq)
++{
++	for (uint64_t n = seq >= S8H_N ? seq - S8H_N + 1 : 1; n <= seq; n++) {
++		const struct s8h_job *h = &s8h[n % S8H_N];
++
++		if (h->seq != n) {
++			continue;
++		}
++		P("  JOBHIST %llu JS%u %s %u us chain 0x%llx types 0x%llx fb0 0x%llx tiler 0x%llx polygon list 0x%llx -> 0x%llx", n, h->slot,
++		    h->ok ? "ok" : "FAILED", h->us, h->chain, h->types, h->fb0, h->tiler, h->poly_before, h->poly_after);
++	}
++}
++
++/* 0304: a failed fragment job's tiler context, tiler heap descriptor and frame shader descriptors, and what those point at */
++static void
++dump_fragment(uint64_t fbd)
++{
++	const uint64_t *f = gpu_peek(fbd);
++	char what[24];
++
++	dump_gpu("fbd", fbd, 16);
++	if (f == NULL) {
++		return;
++	}
++	const uint64_t dcds = f[3], tiler = f[7];
++
++	if (tiler != 0) {
++		const uint64_t *t = gpu_peek(tiler & ~63ULL);
++
++		dump_gpu("tiler", tiler & ~63ULL, 6);
++		if (t != NULL && t[3] != 0) {
++			dump_gpu("heap", t[3] & ~63ULL, 2);
++		}
++	}
++	if (dcds != 0) {
++		const uint64_t *d = gpu_peek(dcds & ~63ULL);
++
++		dump_gpu("dcd", dcds & ~63ULL, 12);
++		for (uint32_t i = 0, shown = 0; d != NULL && i < 16 && shown < 8; i++) {
++			if (((dcds & ~63ULL) & (MALI_PG - 1)) + (i + 1) * 8 > MALI_PG) {
++				break;
++			}
++			if (gpu_peek(d[i] & ~63ULL) != NULL) {
++				snprintf(what, sizeof(what), "dcd[0x%x]", i * 8);
++				dump_gpu(what, d[i] & ~63ULL, 2);
++				shown++;
++			}
++		}
++	}
++}
++
+ /*
+  * One job chain from GPU address `chain` (fragment -> JS0 with FS requirement, else JS1), run to its end before this
+  * returns. 0 = done; else the slot's JS_STATUS or 0xff for no answer within a second. On failure the GPU is soft-reset,
+@@ -1233,6 +1352,7 @@ s8mali_gpu_submit(uint64_t chain, bool fragment, uint64_t *seq)
+ 		return 0xfe;
+ 	}
+ 	gpu_note_job();
++	s8h_begin(*seq, slot, chain);
+ 	wr(JOB_INT_MASK, 0);
+ 	wr(JOB_INT_CLEAR, done | fail);
+ 	wr(MMU_INT_CLEAR, 0xffffffffu);
+@@ -1261,6 +1381,7 @@ s8mali_gpu_submit(uint64_t chain, bool fragment, uint64_t *seq)
+ 	c1 = rd(0x090);
+ 	finished = (raw & done) && !(raw & fail);
+ 	g_jobs++;
++	s8h_end(*seq, finished, t1 - t0);
+ 	s8mali_job_cores_done(core, finished, slot);
+ 	if (finished) {
+ 		uint64_t ns = 0;
+@@ -1296,13 +1417,14 @@ s8mali_gpu_submit(uint64_t chain, bool fragment, uint64_t *seq)
+ 			    rd(AS0 + AS_FAULTSTATUS), chain, g_faults);
+ 			describe_fault(fa);
+ 		}
+-		if (g_faults <= 3) {    /* 0301: the job header and, for a fragment job, the framebuffer descriptor it names */
+-			dump_gpu("job", chain & ~63ULL, 8);
++		if (g_faults <= 3) {    /* 0301/0304: the jobs before, the job header and, for a fragment job, what its framebuffer names */
++			s8h_dump(*seq);
++			dump_gpu("job", chain & ~63ULL, 3);
+ 			if (fragment) {
+ 				const uint64_t *job = gpu_peek(chain & ~63ULL);
+ 
+ 				if (job != NULL) {
+-					dump_gpu("fbd", job[5] & ~63ULL, 16);
++					dump_fragment(job[5] & ~63ULL);
+ 				}
+ 			}
+ 		}

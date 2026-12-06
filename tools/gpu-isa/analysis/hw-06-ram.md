@@ -136,3 +136,10 @@ Replaces the planned 0195..0198: ranges are fixed in the kernel (osfmk/arm64/s8_
   step 0 not seen (the limits are below the idle temperature of the test).
 - GPU: the job 13 fragment fault in both boots, so it does not depend on the low bank.
 - Screen idle in these boots (7 copies in the whole boot), no `S8PCOPY` figure.
+
+## 2026-12-06: GPU job 13 fault, what is known and 0304
+- Every phone boot with `FAULTDUMP` shows the same failure: fragment job, JS0, translation fault, read of address 0, in a
+  1125x2436 frame with an AFBC colour target, pre frame shader mode 1 and a tiler context at descriptor + 0x540.
+  It happens with and without the low bank.
+- 0304 adds to that dump: the last 16 jobs (chain, job types, tiler polygon list before and after), the tiler context, the
+  tiler heap descriptor, the frame shader descriptors and what their pointers point at. Not yet run.
