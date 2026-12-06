@@ -180,3 +180,9 @@ Replaces the planned 0195..0198: ranges are fixed in the kernel (osfmk/arm64/s8_
 - off5, off6, fix7 died at about 70 s without a log: they started at 70-71 C and the test images reset at 70 C
   (`s8therm_max=40`). Not related to the fix. `hwrun.sh` now waits in recovery for 48 C (zone0 of /sys/class/thermal) first.
   Peak with `s8therm_max=40` is 67-68 C, so use 45 (reset 75) for load tests.
+
+## 2026-12-06 19:10: Mongoose cluster at Samsung's stock 2314 MHz under the combined load (big1, kernel of 0306)
+- `s8dvfs_big=2314 s8ram2=15 s8burn=75 s8therm_max=45 sweetfb_fpslog=1`, start at 25 C: 2314 MHz reached at step 0 (45 C), then 1937;
+  with the test limits 45/55/65 the thermal governor holds the cluster at 1703 (step 1) and 1261 MHz (step 2). All big steps
+  `stable=1`, none unstable, no panic, no GPU fault, peak 58 C. Burn: 721188 rounds, all 8 threads finished.
+- Throttle steps 0 -> 1 -> 2 and back 2 -> 1 seen again (52 C release).
