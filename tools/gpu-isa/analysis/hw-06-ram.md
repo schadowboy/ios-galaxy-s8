@@ -159,3 +159,12 @@ Replaces the planned 0195..0198: ranges are fixed in the kernel (osfmk/arm64/s8_
   renderer state was not dumped; the AFBC header only at its start).
 - Fault rate so far: all1, ctl1, full1, full2, hunt2, dcd1 had it; all3burn, gpu1, hunt1 not.
 - Next: three boots with `s8mali_syncall=1` (every buffer cleaned and invalidated around every job) to test stale memory.
+
+## 2026-12-06: cause of the job 13 fault and fix 0306
+- sync1..3 (kernel of 0305, `s8mali_syncall=1`): no GPU fault in any (without it: 6 of 9 comparable boots).
+- Mesa (`pan_jm.c`) lists on a submit the batch's resources, its two pools, the tiler heap and the sample positions. The screen
+  wide pools "Preload shaders" and "Preload RSDs" (`pan_screen.c`) are listed nowhere, and patch 0161 sweeps only listed
+  buffers. The first pre frame job of a boot creates the preload shader and renderer state with the CPU and the GPU reads
+  them at once.
+- 0306: before a fragment job with a pre/post frame shader the kernel cleans and invalidates that descriptor's renderer
+  state, blend descriptors and shader page (`PRELOADSYNC` lines; `s8mali_nopresync=1` turns it off). Not yet run on the phone.

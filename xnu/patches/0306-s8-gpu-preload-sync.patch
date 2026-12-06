@@ -1,0 +1,102 @@
+diff --git a/osfmk/kern/s8_mali_drv.c b/osfmk/kern/s8_mali_drv.c
+index 6abe81f..2fcd42c 100755
+--- a/osfmk/kern/s8_mali_drv.c
++++ b/osfmk/kern/s8_mali_drv.c
+@@ -1163,6 +1163,86 @@ s8h_word(uint64_t gpu)
+ 	return *p;
+ }
+ 
++/*
++ * 0306: clean + invalidate the CPU cache lines of the preload shaders and their renderer states before a fragment job that runs
++ * them. Mesa keeps both in two screen wide pools ("Preload shaders", "Preload RSDs") that no submit lists, so the sweep of the listed
++ * buffers (patch 0161) never reaches what the CPU has just written there; on a Linux kernel these buffers are mapped uncached. The
++ * first such job of a boot could then read stale memory: translation fault, read of address 0, in 6 of 9 phone boots; none in 3 boots
++ * that swept every buffer. Boot-arg s8mali_nopresync=1 leaves them alone, for comparison.
++ */
++static void
++s8_flush_gpu(uint64_t gpu, uint64_t len)
++{
++	const uint64_t end = gpu + len;
++
++	for (gpu &= ~63ULL; gpu < end;) {
++		const uint64_t next = (gpu | (MALI_PG - 1)) + 1;
++		const uint64_t n = (next < end ? next : end) - gpu;
++		const uint64_t *p = gpu_peek(gpu);
++
++		if (p != NULL) {
++			FlushPoC_DcacheRegion((vm_offset_t)p, (unsigned)n);
++		}
++		gpu = next;
++	}
++}
++
++static void
++s8_sync_preload(uint64_t chain)
++{
++	static int off = -1;
++	static uint32_t said;
++
++	if (off < 0) {
++		uint32_t v = 0;
++
++		off = PE_parse_boot_argn("s8mali_nopresync", &v, sizeof(v)) && v != 0;
++	}
++	const uint64_t fbd = s8h_word((chain & ~63ULL) + 40);
++
++	if (fbd == ~0ULL) {
++		return;
++	}
++	const uint64_t modes = s8h_word(fbd & ~63ULL);
++
++	if (modes == ~0ULL || (modes & 0x1ff) == 0) {
++		return;
++	}
++	const uint64_t dcds = s8h_word((fbd & ~63ULL) + 0x18);
++
++	if (dcds == ~0ULL || dcds == 0) {
++		return;
++	}
++	for (uint32_t i = 0; i < 3; i++) {
++		if (((modes >> (3 * i)) & 7) == 0) {
++			continue;
++		}
++		const uint64_t rsd = s8h_word((dcds & ~63ULL) + i * 128 + 0x38);
++
++		if (rsd == ~0ULL || rsd == 0) {
++			continue;
++		}
++		if (!off) {
++			s8_flush_gpu(rsd & ~63ULL, 64 + 8 * 16);        /* renderer state and the blend descriptors behind it */
++		}
++		const uint64_t *r = gpu_peek(rsd & ~63ULL);
++
++		if (r == NULL) {
++			continue;
++		}
++		const uint64_t shader = r[0] & ~15ULL;
++
++		if (!off && shader != 0) {
++			s8_flush_gpu(shader, MALI_PG);
++		}
++		if (said < 8) {
++			said++;
++			P("PRELOADSYNC: mode 0x%llx pre frame %u rsd 0x%llx shader 0x%llx %s", modes & 0x1ff, i, rsd, shader,
++			    off ? "NOT swept (s8mali_nopresync)" : "swept");
++		}
++	}
++}
++
+ static void
+ s8h_begin(uint64_t seq, uint32_t slot, uint64_t chain)
+ {
+@@ -1373,6 +1453,10 @@ s8mali_gpu_submit(uint64_t chain, bool fragment, uint64_t *seq)
+ 		return 0xfe;
+ 	}
+ 	gpu_note_job();
++	if (fragment) {
++		s8_sync_preload(chain);
++		__asm__ volatile ("dsb sy" ::: "memory");
++	}
+ 	s8h_begin(*seq, slot, chain);
+ 	wr(JOB_INT_MASK, 0);
+ 	wr(JOB_INT_CLEAR, done | fail);
