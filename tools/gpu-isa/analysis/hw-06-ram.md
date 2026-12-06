@@ -125,3 +125,14 @@ Replaces the planned 0195..0198: ranges are fixed in the kernel (osfmk/arm64/s8_
 - GPU: the job 13 fragment fault appeared again, with `FAULTDUMP` of job and framebuffer descriptor (1125x2436). The tiler context
   the descriptor points to (+0x540) is outside the dump.
 - 27 `crashed ... Too many corpses` lines (all3burn 14, all1 8, both without the low bank). Cause not read; control boot next.
+
+## 2026-12-06 01:45-01:55: control and repeat (ctl1 without the low bank, full2 with `s8ram2=15`; both `s8burn=75 s8therm_max=40`)
+- Both ran the full time without panic. full2 had 41749 low bank pages mapped (652 MiB) at 170 s. Two clean boots with all
+  ranges now (full1, full2).
+- `CRASH` lines grouped by signature are the same with and without the low bank (all1, all3burn, ctl1 / full1, full2):
+  sig 5 at shared cache 0x1d1c00894 (locationd, WirelessRadioMan) 36 37 38 / 39 37; sig 6 (speech, spotlight, poster processes)
+  35 35 30 / 36 30; sig 9 driverkitd 1. The differing `Too many corpses` counts (8..34) are not a measure of crashes.
+- Thermal with thr 40/50/60: step 3 entered and left repeatedly (ctl1 76 times, full2 12), no over temperature reset. Return to
+  step 0 not seen (the limits are below the idle temperature of the test).
+- GPU: the job 13 fragment fault in both boots, so it does not depend on the low bank.
+- Screen idle in these boots (7 copies in the whole boot), no `S8PCOPY` figure.
