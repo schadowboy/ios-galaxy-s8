@@ -12,10 +12,10 @@ index 55abdde..87ab977 100644
  osfmk/kern/memset_s.c		standard
 diff --git a/osfmk/kern/s8_idleprobe.c b/osfmk/kern/s8_idleprobe.c
 new file mode 100755
-index 0000000..be8844e
+index 0000000..5b89a36
 --- /dev/null
 +++ b/osfmk/kern/s8_idleprobe.c
-@@ -0,0 +1,125 @@
+@@ -0,0 +1,133 @@
 +/*
 + * s8_idleprobe.c - does PSCI CPU_SUSPEND work from the kernel? (patch 0309)
 + *
@@ -35,6 +35,8 @@ index 0000000..be8844e
 +#include <kern/sched_prim.h>
 +#include <kern/clock.h>
 +#include <pexpert/pexpert.h>
++#include <arm/cpu_internal.h>
++#include <arm/cpu_data_internal.h>
 +
 +extern void IOSleep(unsigned milliseconds);
 +
@@ -78,6 +80,12 @@ index 0000000..be8844e
 +	}
 +	IOSleep(20500);
 +	for (int i = 0; i < 8 && pmu != NULL; i++) {
++		if (i == 3) {
++			/* the timer did not wake the core (ip2, ip3): try an IPI (a GIC SGI) as the wake event */
++			kern_return_t kr = cpu_signal(cpu_datap((int)s8ip_cpu), SIGPnop, NULL, NULL);
++
++			printf("S8IDLE: watcher: IPI (SIGPnop) sent to cpu %u, rc %d\n", s8ip_cpu, kr);
++		}
 +		printf("S8IDLE: watcher %d s after the call: PMU cpu%u CONFIGURATION 0x%x STATUS 0x%x\n", i, s8ip_cpu,
 +		    *(volatile uint32_t *)(pmu + off), *(volatile uint32_t *)(pmu + off + 4));
 +		IOSleep(1000);
