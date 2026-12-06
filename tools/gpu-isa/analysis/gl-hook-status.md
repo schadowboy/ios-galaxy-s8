@@ -208,3 +208,14 @@ finished work alone and which failed.
 - GL errors 0x501 only on surfaces whose pitch is not 64-aligned (e.g. 194x237 pitch 776, 60x60 pitch 256, and also 1125x2436 pitch 4500 and 1271x1823 pitch 5088 once each): those fall back to the copy path as designed. [E]
 - Picture check from the sweetfb_shot=5 thumbnails (96x197, decoded with tools/shot-decode.py): Settings Wi-Fi page and the keyboard come out with the right layout, colours and no torn or missing regions at that size. [E for what the thumbnails show; fine detail not judged, only the user's eyes could.]
 - The hook reads glshare from the kernel's boot-args string (arg_get), so it has to stay on the boot line (not covered by the 0308 defaults). Default in the hook source is still 0.
+
+## 2026-12-06 night: cache sweep switches on top of glshare=1 (boots gs1, gs3, gs4; kernel v310)
+| boot | switches | mean submit | mean sweeps in it | mean frame (GL lines) | faults/panics |
+|---|---|---|---|---|---|
+| gs1 | glshare=1 | 1474 us | 1245 us | 61.1 ms | 0 / 0 |
+| gs3 | glshare=1 s8mali_lazy=1 s8mali_skipunmapped=1 | 751 us | 547 us | 62.0 ms | 0 / 0 |
+| gs4 | glshare=1 s8mali_skipunmapped=1 | 1725 us | 1442 us | 68.3 ms | 0 / 0 |
+- The sweep saving (-55 %, -720 us per submit) comes entirely from s8mali_lazy=1 (IOSurface buffers swept only when their seed moved); s8mali_skipunmapped=1 alone saves nothing (only ~64 KB per submit is unmapped). [E]
+- The mean frame time did not move (61 vs 62 ms): the frame is not limited by the submit sweeps on this boot (CPU saturated by the boot load, Mesa/userland time dominates). [E for numbers, G for the reason]
+- gs3 thumbnail 6 (Settings Wi-Fi page) shows ghosted, overlapping text rows that gs1 did not show; the other 11 look right. It may be a mid-transition frame, it may be stale pixels from lazy sweeping; not decided. Keep s8mali_lazy OFF until a clean run shows no ghosting. [E for the image, G for the cause]
+- Decision: nothing changes in the defaults. glshare=1 stays the one proven win of this round.
