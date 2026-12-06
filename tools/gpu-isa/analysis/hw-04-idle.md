@@ -149,3 +149,9 @@ XNU patch plan (0185-0189, all default off behind `s8mct=1`):
 - So neither a timer nor an IPI wakes a core that issued CPU_SUSPEND to this EL3; the core is lost until the next reset (the rest of the system keeps running on 7 cores, no panic). [E for the observation, G for the cause: EL3 presumably parks the core in a standby that only a secure/group-0 event or its own sequence ends.]
 - Closed: PSCI CPU_SUSPEND as a deep idle route. Do NOT run s8idleprobe again except to test a new wake idea (it costs the probed core until the next reboot).
 - Open, not started: the PMU hotplug route (CONFIGURATION := 0 for an idle core, := 0xF to bring it back through the kernel's normal secondary start), see the previous entry. Wake takes a full core power-up.
+
+## 2026-12-07 hp1: XNU refuses processor_exit on this configuration
+
+- Boot hp1 (kernel with 0310 as first written, s8hotplug=6): `processor_exit rc 46` (KERN_NOT_SUPPORTED) after 0 us, PMU cpu6 still CONFIGURATION 0x8000000f STATUS 0x7000f. [E: S8HOT lines, sweetlog-hp1.txt]
+- Cause: processor_shutdown() asks ml_cpu_can_exit() (osfmk/arm/cpu_common.c), which returns false unless HAS_CLUSTER && USE_APPLEARMSMP (Apple silicon), which this A5XELTE/DREAMLTE build is not. [E: source]
+- 0310 now lets ml_cpu_can_exit() return true for non-boot cores while boot-arg s8hotplug is set (flag s8_hotplug_allowed, set by s8_hotplug.c). Next boot hp2: does the shutdown path (machine_processor_shutdown -> the platform halt, PSCI CPU_OFF) complete, what does the PMU show, and does processor_start bring the core back. A core that does not come back stays off until the reboot.

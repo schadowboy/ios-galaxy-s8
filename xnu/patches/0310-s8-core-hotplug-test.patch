@@ -12,10 +12,10 @@ index 87ab977..1654084 100644
  osfmk/kern/memset_s.c		standard
 diff --git a/osfmk/kern/s8_hotplug.c b/osfmk/kern/s8_hotplug.c
 new file mode 100755
-index 0000000..45b61d6
+index 0000000..4c49079
 --- /dev/null
 +++ b/osfmk/kern/s8_hotplug.c
-@@ -0,0 +1,103 @@
+@@ -0,0 +1,105 @@
 +/*
 + * s8_hotplug.c - take a core offline through XNU and bring it back (patch 0310)
 + *
@@ -38,6 +38,7 @@ index 0000000..45b61d6
 +extern void IOSleep(unsigned milliseconds);
 +extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 +
++int s8_hotplug_allowed;         /* read by ml_cpu_can_exit() (osfmk/arm/cpu_common.c) */
 +static uint32_t s8h_cpu;
 +static volatile uint8_t *s8h_pmu;
 +
@@ -114,8 +115,27 @@ index 0000000..45b61d6
 +		return;
 +	}
 +	s8h_cpu = v;
++	s8_hotplug_allowed = 1;
 +	if (kernel_thread_start(s8h_thread, NULL, &th) == KERN_SUCCESS) {
 +		thread_deallocate(th);
 +	}
 +}
 +STARTUP(EARLY_BOOT, STARTUP_RANK_LAST, s8_hotplug_init);
+diff --git a/osfmk/arm/cpu_common.c b/osfmk/arm/cpu_common.c
+--- a/osfmk/arm/cpu_common.c
++++ b/osfmk/arm/cpu_common.c
+@@ -878,6 +878,14 @@
+ #else
+ 	(void)reason;
+ #endif
++	{
++		/* S8 (patch 0310): with boot-arg s8hotplug=<cpu> the processor exit of non-boot cores is allowed (the hotplug test, s8_hotplug.c) */
++		extern int s8_hotplug_allowed;
++
++		if (s8_hotplug_allowed && CpuDataEntries[cpu_id].cpu_data_vaddr != &BootCpuData) {
++			return true;
++		}
++	}
+ 	return false;
+ }
+ 
