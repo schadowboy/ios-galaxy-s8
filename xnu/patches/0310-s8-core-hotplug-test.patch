@@ -12,10 +12,10 @@ index 87ab977..1654084 100644
  osfmk/kern/memset_s.c		standard
 diff --git a/osfmk/kern/s8_hotplug.c b/osfmk/kern/s8_hotplug.c
 new file mode 100755
-index 0000000..6ba169c
+index 0000000..7b8501e
 --- /dev/null
 +++ b/osfmk/kern/s8_hotplug.c
-@@ -0,0 +1,127 @@
+@@ -0,0 +1,139 @@
 +/*
 + * s8_hotplug.c - take a core offline through XNU and bring it back (patch 0310)
 + *
@@ -112,6 +112,18 @@ index 0000000..6ba169c
 +		}
 +		IOSleep(2500);
 +		s8h_pmu_print("3 s after exit");
++		if (s8h_pmu != NULL) {
++			/* PSCI CPU_OFF leaves the core in standby (PMU still on): cut the power the way pmucal does, CONFIGURATION low nibble to 0 */
++			const unsigned off = 0x2000 + ((s8h_cpu >= 4 ? 1 : 0) * 4 + (s8h_cpu & 3)) * 0x80;
++			volatile uint32_t *cfg = (volatile uint32_t *)(s8h_pmu + off);
++
++			*cfg &= ~0xfu;
++			__builtin_arm_dsb(DSB_SY);
++			IOSleep(10);
++			s8h_pmu_print("10 ms after PMU power-off");
++			IOSleep(1000);
++			s8h_pmu_print("1 s after PMU power-off");
++		}
 +		t0 = mach_absolute_time();
 +		kr = processor_start_reason(p, REASON_SYSTEM, 0);
 +		printf("S8HOT: round %d: processor_start rc %d after %llu us, state %d\n", round, kr, (unsigned long long)s8h_us(t0), (int)p->state);
@@ -164,13 +176,26 @@ diff --git a/osfmk/arm/cpu_common.c b/osfmk/arm/cpu_common.c
 diff --git a/iokit/Kernel/arm/SweetCPU.cpp b/iokit/Kernel/arm/SweetCPU.cpp
 --- a/iokit/Kernel/arm/SweetCPU.cpp
 +++ b/iokit/Kernel/arm/SweetCPU.cpp
-@@ -489,9 +489,20 @@
- 	return KERN_SUCCESS;
+@@ -387,10 +387,18 @@
+ #endif
  }
  
 +extern "C" void s8_hotplug_quiesce(void);       /* osfmk/kern/s8_hotplug.c (patch 0310) */
 +extern "C" int s8_hotplug_allowed;
 +
+ kern_return_t
+ SweetCPU::startCPU(vm_offset_t start_paddr, vm_offset_t arg_paddr)
+ {
+ 	const ml_topology_cpu_t *cpu = &ml_get_topology_info()->cpus[getCPUNumber()];
++	if (s8_hotplug_allowed && __atomic_load_n(&initialized, __ATOMIC_ACQUIRE) != 0 && start_paddr == 0 && arg_paddr == 0 &&
++	    cpu->phys_id != A5_BOOT_MPIDR) {
++		/* restart of a core that processor_exit() took offline (patch 0310 hotplug test): run the secondary start again */
++		__atomic_store_n(&initialized, 0, __ATOMIC_RELEASE);
++	}
+ 	/* cpu_start() passes NULL,NULL: x20/x21 are set by LowResetVectorBase. */
+ 	if (start_paddr != 0 || arg_paddr != 0 || cpu->phys_id == A5_BOOT_MPIDR ||
+ 	    __atomic_load_n(&initialized, __ATOMIC_ACQUIRE) != 0) {
+@@ -492,6 +500,14 @@
  void
  SweetCPU::quiesceCPU(void)
  {

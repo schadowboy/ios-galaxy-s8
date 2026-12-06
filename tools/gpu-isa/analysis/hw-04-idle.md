@@ -165,3 +165,9 @@ XNU patch plan (0185-0189, all default off behind `s8mct=1`):
 
 - hp3 (0310 with quiesceCPU doing PSCI CPU_OFF): no panic, but the S8HOT thread never got past `processor_exit`; the line after "before exit" never printed, and the scheduler showed cpu 6 at 0 % busy from 50 s on while the other seven cores stayed loaded. So cpu 6 did go away (CPU_OFF accepted) while the shutdown caller waits forever in cpu_exit_wait(). [E: S8HOT and S8SCHED lines, sweetlog-hp3.txt] The PMU register of cpu 6 was not read after the exit because the thread was stuck.
 - Cause: without USE_APPLEARMSMP polling hardware, cpu_exit_wait() waits for the core's cpu_sleep_token == ARM_CPU_ON_SLEEP_PATH, which arm_sleep sets; the stub did not. 0310 now sets the token and cleans its line before CPU_OFF (s8_hotplug_quiesce in s8_hotplug.c, called from SweetCPU::quiesceCPU). Next boot hp4.
+
+## 2026-12-07 hp4: processor_exit works, the core stays powered, restart panics
+
+- hp4 (sleep token set before CPU_OFF): `processor_exit rc 0 after 817 us`, state 0 (OFF_LINE). PMU cpu6 after the exit: CONFIGURATION 0x8000000f (still on), STATUS 0x1007000f (bit 28 set, same standby value as the CPU_SUSPEND probes), unchanged after 3 s. So PSCI CPU_OFF only parks the core in standby; the PMU power stays. [E: S8HOT lines, sweetlog-hp4.txt]
+- Then processor_start panicked: `A5XELTE CPU: cpu=6 unsupported restart @SweetCPU.cpp:397` (startCPU refuses a core whose `initialized` flag is set). [E: S8PANIC]
+- 0310 now (a) lets startCPU restart an offlined core under s8hotplug (clears `initialized`) and (b) cuts the PMU power of the offline core (CONFIGURATION low nibble 0, the pmucal route) and reads CONFIGURATION/STATUS 10 ms and 1 s later before restarting. Next boot hp5: does the PMU actually power the A53 off (that is the deep idle step), and does CPU_ON plus the PMU 0->F edge bring it back into XNU.
