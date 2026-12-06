@@ -66,13 +66,13 @@ diff --git a/pexpert/gen/bootargs.c b/pexpert/gen/bootargs.c
  
  #if defined(CONFIG_XNUPOST)
 diff --git a/osfmk/conf/files b/osfmk/conf/files
-index 38562b2..883b2df 100644
+index 456c2fd..55abdde 100644
 --- a/osfmk/conf/files
 +++ b/osfmk/conf/files
-@@ -203,6 +203,7 @@ osfmk/kern/s8_mct.c		standard
- osfmk/arm64/s8_ram2.c		standard
+@@ -204,6 +204,7 @@ osfmk/arm64/s8_ram2.c		standard
  osfmk/kern/s8_pcopy.c		standard
  osfmk/kern/s8_burn.c		standard
+ osfmk/kern/s8_schedstat.c	standard
 +osfmk/kern/s8_loaderlog.c	standard
  osfmk/kern/hibernate.c		optional hibernation
  osfmk/kern/remote_time.c        standard
