@@ -139,3 +139,28 @@ diff --git a/osfmk/arm/cpu_common.c b/osfmk/arm/cpu_common.c
  	return false;
  }
  
+diff --git a/iokit/Kernel/arm/SweetCPU.cpp b/iokit/Kernel/arm/SweetCPU.cpp
+--- a/iokit/Kernel/arm/SweetCPU.cpp
++++ b/iokit/Kernel/arm/SweetCPU.cpp
+@@ -492,6 +492,21 @@
+ void
+ SweetCPU::quiesceCPU(void)
+ {
++	/*
++	 * S8 (patch 0310, hotplug test, boot-arg s8hotplug): this core was taken offline by processor_exit(). Power it down with PSCI
++	 * CPU_OFF (0x84000002), which does not return; it is started again by startCPU() like at boot. Without the boot-arg the old
++	 * panic stays.
++	 */
++	extern int s8_hotplug_allowed;
++
++	if (s8_hotplug_allowed) {
++		register uint64_t x0 __asm__("x0") = 0x84000002UL;
++
++		__asm__ volatile ("dsb sy; smc #0" : "+r"(x0) : : "x1", "x2", "x3", "x4", "x5", "x6", "x7", "memory");
++		for (;;) {
++			__asm__ volatile ("wfe");
++		}
++	}
+ 	panic(CPU_PORT_NAME " CPU: CPU quiesce is not implemented");
+ }
+ 

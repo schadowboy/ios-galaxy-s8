@@ -155,3 +155,8 @@ XNU patch plan (0185-0189, all default off behind `s8mct=1`):
 - Boot hp1 (kernel with 0310 as first written, s8hotplug=6): `processor_exit rc 46` (KERN_NOT_SUPPORTED) after 0 us, PMU cpu6 still CONFIGURATION 0x8000000f STATUS 0x7000f. [E: S8HOT lines, sweetlog-hp1.txt]
 - Cause: processor_shutdown() asks ml_cpu_can_exit() (osfmk/arm/cpu_common.c), which returns false unless HAS_CLUSTER && USE_APPLEARMSMP (Apple silicon), which this A5XELTE/DREAMLTE build is not. [E: source]
 - 0310 now lets ml_cpu_can_exit() return true for non-boot cores while boot-arg s8hotplug is set (flag s8_hotplug_allowed, set by s8_hotplug.c). Next boot hp2: does the shutdown path (machine_processor_shutdown -> the platform halt, PSCI CPU_OFF) complete, what does the PMU show, and does processor_start bring the core back. A core that does not come back stays off until the reboot.
+
+## 2026-12-07 hp2: the offline path reached the platform stub, which panics
+
+- hp2 (0310 with ml_cpu_can_exit allowed): `S8PANIC: A5XELTE CPU: CPU quiesce is not implemented @SweetCPU.cpp:495`, cpu 2 (mpidr 0x102), kernel_task. So processor_exit(6) got through the scheduler side and called SweetCPU::quiesceCPU(), which is still the stub from patch 0018/0101. [E: sweetlog-hp2.txt] The boot ended in the panic reset (132 s), no harm.
+- 0310 now implements quiesceCPU for the test: with s8hotplug set it issues PSCI CPU_OFF (0x84000002) and parks in WFE; without the boot-arg the panic stays. Next boot hp3: does the core go off (PMU), and does processor_start (SweetCPU::startCPU: CPU_ON + PMU power-up) bring it back, with timings.
