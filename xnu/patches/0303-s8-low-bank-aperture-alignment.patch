@@ -1,0 +1,64 @@
+diff --git a/osfmk/arm64/arm_vm_init.c b/osfmk/arm64/arm_vm_init.c
+index 1abb9dd..2ba3fa3 100644
+--- a/osfmk/arm64/arm_vm_init.c
++++ b/osfmk/arm64/arm_vm_init.c
+@@ -1500,7 +1500,12 @@ arm_vm_physmap_slide(ptov_table_entry *temp_ptov_table, vm_map_address_t orig_va
+ 	} else {
+ 		temp_ptov_table[ptov_index].va = temp_ptov_table[ptov_index - 1].va + temp_ptov_table[ptov_index - 1].len;
+ 	}
+-	if (granule & ARM64_GRANULE_ALLOW_BLOCK) {
++	/*
++	 * S8 (0303): the low bank ranges need the same agreement of VA and PA although they are page mapped: where the aperture before
++	 * them ends off a 16 KiB boundary (it does on the phone, by 4 KiB), a 16 KiB page got a VA that is not 16 KiB aligned, and
++	 * pmap_tt_deallocate() could no longer tell that four 4 KiB tables belong to one page ("tt_entry_free == NULL" panic).
++	 */
++	if ((granule & ARM64_GRANULE_ALLOW_BLOCK) || s8r_contains(temp_ptov_table[ptov_index].pa)) {
+ 		vm_map_address_t orig_offset = temp_ptov_table[ptov_index].pa & ARM_TT_TWIG_OFFMASK;
+ 		vm_map_address_t new_offset = temp_ptov_table[ptov_index].va & ARM_TT_TWIG_OFFMASK;
+ 		if (new_offset < orig_offset) {
+diff --git a/osfmk/arm64/s8_ram2.c b/osfmk/arm64/s8_ram2.c
+index d4a0b7f..ea1fd7d 100755
+--- a/osfmk/arm64/s8_ram2.c
++++ b/osfmk/arm64/s8_ram2.c
+@@ -23,6 +23,8 @@
+ #include <arm/pmap/s8_ram2.h>
+ 
+ extern void IOSleep(unsigned milliseconds);
++extern vm_map_address_t phystokv(pmap_paddr_t pa);
++extern unsigned long gPhysBase;
+ 
+ static const struct s8r_range s8r_candidates[S8R_MAX] = {
+ 	{ 0x93000000ULL, 0x1E000000ULL },       /* bit 0: 480 MiB, up to TIMA at 0xB1000000 */
+@@ -173,8 +175,17 @@ s8_ram2_init(void)
+ 		return;
+ 	}
+ 	for (uint32_t i = 0; i < s8r_count; i++) {
++		const uint64_t va = (uint64_t)phystokv((pmap_paddr_t)s8r[i].pa);
++
++		/* 0303: page addresses and aperture addresses must agree within a page, or the page tables break later */
++		if ((va ^ s8r[i].pa) & PAGE_MASK) {
++			printf("S8RAM: FAIL 0x%llx has the aperture address 0x%llx, off by 0x%llx within a page: not given to the VM\n",
++			    s8r[i].pa, va, (va ^ s8r[i].pa) & PAGE_MASK);
++			continue;
++		}
+ 		vm_page_create((ppnum_t)atop_64(s8r[i].pa), (ppnum_t)atop_64(s8r[i].pa + s8r[i].len));
+-		printf("S8RAM: gave 0x%llx +0x%llx (%llu MiB) to the VM\n", s8r[i].pa, s8r[i].len, s8r[i].len >> 20);
++		printf("S8RAM: gave 0x%llx +0x%llx (%llu MiB) to the VM, aperture 0x%llx (main bank aperture ends off by 0x%llx)\n",
++		    s8r[i].pa, s8r[i].len, s8r[i].len >> 20, va, (uint64_t)(phystokv((pmap_paddr_t)gPhysBase + mem_size - PAGE_SIZE) & PAGE_MASK));
+ 	}
+ 	if (s8r_count != 0) {
+ 		printf("S8RAM: %llu MiB added, page index base %u, %u free pages now\n", s8r_bytes >> 20, s8r_first_pai, vm_page_free_count);
+diff --git a/osfmk/kern/s8_acpm.c b/osfmk/kern/s8_acpm.c
+index 586fc28..5dc210e 100644
+--- a/osfmk/kern/s8_acpm.c
++++ b/osfmk/kern/s8_acpm.c
+@@ -854,7 +854,8 @@ s8dvfs_init(void)
+ 		s8a_dvfs_ch = v;
+ 	}
+ 	(void)PE_parse_boot_argn("s8therm_off", &s8g_therm_off, sizeof(s8g_therm_off));
+-	if (PE_parse_boot_argn("s8therm_max", &v, sizeof(v)) && v >= 50 && v <= 90) {
++	/* 0303: down to 40, so that the load of s8burn (about 65 C on this phone) can reach the third throttle step in a test */
++	if (PE_parse_boot_argn("s8therm_max", &v, sizeof(v)) && v >= 40 && v <= 90) {
+ 		int shift = (int)v - 75;
+ 		for (int i = 0; i < 3; i++) {
+ 			s8g_thr[i] += shift;

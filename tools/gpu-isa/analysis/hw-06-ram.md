@@ -105,3 +105,14 @@ Replaces the planned 0195..0198: ranges are fixed in the kernel (osfmk/arm64/s8_
 - 0302: `S8PTFREE` dump of the leftover subtables before that check, `S8PTLOW` for the first page table pages from the low
   bank, memory use line every 5 s; `isphysmem` in arm/caches.c and the check in vm_map.c's contiguous path now accept the low
   bank (both assumed one bank; found by reading, not shown to be the panic).
+
+## 2026-12-06 00:45-01:10: cause of the s8ram2 panic found on the phone, fixed in 0303
+- One range alone panics the same way (ram8, 136 MiB). A failing boot that follows a failing boot saves no log (twice).
+- diag1 (kernel of 0302, `s8ram2=8`): low bank pages untouched until 30 s, used from about 35 s; `S8PTFREE` shows all four 4 KiB
+  tables of one 16 KiB page on the free list. Their aperture addresses are off from the physical addresses by 0x1000 (va
+  ...881c1000 for pa 0xebbc0000), so `pmap_tt_deallocate` cannot tell they share a page.
+- Cause: 0297 gave the ranges aperture addresses that simply follow the previous entry. On the phone that entry ends 4 KiB off
+  a 16 KiB boundary; in the emulator it ends aligned, so the emulator could not show it. (The alignment was suspected on 12-06
+  00:28 and wrongly dismissed on the emulator's table.)
+- 0303: the ranges keep the block offset of their physical address (as the block mapped entries do); the hand-over line prints
+  the aperture address and a range that disagrees within a page is not handed over (`S8RAM: FAIL`). `s8therm_max` accepts 40.
