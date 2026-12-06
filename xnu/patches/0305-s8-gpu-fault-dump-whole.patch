@@ -1,0 +1,108 @@
+diff --git a/osfmk/kern/s8_mali_drv.c b/osfmk/kern/s8_mali_drv.c
+index 0a3f438..6abe81f 100755
+--- a/osfmk/kern/s8_mali_drv.c
++++ b/osfmk/kern/s8_mali_drv.c
+@@ -1120,19 +1120,23 @@ gpu_peek(uint64_t gpu)
+ 	return (const uint64_t *)kva;
+ }
+ 
+-/* 0301: 32 bytes per line, at most up to the end of the 4 KiB page, of the memory a failed job pointed the GPU at */
++/*
++ * 0301: 32 bytes per line of the memory a failed job pointed the GPU at. 0305: gpu is 32 byte aligned and every line is looked up on its
++ * own, so that a structure crossing a page boundary is shown whole (the frame shader descriptor of the first capture did).
++ */
+ static void
+ dump_gpu(const char *what, uint64_t gpu, uint32_t lines)
+ {
+-	const uint64_t *p = gpu_peek(gpu);
++	P("  FAULTDUMP %s at 0x%llx", what, gpu);
++	for (uint32_t i = 0; i < lines; i++) {
++		const uint64_t *p = gpu_peek(gpu + i * 32);
+ 
+-	if (p == NULL) {
+-		P("  FAULTDUMP %s 0x%llx: not mapped for the GPU, or not RAM", what, gpu);
+-		return;
+-	}
+-	FlushPoC_DcacheRegion((vm_offset_t)p & ~(vm_offset_t)(MALI_PG - 1), MALI_PG);
+-	for (uint32_t i = 0; i < lines && (gpu & (MALI_PG - 1)) + (i + 1) * 32 <= MALI_PG; i++) {
+-		P("  FAULTDUMP %s +0x%02x: %016llx %016llx %016llx %016llx", what, i * 32, p[i * 4], p[i * 4 + 1], p[i * 4 + 2], p[i * 4 + 3]);
++		if (p == NULL) {
++			P("  FAULTDUMP %s +0x%02x: not mapped for the GPU, or not RAM", what, i * 32);
++			return;
++		}
++		FlushPoC_DcacheRegion((vm_offset_t)p, 32);
++		P("  FAULTDUMP %s +0x%02x: %016llx %016llx %016llx %016llx", what, i * 32, p[0], p[1], p[2], p[3]);
+ 	}
+ }
+ 
+@@ -1217,18 +1221,42 @@ s8h_dump(uint64_t seq)
+ 	}
+ }
+ 
++/*
++ * 0305: the addresses found in the 16 words at `from`, and one level further (a texture descriptor names its surfaces that way); at most
++ * *left blocks of 64 bytes in all
++ */
++static void
++dump_pointers(const char *name, uint64_t from, uint32_t depth, uint32_t *left)
++{
++	char what[48];
++
++	for (uint32_t i = 0; i < 16 && *left != 0; i++) {
++		const uint64_t v = s8h_word(from + i * 8);
++
++		if (v == ~0ULL || gpu_peek(v & ~63ULL) == NULL || (v & ~63ULL) == (from & ~63ULL)) {
++			continue;
++		}
++		snprintf(what, sizeof(what), "%s[0x%x]", name, i * 8);
++		(*left)--;
++		dump_gpu(what, v & ~63ULL, 2);
++		if (depth != 0) {
++			dump_pointers(what, v & ~63ULL, depth - 1, left);
++		}
++	}
++}
++
+ /* 0304: a failed fragment job's tiler context, tiler heap descriptor and frame shader descriptors, and what those point at */
+ static void
+ dump_fragment(uint64_t fbd)
+ {
+ 	const uint64_t *f = gpu_peek(fbd);
+-	char what[24];
++	uint32_t left = 20;
+ 
+ 	dump_gpu("fbd", fbd, 16);
+ 	if (f == NULL) {
+ 		return;
+ 	}
+-	const uint64_t dcds = f[3], tiler = f[7];
++	const uint64_t dcds = f[3], tiler = f[7], afbc = s8h_word(fbd + 0xd0);
+ 
+ 	if (tiler != 0) {
+ 		const uint64_t *t = gpu_peek(tiler & ~63ULL);
+@@ -1239,19 +1267,12 @@ dump_fragment(uint64_t fbd)
+ 		}
+ 	}
+ 	if (dcds != 0) {
+-		const uint64_t *d = gpu_peek(dcds & ~63ULL);
+-
+-		dump_gpu("dcd", dcds & ~63ULL, 12);
+-		for (uint32_t i = 0, shown = 0; d != NULL && i < 16 && shown < 8; i++) {
+-			if (((dcds & ~63ULL) & (MALI_PG - 1)) + (i + 1) * 8 > MALI_PG) {
+-				break;
+-			}
+-			if (gpu_peek(d[i] & ~63ULL) != NULL) {
+-				snprintf(what, sizeof(what), "dcd[0x%x]", i * 8);
+-				dump_gpu(what, d[i] & ~63ULL, 2);
+-				shown++;
+-			}
+-		}
++		dump_gpu("dcd", dcds & ~63ULL, 8);
++		dump_pointers("dcd", dcds & ~63ULL, 1, &left);
++	}
++	/* 0305: the colour buffer's AFBC header, which a preload shader reads through its texture */
++	if (afbc != ~0ULL && gpu_peek(afbc & ~63ULL) != NULL) {
++		dump_gpu("afbc", afbc & ~63ULL, 2);
+ 	}
+ }
+ 

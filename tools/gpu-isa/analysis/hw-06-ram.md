@@ -143,3 +143,11 @@ Replaces the planned 0195..0198: ranges are fixed in the kernel (osfmk/arm64/s8_
   It happens with and without the low bank.
 - 0304 adds to that dump: the last 16 jobs (chain, job types, tiler polygon list before and after), the tiler context, the
   tiler heap descriptor, the frame shader descriptors and what their pointers point at. Not yet run.
+
+## 2026-12-06: first full capture of the job 13 fault (gpu1/hunt, kernel of 0304)
+- gpu1 (`s8ram2=15 s8mali_corerot=4 sweetfb_fpslog=1`): no fault; 640 single core jobs, all 20 cores at least 32, no failure,
+  low bank active; `S8PCOPY` 1710 us per 10705 KiB. hunt1 no fault, hunt2 fault.
+- `JOBHIST` (hunt2): jobs 5, 7, 9, 11 are fragment jobs without a pre frame shader and finish; job 13 is the first with one
+  (framebuffer word 0 = 1, "always") and faults. Job 12 before it (four IDVS jobs) finished; tiler context and heap look normal.
+- The frame shader descriptor starts 64 bytes before a page end, so the dump showed only its first half. 0305 dumps across
+  pages, follows its pointers two levels (texture -> surfaces) and shows the AFBC header of the colour buffer. Not yet run.
