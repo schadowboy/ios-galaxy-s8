@@ -116,3 +116,12 @@ Replaces the planned 0195..0198: ranges are fixed in the kernel (osfmk/arm64/s8_
   00:28 and wrongly dismissed on the emulator's table.)
 - 0303: the ranges keep the block offset of their physical address (as the block mapped entries do); the hand-over line prints
   the aperture address and a range that disagrees within a page is not handed over (`S8RAM: FAIL`). `s8therm_max` accepts 40.
+
+## 2026-12-06 01:33-01:37: 0303 on the phone, all four ranges (full1)
+- `s8ram2=15 s8burn=75 s8therm_max=45 sweetfb_fpslog=1`: full 180 s, no panic. All four ranges aligned and handed over (1094 MiB).
+  Low bank pages mapped: 0 until about 40 s, up to 51736 (808 MiB) at 145 s. Free pages fell to 2311 at 120 s.
+- Thermal: step 0 -> 1 at 49 C, 1 -> 2 at 56 C, peak 60 C; step 3 (65 C here) not reached.
+- `S8PCOPY` 2110 us per copy of 10705 KiB (16 copies, idle screen).
+- GPU: the job 13 fragment fault appeared again, with `FAULTDUMP` of job and framebuffer descriptor (1125x2436). The tiler context
+  the descriptor points to (+0x540) is outside the dump.
+- 27 `crashed ... Too many corpses` lines (all3burn 14, all1 8, both without the low bank). Cause not read; control boot next.
