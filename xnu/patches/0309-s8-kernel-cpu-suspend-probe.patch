@@ -12,10 +12,10 @@ index 55abdde..87ab977 100644
  osfmk/kern/memset_s.c		standard
 diff --git a/osfmk/kern/s8_idleprobe.c b/osfmk/kern/s8_idleprobe.c
 new file mode 100755
-index 0000000..97d5044
+index 0000000..b38262f
 --- /dev/null
 +++ b/osfmk/kern/s8_idleprobe.c
-@@ -0,0 +1,85 @@
+@@ -0,0 +1,88 @@
 +/*
 + * s8_idleprobe.c - does PSCI CPU_SUSPEND work from the kernel? (patch 0309)
 + *
@@ -71,6 +71,9 @@ index 0000000..97d5044
 +	    (unsigned long long)s8ip_smc(0x8400000AUL, 0x84000002UL, 0, 0));
 +	for (int i = 0; i < 5; i++) {
 +		boolean_t was = ml_set_interrupts_enabled(FALSE);
++
++		/* an idle XNU core has no timer armed: without a wake event the standby would sleep for ever (the first run, ip1, printed nothing) */
++		ml_set_decrementer(48000);      /* about 2 ms at 24 MHz */
 +		uint64_t t0 = mach_absolute_time();
 +		int64_t rc = s8ip_smc(0xC4000001UL, 0, 0, 0);
 +		uint64_t t1 = mach_absolute_time();
