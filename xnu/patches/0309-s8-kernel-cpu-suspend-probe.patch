@@ -12,10 +12,10 @@ index 55abdde..87ab977 100644
  osfmk/kern/memset_s.c		standard
 diff --git a/osfmk/kern/s8_idleprobe.c b/osfmk/kern/s8_idleprobe.c
 new file mode 100755
-index 0000000..b38262f
+index 0000000..be8844e
 --- /dev/null
 +++ b/osfmk/kern/s8_idleprobe.c
-@@ -0,0 +1,88 @@
+@@ -0,0 +1,125 @@
 +/*
 + * s8_idleprobe.c - does PSCI CPU_SUSPEND work from the kernel? (patch 0309)
 + *
@@ -53,9 +53,46 @@ index 0000000..b38262f
 +	return (int64_t)x0;
 +}
 +
++extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
++
++/*
++ * Watcher, runs on another core: while the probed core sits inside CPU_SUSPEND, read that core's PMU power registers
++ * (Samsung pmucal_cpu_exynos8895.h: CLUSTERc_CPUn_CONFIGURATION at PMU 0x16480000 + 0x2000 + (c * 4 + n) * 0x80, STATUS at +4).
++ * Status low nibble 0xF = powered, 0 = powered off by EL3: that separates "slept and was not woken" from "the core was powered down".
++ */
++static void
++s8ip_watch(void *arg __unused, wait_result_t wr __unused)
++{
++	volatile uint8_t *pmu = (volatile uint8_t *)ml_io_map(0x16480000UL, 0x10000);
++	const unsigned c = s8ip_cpu >= 4 ? 1 : 0, n = s8ip_cpu & 3;
++	const unsigned off = 0x2000 + (c * 4 + n) * 0x80;
++
++	if (pmu != NULL) {
++		/* before the call: the status of all eight cores, to see what "powered" reads like */
++		for (unsigned k = 0; k < 8; k++) {
++			unsigned o = 0x2000 + ((k >= 4 ? 1 : 0) * 4 + (k & 3)) * 0x80;
++
++			printf("S8IDLE: before: PMU cpu%u CONFIGURATION 0x%x STATUS 0x%x\n", k, *(volatile uint32_t *)(pmu + o),
++			    *(volatile uint32_t *)(pmu + o + 4));
++		}
++	}
++	IOSleep(20500);
++	for (int i = 0; i < 8 && pmu != NULL; i++) {
++		printf("S8IDLE: watcher %d s after the call: PMU cpu%u CONFIGURATION 0x%x STATUS 0x%x\n", i, s8ip_cpu,
++		    *(volatile uint32_t *)(pmu + off), *(volatile uint32_t *)(pmu + off + 4));
++		IOSleep(1000);
++	}
++	thread_terminate_self();
++}
++
 +static void
 +s8ip_thread(void *arg __unused, wait_result_t wr __unused)
 +{
++	thread_t wt;
++
++	if (kernel_thread_start(s8ip_watch, NULL, &wt) == KERN_SUCCESS) {
++		thread_deallocate(wt);
++	}
 +	IOSleep(20000);
 +	processor_t p = processor_array[s8ip_cpu];
 +
