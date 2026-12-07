@@ -1,0 +1,12 @@
+diff --git a/iokit/Kernel/arm/s8gfx_stream.h b/iokit/Kernel/arm/s8gfx_stream.h
+--- a/iokit/Kernel/arm/s8gfx_stream.h
++++ b/iokit/Kernel/arm/s8gfx_stream.h
+@@ -183,7 +183,7 @@
+ 		if (!ok) {
+ 			return;
+ 		}
+-		if ((w0 & 0xf) == 0xf && ((w0 >> 16) == 0x0001 || (w0 >> 16) == 0x0011)) {
++		if ((w0 & 0xf) == 0xf && ((w0 >> 16) == 0x0001 || (w0 >> 16) == 0x0009 || (w0 >> 16) == 0x0011)) {    /* 0x0009: bd55, the indexed quad draws of the live compositor */
+ 			uint32_t t;
+ 
+ 			pg->hdr = w0;

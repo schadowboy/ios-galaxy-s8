@@ -183,7 +183,7 @@ s8s_parse_slot(s8s_rd_fn rd, void * ctx, uint32_t ptr, struct s8s_prog * pg)
 		if (!ok) {
 			return;
 		}
-		if ((w0 & 0xf) == 0xf && ((w0 >> 16) == 0x0001 || (w0 >> 16) == 0x0011)) {
+		if ((w0 & 0xf) == 0xf && ((w0 >> 16) == 0x0001 || (w0 >> 16) == 0x0009 || (w0 >> 16) == 0x0011)) {    /* 0x0009: bd55, the indexed quad draws of the live compositor */
 			uint32_t t;
 
 			pg->hdr = w0;
