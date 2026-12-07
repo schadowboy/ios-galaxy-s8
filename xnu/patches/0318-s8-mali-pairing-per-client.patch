@@ -1,0 +1,63 @@
+diff --git a/iokit/Kernel/arm/S8Mali.cpp b/iokit/Kernel/arm/S8Mali.cpp
+--- a/iokit/Kernel/arm/S8Mali.cpp
++++ b/iokit/Kernel/arm/S8Mali.cpp
+@@ -202,7 +202,17 @@
+ static IOLock * gLock;
+ static uint32_t gLogOpen, gLogBO, gLogSubmit, gLogMisc;
+ static uint32_t gClients, gBuffers, gSubmits, gFailed;
+-static bool gPairOpen;                  /* a vertex/tiler job has run and its fragment job has not yet (patch 0162) */
++/*
++ * Patch 0318: "a vertex/tiler job has run and its fragment job has not yet" (patch 0162) was ONE flag for every client. With two programs
++ * on the GPU at once (backboardd's GL and the helper daemon s8gpud) a fragment job of one program found the flag set by the other
++ * program's vertex job, skipped its own "before the job" cache clean, and ran on descriptors (the clear colour is in the framebuffer
++ * descriptor) still sitting dirty in the CPU cache: the GPU used the previous colour (bd30-bd34: 1 to 7 of 200-600 clears read back the previous entry's
++ * colour, only in boots with a lot of other GPU work). The flag is now per client (fPairOpen). gShadowOpen/gShadowOwner/gCrossSkips keep the old
++ * global behaviour as a counter only: how often the old code would have skipped a sync it must not skip.
++ */
++static bool gShadowOpen;
++static const void * gShadowOwner;
++static uint32_t gCrossSkips;
+ 
+ /* rate limit: the first `first` lines, then every 1024th */
+ static inline bool
+@@ -346,6 +356,7 @@
+ 	uint32_t                fNextBuffer;
+ 	uint32_t                fSubmits;
+ 	vm_offset_t             fRingKva;               /* patch 0317: the buffer this client registered as the work ring (0: none) */
++	bool                    fPairOpen;              /* patch 0318: this client's vertex/tiler job has run and its fragment job has not yet */
+ 	bool                    fOpen;
+ 
+ 	struct mali_buffer * buffer(uint32_t handle);
+@@ -1004,8 +1015,15 @@
+ 			if (pairing < 0) {
+ 				pairing = s8mali_syncall_requested() ? 0 : 1;
+ 			}
+-			if (!pairing || !(fragment && gPairOpen)) {
+-				if (pairing && !fragment && gPairOpen) {
++			if (pairing && fragment && gShadowOpen && gShadowOwner != this) {
++				/* the old single flag would have skipped this client's "before the job" sweep because of another client's vertex job */
++				if (gCrossSkips++ < 16 || (gCrossSkips & 255) == 0) {
++					IOLog("S8MALI: 0318 cross-client pairing: this fragment job (client %p) would have skipped its sync after a vertex job of client %p (%u so far)\n",
++					    this, gShadowOwner, gCrossSkips);
++				}
++			}
++			if (!pairing || !(fragment && fPairOpen)) {
++				if (pairing && !fragment && fPairOpen) {
+ 					syncAll("after the vertex job that had no fragment job", 0, 0);
+ 				}
+ 				syncAll("before the job", list, r.submit.bo_handle_count);
+@@ -1013,9 +1031,12 @@
+ 			__asm__ volatile ("dsb sy" ::: "memory");
+ 			status = s8mali_gpu_submit(r.submit.jc, fragment, &seq);
+ 			if (pairing && !fragment) {
+-				gPairOpen = true;
++				fPairOpen = true;
++				gShadowOpen = true;
++				gShadowOwner = this;
+ 			} else {
+-				gPairOpen = false;
++				fPairOpen = false;
++				gShadowOpen = false;
+ 				syncAll("after the job", list, r.submit.bo_handle_count);
+ 			}
+ 			if (status != 0) {
