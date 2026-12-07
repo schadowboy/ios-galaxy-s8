@@ -1,0 +1,40 @@
+diff --git a/osfmk/arm64/s8_ram2.c b/osfmk/arm64/s8_ram2.c
+--- a/osfmk/arm64/s8_ram2.c
++++ b/osfmk/arm64/s8_ram2.c
+@@ -72,17 +72,30 @@
+ 	/* bit 6 (0xD0000000 +20 MiB): the first access aborts ("Unhandled implementation specific error", bd3 2026-12-07): protected, never tested or handed over */
+ 	mask &= ~(1u << 6);
+ 	s8r_test_mask &= ~mask & ~(1u << 6);
++	/*
++	 * 0324: sweetfb_flip=3 keeps its scan-out pool (0xC1000000, 8 slots of 14 MiB = up to 0xC8000000) out of the VM: bd48 panicked in pmap_enter_pv
++	 * because the pool lay inside range bit 10, and an IOBufferMemoryDescriptor of 56 MiB contiguous was not available at start-up (bd49).
++	 * Range bit 10 then starts at 0xC8000000 (64 MiB left of its 188 MiB).
++	 */
++	uint32_t flip = 0;
++	(void)PE_parse_boot_argn("sweetfb_flip", &flip, sizeof(flip));
+ 	for (uint32_t i = 0; i < S8R_MAX; i++) {
++		struct s8r_range c = s8r_candidates[i];
++
+ 		if (!(mask & (1u << i))) {
+ 			continue;
+ 		}
+-		if (s8r_count == 0 || s8r_candidates[i].pa < s8r_lo) {
+-			s8r_lo = s8r_candidates[i].pa;
++		if (i == 10 && flip == 3) {
++			c.pa = 0xC8000000ULL;
++			c.len = 0x04000000ULL;
+ 		}
+-		s8r[s8r_count++] = s8r_candidates[i];
+-		s8r_bytes += s8r_candidates[i].len;
+-		if (s8r_candidates[i].pa + s8r_candidates[i].len > end) {
+-			end = s8r_candidates[i].pa + s8r_candidates[i].len;
++		if (s8r_count == 0 || c.pa < s8r_lo) {
++			s8r_lo = c.pa;
++		}
++		s8r[s8r_count++] = c;
++		s8r_bytes += c.len;
++		if (c.pa + c.len > end) {
++			end = c.pa + c.len;
+ 		}
+ 	}
+ 	if (s8r_count != 0) {

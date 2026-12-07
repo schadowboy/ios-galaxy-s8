@@ -11,7 +11,7 @@ diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFrame
  	uint32_t            fWinSecs;           /* patch 0322: boot-arg s8win, seconds the second window stays */
  	vm_offset_t         fWinDecon, fWinRegs, fWinG0, fWinG1, fWinBuf;
  	bool                fWinOn;
-@@ -397,11 +400,40 @@
+@@ -397,11 +400,28 @@
  #if defined(DREAMLTE)
  	uint32_t flip = 0;
  	PE_parse_boot_argn("sweetfb_flip", &flip, sizeof(flip));
@@ -30,24 +30,12 @@ diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFrame
 +				fFlip = 0;
 +			}
 +			/*
-+			 * bd48 (pmap_enter_pv: unexpected PV head): the fixed pool at 0xc1000000 lies inside the 188 MiB at 0xc0400000 that s8ram2 now gives to the VM,
-+			 * so the same pages were scan-out buffers and ordinary memory. The pool is now one physically contiguous allocation below 4 GB
-+			 * (the IDMA base is 32 bit) taken from the VM itself, 14 MiB slots (a surface is 13.25 MiB), 8 slots, else 6 or 4.
++			 * bd48 (pmap_enter_pv: unexpected PV head): the old pool (21 MiB slots up to 0xcb800000) lay inside the 188 MiB at 0xc0400000 that s8ram2
++			 * gives to the VM; bd49: no 56 MiB contiguous allocation at start-up. Now 8 slots of 14 MiB (a surface is 13.25 MiB) at 0xc1000000 to
++			 * 0xc8000000, and patch 0324 starts that VM range at 0xc8000000 while sweetfb_flip=3.
 +			 */
 +			poolSlot = 14ULL << 20;
-+			IOBufferMemoryDescriptor *pd = NULL;
-+			for (poolSlots = 8; poolSlots >= 4 && pd == NULL; poolSlots -= 2) {
-+				pd = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task, kIODirectionInOut | kIOMemoryPhysicallyContiguous,
-+				    poolSlot * poolSlots, 0xFFFFF000ULL);
-+			}
-+			if (pd == NULL) {
-+				IOLog("SWEET FB: flip 3: no contiguous memory for the pool, flips off\n");
-+				fFlip = 0;
-+			} else {
-+				poolSlots += 2;
-+				pool = pd->getPhysicalAddress();
-+				IOLog("SWEET FB: flip 3: pool of %u x %llu bytes at 0x%llx from the VM\n", poolSlots, poolSlot, pool);
-+			}
++			poolSlots = 8;
 +		}
 +		if (fFlip != 0) {
 +			sweet_surface_set_scanout_pool(pool, poolSlots, poolSlot, fFlip == 3 ? fLogicalW : fWidth, fFlip == 3 ? fLogicalH : fHeight);
@@ -55,7 +43,7 @@ diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFrame
  	}
  #endif
  #if defined(DREAMLTE)
-@@ -497,6 +529,48 @@
+@@ -497,6 +517,48 @@
  	*(volatile uint32_t *)(decon + S8_DECON_SHADOW_REQ) |= S8_DECON_SHADOW_ALL;
  }
  
@@ -104,7 +92,7 @@ diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFrame
  /*
   * Zero copy: a swap whose only layer is a whole pool surface is shown by
   * pointing the IDMA at it. True if it was; false and nothing done otherwise.
-@@ -522,10 +596,17 @@
+@@ -522,10 +584,17 @@
  	if (s == NULL) {
  		return false;
  	}
@@ -123,7 +111,7 @@ diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFrame
  	if (!whole) {
  		s->release();
  		return false;
-@@ -548,13 +629,18 @@
+@@ -548,13 +617,18 @@
  		s8mali_sync_many(&va, &n, 1);   /* patch 0299: clean (and invalidate) on several cores */
  	}
  	fFlippedSeq = fSwapSeq;
@@ -145,7 +133,7 @@ diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFrame
  		(void)flipLatched(25);          /* no frame drawn into fShownPrev while it is on the panel */
  	}
  	if ((++fFlips % 1000) == 1) {
-@@ -573,7 +659,12 @@
+@@ -573,7 +647,12 @@
  		return;
  	}
  	(void)flipLatched(25);
