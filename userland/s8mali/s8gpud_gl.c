@@ -409,6 +409,18 @@ s8gl_probe_surface(uint32_t id, unsigned width, unsigned height)
 		say("S8GPUD: surface %u: no glEGLImageTargetTexture2DOES", id);
 		return;
 	}
+	{
+		/* bd62/bd63: surfaces 5 and 6 are refused without a kernel message: ask the kernel to describe the surface first */
+		struct s8mali_surface d;
+		int rc, err;
+
+		memset(&d, 0, sizeof(d));
+		d.surface = id;
+		rc = s8mali_surface(-1, &d);            /* sets handle = S8MALI_SURFACE_DESCRIBE itself: no buffer is made */
+		err = errno;
+		say("S8GPUD: surface %u describe: rc %d errno %d kr %#x size %llu row %u offset %u", id, rc, rc != 0 ? err : 0,
+		    rc != 0 ? (unsigned)s8mali_last_kr() : 0u, (unsigned long long)d.size, d.row_bytes, d.offset);
+	}
 	(void)glGetError();
 	glGenTextures(1, &texture);
 	glBindTexture(GL_TEXTURE_2D, texture);
