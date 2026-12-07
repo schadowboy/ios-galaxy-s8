@@ -1,0 +1,32 @@
+diff --git a/iokit/Kernel/arm/S8Scaler.cpp b/iokit/Kernel/arm/S8Scaler.cpp
+--- a/iokit/Kernel/arm/S8Scaler.cpp
++++ b/iokit/Kernel/arm/S8Scaler.cpp
+@@ -358,17 +358,4 @@
+ 	drv->release();
+ }
+ 
+-/*
+- * The software GPU executor (S8Agx.cpp, patch 0150) is no longer built: the user dropped that route, the phone images never enable it (no s8agx
+- * boot-arg) and it cost ~0.5 MB of the kernel payload, which must stay below 16 MiB: the ramdisk of the boot image is loaded at 0x11000000 and
+- * what the bootloader loads at 0x12000000 overwrote the XNU device tree at the end of the payload (gl29: payload 0x1002440 -> "Device tree pointer
+- * outside of device tree region" in arm_init, 2026-11-29). s8_mali_drv.c still calls S8AgxStart().
+- */
+-extern "C" void S8AgxStart(void);
+-
+-extern "C" void
+-S8AgxStart(void)
+-{
+-}
+-
+ #endif /* ARM64_BOARD_CONFIG_A5XELTE */
+diff --git a/iokit/conf/files.arm64 b/iokit/conf/files.arm64
+--- a/iokit/conf/files.arm64
++++ b/iokit/conf/files.arm64
+@@ -17,6 +17,7 @@
+ iokit/Kernel/arm/SweetFramebuffer.cpp                            optional iokitcpp
+ iokit/Kernel/arm/SweetBattery.cpp                                optional iokitcpp
+ iokit/Kernel/arm/S8Mali.cpp                                      optional iokitcpp
++iokit/Kernel/arm/S8Agx.cpp                                       optional iokitcpp
+ iokit/Kernel/arm/S8Rtc.cpp                                       optional iokitcpp
+ iokit/Kernel/arm/S8Scaler.cpp                                    optional iokitcpp
+ iokit/Kernel/arm/S8Haptic.cpp                                    optional iokitcpp
