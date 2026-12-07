@@ -1,0 +1,141 @@
+diff --git a/osfmk/conf/files b/osfmk/conf/files
+index 1e2badb..99b9dcc 100644
+--- a/osfmk/conf/files
++++ b/osfmk/conf/files
+@@ -209,6 +209,7 @@ osfmk/kern/s8_idleprobe.c	standard
+ osfmk/kern/s8_hotplug.c	standard
+ osfmk/kern/s8_coreidle.c	standard
+ osfmk/kern/s8_dpuprobe.c	standard
++osfmk/kern/s8_bursty.c	standard
+ osfmk/kern/hibernate.c		optional hibernation
+ osfmk/kern/remote_time.c        standard
+ osfmk/kern/memset_s.c		standard
+diff --git a/osfmk/kern/s8_bursty.c b/osfmk/kern/s8_bursty.c
+new file mode 100755
+index 0000000..209ed0d
+--- /dev/null
++++ b/osfmk/kern/s8_bursty.c
+@@ -0,0 +1,123 @@
++/*
++ * s8_bursty.c - a bursty load generator and wake latency meter (patch 0315)
++ *
++ * s8burn keeps eight threads spinning, so every core stays busy and the core idle policy (s8_coreidle.c) never gets to take a core offline
++ * and bring it back. Real use is bursts: a few milliseconds of work, then nothing. boot-arg s8bursty=<seconds, at most 300> starts six
++ * kernel threads at s8burstyat seconds after boot (default 25) that alternate between 20 s "quiet" phases (short bursts, long sleeps)
++ * and 20 s "busy" phases (longer bursts, short sleeps). Every thread measures how late each sleep ends (the wake latency, including the
++ * time a core that was powered off needs to come back) into a histogram; the monitor prints it every 10 s as "S8BURST:" with the phase.
++ * The threads run at default kernel priority, so they compete with iOS like a real app would. Without s8bursty nothing is started.
++ */
++#include <kern/misc_protos.h>
++#include <kern/startup.h>
++#include <kern/thread.h>
++#include <kern/clock.h>
++#include <pexpert/pexpert.h>
++
++extern void IOSleep(unsigned milliseconds);
++
++#define S8B_THREADS 6
++#define S8B_PHASE_MS 20000
++#define S8B_BINS 6
++
++static uint32_t s8b_secs, s8b_at = 25;
++static uint64_t s8b_end;
++static volatile uint32_t s8b_phase;             /* 0 quiet, 1 busy */
++static uint32_t s8b_left;
++static uint64_t s8b_hist[2][S8B_BINS];          /* per phase: late by < 0.2, 1, 3, 10, 30 ms, more */
++static uint64_t s8b_max_us[2];
++static uint64_t s8b_count[2];
++
++static uint32_t
++s8b_bin(uint64_t late_us)
++{
++	return late_us < 200 ? 0 : late_us < 1000 ? 1 : late_us < 3000 ? 2 : late_us < 10000 ? 3 : late_us < 30000 ? 4 : 5;
++}
++
++static void
++s8b_worker(void *arg, wait_result_t wr __unused)
++{
++	uint64_t seed = 0x9E3779B97F4A7C15ULL * ((uintptr_t)arg + 1);
++
++	while (mach_absolute_time() < s8b_end) {
++		const uint32_t ph = s8b_phase;
++
++		seed = seed * 6364136223846793005ULL + 1442695040888963407ULL;
++		const uint32_t busy_us = ph ? 1000 + (uint32_t)((seed >> 33) % 9000) : 100 + (uint32_t)((seed >> 33) % 1500);
++		const uint32_t sleep_ms = ph ? 2 + (uint32_t)((seed >> 20) % 18) : 100 + (uint32_t)((seed >> 20) % 400);
++		uint64_t t0 = mach_absolute_time(), spin, ns;
++
++		nanoseconds_to_absolutetime((uint64_t)busy_us * 1000, &spin);
++		while (mach_absolute_time() - t0 < spin) {
++		}
++		t0 = mach_absolute_time();
++		IOSleep(sleep_ms);
++		absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
++		const uint64_t want_us = (uint64_t)sleep_ms * 1000, got_us = ns / 1000;
++		const uint64_t late_us = got_us > want_us ? got_us - want_us : 0;
++
++		__atomic_fetch_add(&s8b_hist[ph][s8b_bin(late_us)], 1, __ATOMIC_RELAXED);
++		__atomic_fetch_add(&s8b_count[ph], 1, __ATOMIC_RELAXED);
++		uint64_t m = __atomic_load_n(&s8b_max_us[ph], __ATOMIC_RELAXED);
++
++		while (late_us > m && !__atomic_compare_exchange_n(&s8b_max_us[ph], &m, late_us, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
++		}
++	}
++	__atomic_fetch_sub(&s8b_left, 1, __ATOMIC_ACQ_REL);
++	thread_terminate_self();
++}
++
++static void
++s8b_control(void *arg __unused, wait_result_t wr __unused)
++{
++	uint64_t span;
++	thread_t th;
++	uint32_t started = 0, t = 0;
++
++	IOSleep(s8b_at * 1000);
++	nanoseconds_to_absolutetime((uint64_t)s8b_secs * NSEC_PER_SEC, &span);
++	s8b_end = mach_absolute_time() + span;
++	for (uint32_t i = 0; i < S8B_THREADS; i++) {
++		__atomic_fetch_add(&s8b_left, 1, __ATOMIC_ACQ_REL);
++		if (kernel_thread_start_priority(s8b_worker, (void *)(uintptr_t)i, 31, &th) == KERN_SUCCESS) {
++			thread_deallocate(th);
++			started++;
++		} else {
++			__atomic_fetch_sub(&s8b_left, 1, __ATOMIC_ACQ_REL);
++		}
++	}
++	printf("S8BURST: begin, %u threads for %u s, phases of %u s\n", started, s8b_secs, S8B_PHASE_MS / 1000);
++	while (__atomic_load_n(&s8b_left, __ATOMIC_ACQUIRE) != 0) {
++		IOSleep(1000);
++		t++;
++		s8b_phase = ((t * 1000) / S8B_PHASE_MS) & 1;
++		if (t % 10 == 0) {
++			for (uint32_t ph = 0; ph < 2; ph++) {
++				printf("S8BURST: t=%u s phase %s: %llu sleeps, late <0.2ms %llu <1ms %llu <3ms %llu <10ms %llu <30ms %llu more %llu, max %llu us\n", t,
++				    ph ? "busy" : "quiet", (unsigned long long)s8b_count[ph], (unsigned long long)s8b_hist[ph][0],
++				    (unsigned long long)s8b_hist[ph][1], (unsigned long long)s8b_hist[ph][2], (unsigned long long)s8b_hist[ph][3],
++				    (unsigned long long)s8b_hist[ph][4], (unsigned long long)s8b_hist[ph][5], (unsigned long long)s8b_max_us[ph]);
++			}
++		}
++	}
++	printf("S8BURST: end\n");
++	thread_terminate_self();
++}
++
++static void
++s8_bursty_init(void)
++{
++	thread_t th;
++
++	if (!PE_parse_boot_argn("s8bursty", &s8b_secs, sizeof(s8b_secs)) || s8b_secs == 0) {
++		return;
++	}
++	if (s8b_secs > 300) {
++		s8b_secs = 300;
++	}
++	PE_parse_boot_argn("s8burstyat", &s8b_at, sizeof(s8b_at));
++	if (kernel_thread_start(s8b_control, NULL, &th) == KERN_SUCCESS) {
++		thread_deallocate(th);
++	}
++}
++STARTUP(EARLY_BOOT, STARTUP_RANK_LAST, s8_bursty_init);
