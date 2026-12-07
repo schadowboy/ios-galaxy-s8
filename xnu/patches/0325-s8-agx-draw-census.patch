@@ -1,7 +1,7 @@
 diff --git a/iokit/Kernel/arm/S8Agx.cpp b/iokit/Kernel/arm/S8Agx.cpp
 --- a/iokit/Kernel/arm/S8Agx.cpp
 +++ b/iokit/Kernel/arm/S8Agx.cpp
-@@ -1649,6 +1649,57 @@
+@@ -1649,6 +1649,68 @@
  				vsok += resolveVa(draws[di].vs.entry, &q, &a) ? 1 : 0;
  				fsok += resolveVa(draws[di].fs.entry, &q, &a) ? 1 : 0;
  			}
@@ -54,6 +54,17 @@ diff --git a/iokit/Kernel/arm/S8Agx.cpp b/iokit/Kernel/arm/S8Agx.cpp
 +				    (draws[di].fs.found ? 4u : 0u) | (draws[di].fs_bind[0] != 0 ? 8u : 0u) | (draws[di].fs.npush << 16);
 +				k[14] = draws[di].fs_bind[2];           /* bd53: fragment slot pointer of the bind record, 0 if no bind record was seen */
 +				k[15] = (uint32_t)draws[di].fs.entry;   /* low half of the fragment program VA, to find out where unresolved ones point */
++				/* bd54: the quad draws have a bind record but no state record in the slot: report the two words the slot parser stopped at */
++				if (!draws[di].fs.found && draws[di].fs_bind[0] != 0) {
++					const uint64_t at = draws[di].fs.slot + 8ULL * draws[di].fs.npush;
++					int ok = 1;
++
++					k[15] = s8s_u32(streamRd, this, at, &ok);
++					k[11] = s8s_u32(streamRd, this, at + 4, &ok);
++					if (!ok) {
++						k[15] = 0xdeaddeadu;    /* the slot memory itself cannot be read */
++					}
++				}
 +				(void)s8ring_push(k);
 +			}
  			bzero(e, sizeof(e));
