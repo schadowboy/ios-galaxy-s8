@@ -1,0 +1,26 @@
+diff --git a/osfmk/arm64/arm_vm_init.c b/osfmk/arm64/arm_vm_init.c
+index 2ba3fa3..73b4cd5 100644
+--- a/osfmk/arm64/arm_vm_init.c
++++ b/osfmk/arm64/arm_vm_init.c
+@@ -363,7 +363,11 @@ typedef struct {
+ 	vm_size_t len;
+ } ptov_table_entry;
+ 
+-#define PTOV_TABLE_SIZE 8
++/*
++ * S8 (0316): 16 entries, was 8. The main bank takes two, every low bank range of s8_ram2.c one more; seven ranges (s8ram2=1807) needed nine and
++ * arm_vm_physmap_slide() panicked before the log writer existed (bd2, bd8, bd9 2026-12-07: back in recovery after 91 s, no log).
++ */
++#define PTOV_TABLE_SIZE 16
+ SECURITY_READ_ONLY_LATE(static ptov_table_entry)        ptov_table[PTOV_TABLE_SIZE];
+ SECURITY_READ_ONLY_LATE(static boolean_t)               kva_active = FALSE;
+ 
+@@ -1834,7 +1838,7 @@ init_ptpages(tt_entry_t *tt, vm_map_address_t start, vm_map_address_t end, bool
+  * space in both the aperture bound and its L1 allocation, including the
+  * ARM_LARGE_MEMORY configuration used by SWEET's non-PPL kernel.
+  */
+-#define ARM64_PHYSMAP_ALIGNMENT_PADDING (PTOV_TABLE_SIZE * ARM_TT_TWIG_SIZE)
++#define ARM64_PHYSMAP_ALIGNMENT_PADDING (8 * ARM_TT_TWIG_SIZE)  /* S8 (0316): stays the size it had with 8 entries; the low bank adds count * this on top (s8r_va) */
+ #endif
+ 
+ #if defined(SWEET) && !defined(A5XELTE)
