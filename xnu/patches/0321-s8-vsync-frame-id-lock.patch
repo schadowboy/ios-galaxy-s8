@@ -1,0 +1,86 @@
+diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -188,6 +188,8 @@
+ 	vm_offset_t         fVsyncDecon;    /* DECON_F mapping for that */
+ 	uint64_t            fVsyncSeen, fVsyncMiss;
+ 	int64_t             fVsyncErr;      /* sum of (frame-done - tick - 1 ms), timebase ticks */
++	uint32_t            fFrameId;       /* patch 0321 (sweetfb_vsync=3): the DECON FRAME_ID at the last tick */
++	uint64_t            fLockOk, fLockMiss, fLockSkip, fLockSpin, fLockSpinMax;  /* patch 0321 statistics (timebase ticks for the spins) */
+ 
+ 	static void vsyncFired(OSObject *owner, IOTimerEventSource *sender);
+ 	static void presentThread(void *arg, wait_result_t wr);
+@@ -402,8 +404,13 @@
+ 	if (vs != 0) {
+ 		fVsyncDecon = fDecon != 0 ? fDecon : ml_io_map(S8_DECON_PA, 0x1000);
+ 		if (fVsyncDecon != 0) {
+-			*(volatile uint32_t *)(fVsyncDecon + 0x40) |= (1u << 13) | 1u;
+-			fVsyncMode = vs == 2 ? 2 : 1;
++			if (vs != 3) {
++				*(volatile uint32_t *)(fVsyncDecon + 0x40) |= (1u << 13) | 1u;
++			}
++			fVsyncMode = vs == 3 ? 3 : (vs == 2 ? 2 : 1);
++			if (vs == 3) {  /* patch 0321 */
++				fFrameId = *(volatile uint32_t *)(fVsyncDecon + 0x2a0);
++			}
+ 		}
+ 	}
+ #endif
+@@ -565,6 +572,48 @@
+ {
+ 	AppleCLCD *fb = (AppleCLCD *)owner;
+ 	uint64_t now = mach_absolute_time();
++	if (fb->fVsyncMode == 3) {
++		/*
++		 * Patch 0321, sweetfb_vsync=3 (default off): the tick is phase-locked to the panel. The DECON's FRAME_ID (+0x2a0) is a free-running
++		 * counter that steps at the panel's 60 Hz (bd20: 210 steps in 3.5 s, mean 16.67 ms, not tied to our own presents). The timer fires
++		 * 0.7 ms before the next step is due, the tick spins (at most 4 ms) until FRAME_ID has moved, reports THAT time to CoreAnimation and
++		 * arms the next tick 0.7 ms before the following step: the vsync notification follows the hardware instead of a free-running clock.
++		 * If no step comes (display off) the tick keeps its own period.
++		 */
++		volatile uint32_t *fid = (volatile uint32_t *)(fb->fVsyncDecon + 0x2a0);
++		const uint64_t us = SWEET_FB_TIMEBASE_HZ / 1000000ULL;
++		const uint64_t limit = now + 4000 * us;
++		uint32_t last = fb->fFrameId, cur = last;
++		uint64_t t = now;
++
++		for (;;) {
++			t = mach_absolute_time();
++			cur = *fid;
++			if (cur != last || t >= limit) {
++				break;
++			}
++		}
++		if (cur != last) {
++			fb->fLockOk++;
++			if (cur - last > 1) {
++				fb->fLockSkip += cur - last - 1;       /* frames the tick did not see: the tick was late */
++			}
++			fb->fFrameId = cur;
++			fb->fLockSpin += t - now;
++			if (t - now > fb->fLockSpinMax) {
++				fb->fLockSpinMax = t - now;
++			}
++			now = t;
++			fb->fNextVsync = t - 700 * us;  /* the generic re-arm below adds the period */
++		} else {
++			fb->fLockMiss++;
++		}
++		if (((fb->fVsyncCount + 1) % 600) == 0) {
++			IOLog("SWEET FB: vsync lock: %llu locked, %llu missed, %llu frames skipped in %llu ticks, mean spin %llu us, max %llu us\n",
++			    fb->fLockOk, fb->fLockMiss, fb->fLockSkip, fb->fVsyncCount + 1,
++			    fb->fLockOk != 0 ? fb->fLockSpin / fb->fLockOk / us : 0, fb->fLockSpinMax / us);
++		}
++	}
+ 	uint64_t count = ++fb->fVsyncCount;
+ 	uint64_t values[6] = {
+ 		(uint32_t)count, (uint32_t)(count >> 32),
+@@ -572,7 +621,7 @@
+ 		0, 0,
+ 	};
+ 
+-	if (fb->fVsyncMode != 0) {
++	if (fb->fVsyncMode == 1 || fb->fVsyncMode == 2) {
+ 		/* Patch 0214: where is the DECON's frame-done relative to this tick? Spin at most 3 ms. */
+ 		volatile uint32_t *pend = (volatile uint32_t *)(fb->fVsyncDecon + 0x4c);
+ 		const uint64_t ms = SWEET_FB_TIMEBASE_HZ / 1000;
