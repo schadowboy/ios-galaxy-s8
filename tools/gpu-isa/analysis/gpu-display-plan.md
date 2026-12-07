@@ -77,3 +77,10 @@ Nothing here is built yet; this file is the plan.
 - Walking each fragment program from its entry with `s8f_len`: 17 reach the end marker `08 01`, 12 stop on an unknown form (several at offset 0, so there the entry is probably not the first instruction [I]).
 - The first quad program (VA low 0x20c80, same address as in bd56) is five instructions: `iter` (51), two `48` words, `st_tile` (09), end. It appears to write an interpolated value straight to the pixel [I].
 - The other two quad programs of bd56 (0x20f60, 0x21270) are not among bd57's entries and the bytes at those addresses do not decode: either the layout differs between boots or the two decoders pick entries differently. To resolve, log the census and the program bytes in the same boot.
+
+## bd59 (kernel out-v347 = 4ce2a43): all three quad shaders of the live compositor decode completely [E]
+- No panic. With the bytes before the entry logged and the start found by `s8f_start_image` (entry-112 .. entry+0), 30 of 42 fragment programs walk to the end marker. The 12 that do not are all "how 0" (no start found).
+- Quad program A (0x20c80, 5 instructions, no blend): `iter` then `st_tile`: interpolated colour to the pixel [I].
+- Quad program B (0x20f60, 16 instructions): `iter`, `texture_sample`, `ld_tile`, four `c6` arithmetic, `st_tile`: a texture blended over the destination inside the shader [I].
+- Quad program C (0x21270, 22 instructions): `ld_tile`, float immediates, arithmetic, `texture_sample`, `st_tile` [E for the list]; probably a colour/dither step [I]. Its start comes from the unverified fallback (how 3).
+- For the translator this means the GPU side needs, in order: varyings (A), 2D sampling plus destination read = framebuffer fetch (B), then C.
