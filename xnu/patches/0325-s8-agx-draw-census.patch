@@ -1,7 +1,7 @@
 diff --git a/iokit/Kernel/arm/S8Agx.cpp b/iokit/Kernel/arm/S8Agx.cpp
 --- a/iokit/Kernel/arm/S8Agx.cpp
 +++ b/iokit/Kernel/arm/S8Agx.cpp
-@@ -1649,6 +1649,46 @@
+@@ -1649,6 +1649,56 @@
  				vsok += resolveVa(draws[di].vs.entry, &q, &a) ? 1 : 0;
  				fsok += resolveVa(draws[di].fs.entry, &q, &a) ? 1 : 0;
  			}
@@ -31,9 +31,19 @@ diff --git a/iokit/Kernel/arm/S8Agx.cpp b/iokit/Kernel/arm/S8Agx.cpp
 +					const uint64_t va = w == 0 ? draws[di].fs.entry : draws[di].vs.entry;
 +					uint32_t h = 2166136261u;
 +
-+					if (resolveVa(va, &q, &a) && a >= 64) {
++					/* bd52: resolveVa() failed for the fragment programs of the quad draws; the executor reads programs through findResRegion() */
++					const uint8_t * rb;
++					const uint8_t * code = NULL;
++					uint64_t ro, rl;
++
++					if (findResRegion(va, &rb, &ro, &rl) && rl >= ro && rl - ro >= 64) {
++						code = rb + ro;
++					} else if (resolveVa(va, &q, &a) && a >= 64) {
++						code = q;
++					}
++					if (code != NULL) {
 +						for (int b = 0; b < 64; b++) {
-+							h = (h ^ q[b]) * 16777619u;
++							h = (h ^ code[b]) * 16777619u;
 +						}
 +					} else {
 +						h = 0;
@@ -42,7 +52,7 @@ diff --git a/iokit/Kernel/arm/S8Agx.cpp b/iokit/Kernel/arm/S8Agx.cpp
 +				}
 +				k[13] = (draws[di].vp_valid ? 1u : 0u) | (draws[di].index_va != 0 ? 2u : 0u) | (draws[di].sampler_va != 0 ? 0x100u : 0u);
 +				k[14] = draws[di].vp[0];
-+				k[15] = draws[di].vp[1];
++				k[15] = (uint32_t)draws[di].fs.entry;   /* low half of the fragment program VA, to find out where unresolved ones point */
 +				(void)s8ring_push(k);
 +			}
  			bzero(e, sizeof(e));
