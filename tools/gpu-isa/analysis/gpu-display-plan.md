@@ -37,3 +37,9 @@ G6. Measure: frames per second through the hook-free path, frame time split (dec
 G1 and G5 are days of work with a phone test each. G2 is a few days. G3 is the big one (weeks): the ISA decode is partial and the shader
 corpus is finite but not small (about 90 CoreAnimation functions, 25-28 fragment programs walked in one lock-screen frame). G4 is moderate.
 Nothing here is built yet; this file is the plan.
+
+## G1 result, 2026-12-07 [E] (kernel out-v331 = 2c170b6 with patch 0319; LZ4-packed payload; phone boots bd40, bd41)
+- Payload: the LZ4-packed ramdisk is about 7.5 MB (initrd 0x89000000..0x89775990); the loader unpacks the kernel segments and the boot is normal (242 s test boots). The 16 MiB window is no longer the limit for the AGX work.
+- bd40 (`s8agx=1`): the stand-in registers "AGXAcceleratorG10P_B0"; backboardd opens the user client (type 1), creates a command queue and notification queue and submits command buffers (selectors as in agx-kernel-interface.md section 11). Then a kernel panic: data abort in `s8v_find_start` (called from AGXDeviceUserClient::executeDraws <- executePasses), faulting in `___chkstk_darwin_probe`: the old CPU executor (default target process `s8mtl_test`) uses a stack frame bigger than the kernel stack. Not needed for the translator route; not fixed.
+- bd41 (`s8agx=1 s8agxexec=none s8ringtest=150 s8ringat=60`): no panic, 242 s, 175 command-buffer submits on queue 1 with 22 completion records posted (the stand-in answers Apple's driver), the daemon draws 150 of 150 clears right (avg 1.78 ms) at the same time. The stand-in's own log prints the raw command-list words ("S8AGX: L <len> <hex>"), 16,690 log lines in the boot. No `s8gl: frame` lines: with the AGX service present backboardd no longer uses the GL hook (so the screen is not drawn by the hook in these boots).
+- Next: G2 (decode-only path that turns a pass and its draws into ring entries; the executor stays off).
