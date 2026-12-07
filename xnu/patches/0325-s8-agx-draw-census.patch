@@ -1,7 +1,7 @@
 diff --git a/iokit/Kernel/arm/S8Agx.cpp b/iokit/Kernel/arm/S8Agx.cpp
 --- a/iokit/Kernel/arm/S8Agx.cpp
 +++ b/iokit/Kernel/arm/S8Agx.cpp
-@@ -1649,6 +1649,68 @@
+@@ -1649,6 +1649,96 @@
  				vsok += resolveVa(draws[di].vs.entry, &q, &a) ? 1 : 0;
  				fsok += resolveVa(draws[di].fs.entry, &q, &a) ? 1 : 0;
  			}
@@ -49,6 +49,34 @@ diff --git a/iokit/Kernel/arm/S8Agx.cpp b/iokit/Kernel/arm/S8Agx.cpp
 +						h = 0;
 +					}
 +					k[11 + w] = h;
++					/*
++					 * bd57: program addresses differ between boots, so the bytes must come from the same boot as the census. The first
++					 * draw that uses a program logs up to 768 bytes of it ("S8AGX: Q f|v <va low> h <hash> o <offset> <hex>").
++					 */
++					if (code != NULL) {
++						static uint32_t qseen[64];
++						static SInt32 qn;
++						int q0;
++
++						for (q0 = 0; q0 < 64 && qseen[q0] != (uint32_t)va; q0++) {
++						}
++						if (q0 == 64) {
++							const SInt32 at = OSIncrementAtomic(&qn);
++							const uint64_t have = findResRegion(va, &rb, &ro, &rl) && rl > ro ? rl - ro : 64;
++
++							if (at >= 0 && at < 64) {
++								qseen[at] = (uint32_t)va;
++								for (uint32_t o = 0; o < 768 && (uint64_t)o + 32 <= have; o += 32) {
++									char hex[65];
++
++									for (int b = 0; b < 32; b++) {
++										snprintf(hex + 2 * b, 3, "%02x", code[o + b]);
++									}
++									IOLog("S8AGX: Q %c %08x h %08x o %03x %s\n", w == 0 ? 'f' : 'v', (uint32_t)va, h, o, hex);
++								}
++							}
++						}
++					}
 +				}
 +				k[13] = (draws[di].vp_valid ? 1u : 0u) | (draws[di].index_va != 0 ? 2u : 0u) | (draws[di].sampler_va != 0 ? 0x100u : 0u) |
 +				    (draws[di].fs.found ? 4u : 0u) | (draws[di].fs_bind[0] != 0 ? 8u : 0u) | (draws[di].fs.npush << 16);
