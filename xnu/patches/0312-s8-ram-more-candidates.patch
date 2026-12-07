@@ -12,7 +12,7 @@ index 12474ba..08bc266 100755
  struct s8r_range {
  	uint64_t pa;
 diff --git a/osfmk/arm64/s8_ram2.c b/osfmk/arm64/s8_ram2.c
-index ea1fd7d..1900512 100755
+index ea1fd7d..20ed5a7 100755
 --- a/osfmk/arm64/s8_ram2.c
 +++ b/osfmk/arm64/s8_ram2.c
 @@ -31,6 +31,19 @@ static const struct s8r_range s8r_candidates[S8R_MAX] = {
@@ -35,7 +35,7 @@ index ea1fd7d..1900512 100755
  };
  
  SECURITY_READ_ONLY_LATE(struct s8r_range) s8r[S8R_MAX];
-@@ -48,22 +61,27 @@ s8_ram2_early(uint64_t main_size)
+@@ -48,22 +61,29 @@ s8_ram2_early(uint64_t main_size)
  	uint32_t mask = 0;
  	uint64_t end = 0;
  
@@ -50,7 +50,9 @@ index ea1fd7d..1900512 100755
  	if (!PE_parse_boot_argn("s8ram2", &mask, sizeof(mask))) {
  		return;
  	}
-+	s8r_test_mask &= ~mask;
++	/* bit 6 (0xD0000000 +20 MiB): the first access aborts ("Unhandled implementation specific error", bd3 2026-12-07): protected, never tested or handed over */
++	mask &= ~(1u << 6);
++	s8r_test_mask &= ~mask & ~(1u << 6);
  	for (uint32_t i = 0; i < S8R_MAX; i++) {
  		if (!(mask & (1u << i))) {
  			continue;
@@ -68,7 +70,20 @@ index ea1fd7d..1900512 100755
  	}
  	if (s8r_count != 0) {
  		s8r_span = end - s8r_lo;
-@@ -172,7 +190,6 @@ s8_ram2_init(void)
+@@ -135,7 +155,11 @@ s8r_pass(int write, const char *what)
+ static void
+ s8r_test_thread(void *arg __unused, wait_result_t wr __unused)
+ {
+-	IOSleep(15000);
++	/* s8ramtestat=<seconds> (default 60): a range that aborts takes the kernel down, so the other tests get their time first */
++	uint32_t at = 60;
++
++	(void)PE_parse_boot_argn("s8ramtestat", &at, sizeof(at));
++	IOSleep(at * 1000);
+ 	printf("S8RAM: test of the low bank, mask 0x%x\n", s8r_test_mask);
+ 	(void)s8r_pass(1, "write");
+ 	(void)s8r_pass(0, "verify 1");
+@@ -172,7 +196,6 @@ s8_ram2_init(void)
  		if (kernel_thread_start(s8r_test_thread, NULL, &th) == KERN_SUCCESS) {
  			thread_deallocate(th);
  		}

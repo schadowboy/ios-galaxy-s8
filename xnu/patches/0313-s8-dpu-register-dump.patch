@@ -12,10 +12,10 @@ index 6d0d9f8..1e2badb 100644
  osfmk/kern/memset_s.c		standard
 diff --git a/osfmk/kern/s8_dpuprobe.c b/osfmk/kern/s8_dpuprobe.c
 new file mode 100755
-index 0000000..16eaa22
+index 0000000..bb33ea0
 --- /dev/null
 +++ b/osfmk/kern/s8_dpuprobe.c
-@@ -0,0 +1,139 @@
+@@ -0,0 +1,140 @@
 +/*
 + * s8_dpuprobe.c - read-only dump of the live display pipeline (patch 0313)
 + *
@@ -51,7 +51,8 @@ index 0000000..16eaa22
 +	{ "DPP3", 0x12854000ULL, 0x100 }, { "DPP4", 0x12855000ULL, 0x100 }, { "DPP5", 0x12890000ULL, 0x100 },
 +	{ "IDMA0", 0x128b1000ULL, 0x100 }, { "IDMA1", 0x128b2000ULL, 0x100 }, { "IDMA2", 0x128b3000ULL, 0x100 },
 +	{ "IDMA3", 0x128b4000ULL, 0x100 }, { "IDMA4", 0x128b5000ULL, 0x100 }, { "IDMA5", 0x128b7000ULL, 0x100 },
-+	{ "SYSMMU0", 0x12900000ULL, 0x80 }, { "SYSMMU1", 0x12910000ULL, 0x80 }, { "SYSMMU2", 0x12920000ULL, 0x80 },
++	/* bd4 (2026-12-07): a read of SYSMMU0 +0x8 is a data abort (only CTRL +0x0 and CFG +0x4 may be read, as in the loader probe) */
++	{ "SYSMMU0", 0x12900000ULL, 0x8 }, { "SYSMMU1", 0x12910000ULL, 0x8 }, { "SYSMMU2", 0x12920000ULL, 0x8 },
 +};
 +#define S8D_NBLK (sizeof(s8d_blks) / sizeof(s8d_blks[0]))
 +#define S8D_WORDS 0xC0          /* 0x300 / 4 */
