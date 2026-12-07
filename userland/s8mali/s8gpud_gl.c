@@ -223,6 +223,15 @@ s8gl_clear(uint32_t rgba, uint32_t *got)
 	glClear(GL_COLOR_BUFFER_BIT);
 	glFinish();
 	glReadPixels(S8GL_SIZE / 2, S8GL_SIZE / 2, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, &px);
+	if (px != rgba) {
+		/* bd30: the very first clear read back 0. Read again, and from a corner, to tell a lost clear from a late one */
+		uint32_t again = 0, corner = 0;
+
+		glFinish();
+		glReadPixels(S8GL_SIZE / 2, S8GL_SIZE / 2, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, &again);
+		glReadPixels(1, 1, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, &corner);
+		say("S8GPUD: wanted %08x, first read %08x, second read %08x, corner %08x", rgba, px, again, corner);
+	}
 	*got = px;
 	return 1;
 }
