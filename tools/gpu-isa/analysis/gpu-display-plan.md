@@ -61,3 +61,7 @@ Nothing here is built yet; this file is the plan.
 - Two kinds of draw repeat: (a) kind 1, primitive 6, 6 vertices (quads), blend 0 or 1, in passes 0-3, viewport translate/scale 440ca000 (562.5, i.e. the 1125 wide target); vertex programs 8f424256, bec5bb39, 4d20c553; (b) kind 0, 25 vertices (indexed), blend 1, passes 6 and 10, viewport 43c20000 (388), fragment programs f63c5c73, f6e65fe4, 925756cd, vertex program 99cb37d4.
 - Gap found: all quad draws of kind (a) have fragment hash 0: `resolveVa(fs.entry)` fails for them (fragment program mapped for 105 of 219 draws, vertex for 177). The decoder's fragment entry for this draw form is wrong or points outside the mapped resources. This blocks translating them and is the next thing to fix.
 - The census is of the first seconds of a boot (the screen redraws rarely); a clock tick or a touch is needed for a full lock-screen frame.
+
+## bd53 (kernel out-v342 = 3ceea2d): the quad draws have no fragment program in the decoder [E]
+- 262 draws, still 7 / 5 distinct hashes. For every quad draw (kind 1, 6 vertices) the last ring word, the low half of `fs.entry`, is 0: `s8s_scan` never found a fragment program for this draw form, so it is a decoder gap and not an address-mapping problem. The 25-vertex draws have fragment entries (low halves 0x2e7f0, 0x2ea70, 0x2ec30).
+- Next: find how the kind-1 draws bind their fragment state (the LOAD5 `c0` record the decoder expects is apparently absent or has another form) from a stream dump of one of these passes.
