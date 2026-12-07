@@ -1,7 +1,7 @@
 diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
 --- a/iokit/Kernel/arm/SweetFramebuffer.cpp
 +++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
-@@ -193,6 +193,9 @@
+@@ -195,6 +195,9 @@
  
  	static void vsyncFired(OSObject *owner, IOTimerEventSource *sender);
  	void winTest(bool on);                  /* patch 0322 */
@@ -11,7 +11,7 @@ diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFrame
  	uint32_t            fWinSecs;           /* patch 0322: boot-arg s8win, seconds the second window stays */
  	vm_offset_t         fWinDecon, fWinRegs, fWinG0, fWinG1, fWinBuf;
  	bool                fWinOn;
-@@ -388,11 +391,19 @@
+@@ -397,11 +400,19 @@
  #if defined(DREAMLTE)
  	uint32_t flip = 0;
  	PE_parse_boot_argn("sweetfb_flip", &flip, sizeof(flip));
@@ -34,7 +34,7 @@ diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFrame
  	}
  #endif
  #if defined(DREAMLTE)
-@@ -488,6 +499,48 @@
+@@ -497,6 +508,48 @@
  	*(volatile uint32_t *)(decon + S8_DECON_SHADOW_REQ) |= S8_DECON_SHADOW_ALL;
  }
  
@@ -83,7 +83,7 @@ diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFrame
  /*
   * Zero copy: a swap whose only layer is a whole pool surface is shown by
   * pointing the IDMA at it. True if it was; false and nothing done otherwise.
-@@ -513,10 +566,17 @@
+@@ -522,10 +575,17 @@
  	if (s == NULL) {
  		return false;
  	}
@@ -102,10 +102,10 @@ diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFrame
  	if (!whole) {
  		s->release();
  		return false;
-@@ -534,13 +594,18 @@
- 		return false;
+@@ -548,13 +608,18 @@
+ 		s8mali_sync_many(&va, &n, 1);   /* patch 0299: clean (and invalidate) on several cores */
  	}
- 	clean_dcache((vm_offset_t)kva, s->bytesPerRow * s->height, FALSE);
+ 	fFlippedSeq = fSwapSeq;
 -	uint32_t src = fHeight << 16 | (s->bytesPerRow / 4);
 -	s8_flip_write(fIdma, fDecon, s->scanoutPhys, src);
 +	uint32_t src = (fFlip == 3 ? fLogicalH : fHeight) << 16 | (s->bytesPerRow / 4);
@@ -124,7 +124,7 @@ diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFrame
  		(void)flipLatched(25);          /* no frame drawn into fShownPrev while it is on the panel */
  	}
  	if ((++fFlips % 1000) == 1) {
-@@ -559,7 +624,12 @@
+@@ -573,7 +638,12 @@
  		return;
  	}
  	(void)flipLatched(25);
