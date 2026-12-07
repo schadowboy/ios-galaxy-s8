@@ -112,10 +112,10 @@ index 99b9dcc..93935ae 100644
  osfmk/kern/memset_s.c		standard
 diff --git a/osfmk/kern/s8_ring.c b/osfmk/kern/s8_ring.c
 new file mode 100755
-index 0000000..5cde340
+index 0000000..7650404
 --- /dev/null
 +++ b/osfmk/kern/s8_ring.c
-@@ -0,0 +1,172 @@
+@@ -0,0 +1,178 @@
 +/*
 + * s8_ring.c - work ring between the kernel and the helper daemon s8gpud (patch 0317)
 + *
@@ -148,10 +148,11 @@ index 0000000..5cde340
 +
 +struct s8ring_ent {
 +	uint64_t seq;
++	uint64_t ts;                            /* mach_absolute_time() when the producer pushed it (the daemon times push to consume) */
 +	uint32_t kind;                          /* 1: clear the surface to rgba */
 +	uint32_t rgba;
 +	uint32_t surface, width, height;
-+	uint32_t pad[9];
++	uint32_t pad[7];
 +};
 +
 +static volatile int s8ring_lock;
@@ -206,19 +207,24 @@ index 0000000..5cde340
 +{
 +	static const uint32_t colours[4] = { 0xff0000ffu, 0xff00ff00u, 0xffff0000u, 0xffffffffu };
 +	struct s8ring_ent e;
-+	uint32_t i;
++	uint32_t i, ms = 200;
 +
++	(void)PE_parse_boot_argn("s8ringms", &ms, sizeof(ms));  /* gap between entries, default 200 ms; 0: as fast as the ring takes them */
 +	for (i = 1; i <= s8ring_test_n; i++) {
 +		bzero(&e, sizeof(e));
 +		e.seq = i;
 +		e.kind = 1;
 +		e.rgba = colours[i & 3];
++		e.ts = mach_absolute_time();
 +		while (s8ring_push(&e) != 0) {          /* full or not registered: wait for the daemon */
-+			IOSleep(20);
++			IOSleep(1);
++			e.ts = mach_absolute_time();
 +		}
-+		IOSleep(200);
++		if (ms > 0) {
++			IOSleep(ms);
++		}
 +	}
-+	IOSleep(500);
++	IOSleep(1500);
 +	s8ring_lk();
 +	printf("S8RING: producer done, pushed %u, was full %u times, daemon tail %u of head %u\n", s8ring_pushed, s8ring_full,
 +	    s8ring_h != NULL ? s8ring_h->tail : 0, s8ring_h != NULL ? s8ring_h->head : 0);

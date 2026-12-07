@@ -11,6 +11,7 @@
  * "S8GPUD: <what>" lines; the last one is "S8GPUD: ring test PASS" or "S8GPUD: ring test FAIL ...". NOT built or run yet (2026-12-07).
  */
 #include <errno.h>
+#include <mach/mach_time.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -42,8 +43,9 @@ struct ring_hdr {
 };
 struct ring_ent {
 	uint64_t seq;
+	uint64_t ts;            /* mach_absolute_time() at the kernel's push */
 	uint32_t kind, rgba, surface, width, height;
-	uint32_t pad[9];
+	uint32_t pad[7];
 };
 
 static FILE *logf;
@@ -80,9 +82,11 @@ main(int argc, char **argv)
 	struct mali_ring rq;
 	struct ring_hdr *h;
 	uint32_t tail = 0, seen = 0, bad = 0;
-	uint64_t want = 1;
+	uint64_t want = 1, lat_n = 0, lat_sum = 0, lat_max = 0, lat_min = ~0ULL, lat_bin[7] = { 0, 0, 0, 0, 0, 0, 0 };
+	mach_timebase_info_data_t tb;
 	time_t last = time(NULL);
 
+	mach_timebase_info(&tb);
 	logf = fopen("/var/mobile/s8gpud.log", "a");
 	if (logf == NULL) {
 		logf = fopen("/tmp/s8gpud.log", "a");
@@ -131,6 +135,15 @@ main(int argc, char **argv)
 				bad++;
 				say("S8GPUD: entry %u wrong: seq %llu (wanted %llu) kind %u", tail, (unsigned long long)e->seq, (unsigned long long)want, e->kind);
 			}
+			if (e->ts != 0) {       /* push to consume, microseconds, same clock as the kernel's stamp */
+				const uint64_t d = (mach_absolute_time() - e->ts) * tb.numer / tb.denom / 1000;
+
+				lat_n++;
+				lat_sum += d;
+				lat_max = d > lat_max ? d : lat_max;
+				lat_min = d < lat_min ? d : lat_min;
+				lat_bin[d < 100 ? 0 : d < 500 ? 1 : d < 1000 ? 2 : d < 2000 ? 3 : d < 5000 ? 4 : d < 20000 ? 5 : 6]++;
+			}
 			want = e->seq + 1;
 			tail++;
 			h->tail = tail;
@@ -142,6 +155,10 @@ main(int argc, char **argv)
 		}
 	}
 	say("S8GPUD: consumed %u entries, %u wrong, last seq %llu", seen, bad, (unsigned long long)(want - 1));
+	say("S8GPUD: push to consume %llu entries: min %llu avg %llu max %llu us; <100us %llu <500 %llu <1ms %llu <2ms %llu <5ms %llu <20ms %llu more %llu",
+	    (unsigned long long)lat_n, (unsigned long long)(lat_n ? lat_min : 0), (unsigned long long)(lat_n ? lat_sum / lat_n : 0),
+	    (unsigned long long)lat_max, (unsigned long long)lat_bin[0], (unsigned long long)lat_bin[1], (unsigned long long)lat_bin[2],
+	    (unsigned long long)lat_bin[3], (unsigned long long)lat_bin[4], (unsigned long long)lat_bin[5], (unsigned long long)lat_bin[6]);
 	say(seen > 0 && bad == 0 ? "S8GPUD: ring test PASS" : "S8GPUD: ring test FAIL");
 	return seen > 0 && bad == 0 ? 0 : 1;
 }
