@@ -1,0 +1,201 @@
+diff --git a/osfmk/conf/files b/osfmk/conf/files
+index 1654084..6d0d9f8 100644
+--- a/osfmk/conf/files
++++ b/osfmk/conf/files
+@@ -207,6 +207,7 @@ osfmk/kern/s8_schedstat.c	standard
+ osfmk/kern/s8_loaderlog.c	standard
+ osfmk/kern/s8_idleprobe.c	standard
+ osfmk/kern/s8_hotplug.c	standard
++osfmk/kern/s8_coreidle.c	standard
+ osfmk/kern/hibernate.c		optional hibernation
+ osfmk/kern/remote_time.c        standard
+ osfmk/kern/memset_s.c		standard
+diff --git a/osfmk/kern/s8_coreidle.c b/osfmk/kern/s8_coreidle.c
+new file mode 100755
+index 0000000..487175b
+--- /dev/null
++++ b/osfmk/kern/s8_coreidle.c
+@@ -0,0 +1,183 @@
++/*
++ * s8_coreidle.c - deep idle by core hotplug (patch 0311)
++ *
++ * hw-04-idle.md hp6: a Cortex-A53 core can be taken offline with processor_exit() (PSCI CPU_OFF), powered off through its PMU
++ * CONFIGURATION register and started again with processor_start() in well under a millisecond. This is the policy on top: boot-arg
++ * s8coreidle=<ms> (0 = off) starts a thread bound to cpu 0 that samples the cores every 50 ms. An online A53 (cpu 5..7; cpu 4 is the
++ * loader's parked core and stays) that has been idle for <ms> milliseconds goes offline; when every online core is busy for two
++ * samples in a row the lowest offline core is started again. Every transition is logged as "S8IDLE:" with timings, and a summary
++ * line every 10 s shows the offline core-seconds.
++ */
++#include <kern/misc_protos.h>
++#include <kern/startup.h>
++#include <kern/thread.h>
++#include <kern/processor.h>
++#include <kern/sched_prim.h>
++#include <kern/clock.h>
++#include <pexpert/pexpert.h>
++
++extern void IOSleep(unsigned milliseconds);
++extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
++extern int s8_hotplug_allowed;                  /* osfmk/kern/s8_hotplug.c: lets ml_cpu_can_exit() / SweetCPU take the offline path */
++
++#define S8CI_FIRST 5
++#define S8CI_LAST  7
++#define S8CI_TICK_MS 50
++
++static uint32_t s8ci_ms;
++static volatile uint8_t *s8ci_pmu;
++static uint32_t s8ci_idle_ms[8];
++static uint32_t s8ci_off_ms[8];         /* total offline time */
++static uint32_t s8ci_ep_ms[8];          /* current offline episode */
++static uint32_t s8ci_exits, s8ci_starts;
++
++static uint64_t
++s8ci_us(uint64_t t0)
++{
++	uint64_t ns;
++
++	absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
++	return ns / 1000;
++}
++
++static bool
++s8ci_online(processor_t p)
++{
++	return p->state == PROCESSOR_RUNNING || p->state == PROCESSOR_IDLE || p->state == PROCESSOR_DISPATCHING;
++}
++
++static bool
++s8ci_idle(processor_t p)
++{
++	thread_t t = p->active_thread;
++
++	return t == THREAD_NULL || t == p->idle_thread || p->state == PROCESSOR_IDLE;
++}
++
++static volatile uint32_t *
++s8ci_cfg(uint32_t cpu)
++{
++	return (volatile uint32_t *)(s8ci_pmu + 0x2000 + ((cpu >= 4 ? 1 : 0) * 4 + (cpu & 3)) * 0x80);
++}
++
++static void
++s8ci_offline(uint32_t cpu)
++{
++	processor_t p = processor_array[cpu];
++	uint64_t t0 = mach_absolute_time();
++	kern_return_t kr = processor_exit_reason(p, REASON_SYSTEM, 0);
++	uint64_t exit_us = s8ci_us(t0);
++
++	if (kr != KERN_SUCCESS) {
++		printf("S8IDLE: cpu %u exit failed rc %d\n", cpu, kr);
++		s8ci_idle_ms[cpu] = 0;
++		return;
++	}
++	/* PSCI CPU_OFF leaves the core in standby; cut the power like pmucal does (hw-04-idle.md hp5/hp6) */
++	volatile uint32_t *cfg = s8ci_cfg(cpu);
++
++	*cfg &= ~0xfu;
++	__builtin_arm_dsb(DSB_SY);
++	IOSleep(2);
++	s8ci_exits++;
++	printf("S8IDLE: cpu %u offline (idle %u ms), exit %llu us, PMU cfg 0x%x status 0x%x\n", cpu, s8ci_idle_ms[cpu],
++	    (unsigned long long)exit_us, cfg[0], cfg[1]);
++	s8ci_idle_ms[cpu] = 0;
++	s8ci_ep_ms[cpu] = 0;
++}
++
++static void
++s8ci_online_cpu(uint32_t cpu, uint32_t off_ms)
++{
++	processor_t p = processor_array[cpu];
++	uint64_t t0 = mach_absolute_time();
++	kern_return_t kr = processor_start_reason(p, REASON_SYSTEM, 0);
++	uint64_t start_us = s8ci_us(t0);
++	uint32_t waited = 0;
++
++	while (kr == KERN_SUCCESS && !s8ci_online(p) && waited < 500) {
++		IOSleep(1);
++		waited++;
++	}
++	s8ci_starts++;
++	printf("S8IDLE: cpu %u online again after %u ms off, start rc %d %llu us, running after %u ms more (state %d)\n", cpu, off_ms, kr,
++	    (unsigned long long)start_us, waited, (int)p->state);
++	s8ci_idle_ms[cpu] = 0;
++}
++
++static void
++s8ci_thread(void *arg __unused, wait_result_t wr __unused)
++{
++	uint32_t pressure = 0, ticks = 0;
++
++	IOSleep(30000);
++	s8ci_pmu = (volatile uint8_t *)ml_io_map(0x16480000UL, 0x10000);
++	thread_bind(processor_array[0]);
++	thread_block(THREAD_CONTINUE_NULL);
++	printf("S8IDLE: running on cpu %d, offline after %u ms idle\n", cpu_number(), s8ci_ms);
++	for (;;) {
++		IOSleep(S8CI_TICK_MS);
++		ticks++;
++		uint32_t online = 0, busy = 0, offmask = 0;
++
++		for (uint32_t c = 0; c < 8; c++) {
++			processor_t p = processor_array[c];
++
++			if (p == PROCESSOR_NULL) {
++				continue;
++			}
++			if (!s8ci_online(p)) {
++				if (p->state == PROCESSOR_OFF_LINE) {
++					offmask |= 1u << c;
++					s8ci_off_ms[c] += S8CI_TICK_MS;
++					s8ci_ep_ms[c] += S8CI_TICK_MS;
++				}
++				continue;
++			}
++			online++;
++			if (s8ci_idle(p)) {
++				s8ci_idle_ms[c] += S8CI_TICK_MS;
++			} else {
++				busy++;
++				s8ci_idle_ms[c] = 0;
++			}
++		}
++		pressure = (busy >= online) ? pressure + 1 : 0;
++		if (pressure >= 2 && offmask != 0) {
++			uint32_t c = (uint32_t)__builtin_ctz(offmask);
++
++			pressure = 0;
++			s8ci_online_cpu(c, s8ci_ep_ms[c]);
++		} else {
++			for (uint32_t c = S8CI_LAST; c >= S8CI_FIRST; c--) {
++				processor_t p = processor_array[c];
++
++				if (p != PROCESSOR_NULL && s8ci_online(p) && s8ci_idle_ms[c] >= s8ci_ms) {
++					s8ci_offline(c);
++					break;
++				}
++			}
++		}
++		if (ticks % (10000 / S8CI_TICK_MS) == 0) {
++			printf("S8IDLE: summary: online %u, offline mask 0x%x, exits %u, starts %u, offline seconds cpu5 %u cpu6 %u cpu7 %u\n", online,
++			    offmask, s8ci_exits, s8ci_starts, s8ci_off_ms[5] / 1000, s8ci_off_ms[6] / 1000, s8ci_off_ms[7] / 1000);
++		}
++	}
++}
++
++static void
++s8_coreidle_init(void)
++{
++	uint32_t v = 0;
++	thread_t th;
++
++	if (!PE_parse_boot_argn("s8coreidle", &v, sizeof(v)) || v == 0) {
++		return;
++	}
++	s8ci_ms = v;
++	s8_hotplug_allowed = 1;
++	if (kernel_thread_start(s8ci_thread, NULL, &th) == KERN_SUCCESS) {
++		thread_deallocate(th);
++	}
++}
++STARTUP(EARLY_BOOT, STARTUP_RANK_LAST, s8_coreidle_init);
