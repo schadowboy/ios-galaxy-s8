@@ -96,3 +96,9 @@ Nothing here is built yet; this file is the plan.
 - s8gpud's two self-test programs (hand-assembled AGX encodings, translated by core/s8gfx_xlate.h on the phone) both give the expected pixel: constant store ff4080ff, destination read plus multiply ff286464. glError 0.
 - Not yet shown: Apple's compositor programs on the Mali with their real varyings, uniforms and textures; nothing from this path reaches the screen.
 - Next: the draw data. The ring entries must carry the draw's vertex output (or the vertex program and its buffers), the fragment uniforms and the texture descriptors and addresses, and the daemon needs the texel memory.
+
+## bd61 (kernel out-v348 = 1561f32, root v67): Apple's compositor shaders run on the Mali [E, device]
+- No panic. The kernel sends each fragment program to s8gpud (kind-4 ring entries); the daemon translates it on the phone, compiles it with Panfrost and compares 16 random pixels with the interpreter.
+- 18 programs arrived: 3 match with difference 0 (quad programs A, B and C), 0 differ, 0 compile failures, 15 not translated (7 stop at opcode `0e` = integer add after `a2`, 8 start on zero bytes: no real start found).
+- Compile plus link takes 28 to 40 ms per program on the Mali: programs must be compiled once and cached, never per frame.
+- Still not shown: real varyings, uniforms and textures of the draws; nothing from this path reaches the screen.
