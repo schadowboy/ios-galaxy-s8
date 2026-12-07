@@ -1,8 +1,8 @@
 diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFramebuffer.cpp
 --- a/iokit/Kernel/arm/SweetFramebuffer.cpp
 +++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
-@@ -190,6 +190,10 @@
- 	int64_t             fVsyncErr;      /* sum of (frame-done - tick - 1 ms), timebase ticks */
+@@ -192,6 +192,10 @@
+ 	uint64_t            fLockOk, fLockMiss, fLockSkip, fLockSpin, fLockSpinMax;  /* patch 0321 statistics (timebase ticks for the spins) */
  
  	static void vsyncFired(OSObject *owner, IOTimerEventSource *sender);
 +	void winTest(bool on);                  /* patch 0322 */
@@ -12,7 +12,7 @@ diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFrame
  	static void presentThread(void *arg, wait_result_t wr);
  
  public:
-@@ -407,6 +411,7 @@
+@@ -414,6 +418,7 @@
  		}
  	}
  #endif
@@ -20,7 +20,7 @@ diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFrame
  	fVsyncPeriod = SWEET_FB_TIMEBASE_HZ * SWEET_FB_VSYNC_US / 1000000ULL;
  	fNextVsync = mach_absolute_time() + fVsyncPeriod;
  	fVsync->wakeAtTime(fNextVsync);
-@@ -560,12 +565,123 @@
+@@ -567,6 +572,110 @@
  void AppleCLCD::flipHome(void) { }
  #endif
  
@@ -131,8 +131,9 @@ diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFrame
  void
  AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
  {
- 	AppleCLCD *fb = (AppleCLCD *)owner;
- 	uint64_t now = mach_absolute_time();
+@@ -615,6 +724,13 @@
+ 		}
+ 	}
  	uint64_t count = ++fb->fVsyncCount;
 +	if (fb->fWinSecs != 0) {        /* patch 0322 */
 +		if (count == 1800) {
