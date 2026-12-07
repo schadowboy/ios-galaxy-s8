@@ -1,0 +1,50 @@
+diff --git a/iokit/Kernel/arm/S8Agx.cpp b/iokit/Kernel/arm/S8Agx.cpp
+--- a/iokit/Kernel/arm/S8Agx.cpp
++++ b/iokit/Kernel/arm/S8Agx.cpp
+@@ -1649,6 +1649,46 @@
+ 				vsok += resolveVa(draws[di].vs.entry, &q, &a) ? 1 : 0;
+ 				fsok += resolveVa(draws[di].fs.entry, &q, &a) ? 1 : 0;
+ 			}
++			/*
++			 * Patch 0325: one kind-3 entry per draw, the census of what the live compositor really draws: seq, ts, kind 3, then pad words:
++			 * e[5] pass index, e[6] draw index, e[7] vertex or index count, e[8] primitive code, e[9] draw kind, e[10] blend flag (hypothesis),
++			 * e[11] hash of the first 64 bytes of the fragment program (0 if not mapped), e[12] same for the vertex program,
++			 * e[13] bit 0 viewport valid, bit 1 indexed draw, bits 8..15 sampler words known, e[14], e[15] viewport translate x / scale x (float bits).
++			 * The hash covers only a program's first 64 bytes (its length is not known here), good enough to count distinct programs.
++			 */
++			for (int di = 0; di < nd && di < 32; di++) {
++				uint32_t k[16];
++				uint8_t * q;
++				uint64_t a;
++
++				bzero(k, sizeof(k));
++				*(uint64_t *)&k[0] = (uint64_t)(uint32_t)OSIncrementAtomic((SInt32 *)&seqno) + 1;
++				*(uint64_t *)&k[2] = mach_absolute_time();
++				k[4] = 3;
++				k[5] = (uint32_t)pi;
++				k[6] = (uint32_t)di;
++				k[7] = draws[di].count;
++				k[8] = draws[di].prim;
++				k[9] = draws[di].kind;
++				k[10] = draws[di].blend;
++				for (int w = 0; w < 2; w++) {
++					const uint64_t va = w == 0 ? draws[di].fs.entry : draws[di].vs.entry;
++					uint32_t h = 2166136261u;
++
++					if (resolveVa(va, &q, &a) && a >= 64) {
++						for (int b = 0; b < 64; b++) {
++							h = (h ^ q[b]) * 16777619u;
++						}
++					} else {
++						h = 0;
++					}
++					k[11 + w] = h;
++				}
++				k[13] = (draws[di].vp_valid ? 1u : 0u) | (draws[di].index_va != 0 ? 2u : 0u) | (draws[di].sampler_va != 0 ? 0x100u : 0u);
++				k[14] = draws[di].vp[0];
++				k[15] = draws[di].vp[1];
++				(void)s8ring_push(k);
++			}
+ 			bzero(e, sizeof(e));
+ 			*(uint64_t *)&e[0] = (uint64_t)(uint32_t)OSIncrementAtomic((SInt32 *)&seqno) + 1;
+ 			*(uint64_t *)&e[2] = mach_absolute_time();
