@@ -78,3 +78,8 @@ Status: nothing built, run or flashed.
 - Window blocks at DECON+0x1000+w*0x30: windows 0-4 read 0x300 / 0x1 (idle), window 5 reads 0x102 with +0xfc 0xb8f059f (position/size 1440 x 2960) and +0x100 0xff (alpha): exactly one window is live, the one S-Boot set up. [E]
 - IDMA0 is the scanning channel: base 0xcc000000 (the boot framebuffer), source size 0xb9005a0, IN_CON +0x8 0x2000000; IDMA1-4 are idle (+0x4 0x1f6, no base), DPP0 +0x0 0x4 enabled, DPP1-5 only +0x4 0x42. [E] So a multi-window path has five unused channels for layer surfaces, and the live window's alpha/blend setup is known; still missing: the SYSMMU state (not reached) and what changes while frames go out (second pass, not reached).
 - The panic was in the probe, not the display: ml_io_map ran out of mapping space on its 14th 16 KiB map (one per register block). Fixed: seven maps made once.
+
+## 2026-12-07 later: complete dump and changed registers (bd10/bd11, kernel out-v324)
+- SYSMMU0, 1, 2 read the same: CTRL +0x0 = 0x4, CFG +0x4 = 0x20000 (other registers abort on read). IDMA5 differs from IDMA0-4: +0x4 0x3ff6, +0x4c 0x2000000, +0x60/+0x64 0x44444444 (a different register layout, the "sixth DPP"). [E]
+- Over 2 s on a static screen the only registers that changed: DECON +0x2a0 (0xdf6 -> 0xe78 / 0xe79, looks like a frame or pixel counter) and IDMA0 +0x0 (0x0 -> 0x4: the enable/update register pulses). The IDMA0 base register +0x40 (0xcc000000) and the window registers did NOT change. [E]
+- Next for a multi-window path: the register meaning of window enable, IDMA/DPP channel enable and the window-to-channel map (DECON +0x230 reads 0xb1) is not known from these dumps alone; the Samsung dpu driver sources (exynos8895 decon_reg / dpp_reg) would give it.

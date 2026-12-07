@@ -12,7 +12,7 @@ diff --git a/pexpert/gen/bootargs.c b/pexpert/gen/bootargs.c
 + * disk arguments stay on the boot line: the kernel does not read them.
 + */
 +static char s8_defaults[] =
-+    "s8mali_drv=1 s8dvfs=1 s8dvfs_ms=100 s8dvfs_big=2314 s8gpudvfs=1 s8gputmu=1 s8ram2=1807s8panicwait=30 s8touch2=2 s8wifi=6 s8bt=2 s8bg_little=1 s8coreidle=1500 "
++    "s8mali_drv=1 s8dvfs=1 s8dvfs_ms=100 s8dvfs_big=2314 s8gpudvfs=1 s8gputmu=1 s8ram2=1983 s8panicwait=30 s8touch2=2 s8wifi=6 s8bt=2 s8bg_little=1 s8coreidle=1500 "
 +    "sweetfb_hz=60 sweetfb_async=1 s8_inject=/usr/local/lib/libs8gl.dylib:backboardd";
 +/* The unified debug set: all of these are logging only. Switched off by s8debug=0 on the boot line. */
 +static char s8_debug_defaults[] = "sweetfb_fpslog=1 s8sched=600 s8loaderlog=1";
