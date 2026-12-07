@@ -54,6 +54,7 @@ static FILE *logf;
 static int gfd = -1;
 
 int s8gl_start(void);                           /* s8gpud_gl.c */
+void s8ram_start(void);                         /* s8gpud_ram.c */
 int s8gl_clear(uint32_t rgba, uint32_t *got);
 
 void
@@ -134,6 +135,7 @@ main(int argc, char **argv)
 		const uint64_t g0 = mach_absolute_time();
 
 		gl_ok = s8gl_start();
+		s8ram_start();
 		say("S8GPUD: Mesa start %s after %llu ms", gl_ok ? "ok" : "FAILED", (unsigned long long)((mach_absolute_time() - g0) * tb.numer / tb.denom / 1000000));
 	}
 	for (;;) {
