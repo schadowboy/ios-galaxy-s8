@@ -22,3 +22,6 @@ A launchd daemon of our own ("s8gpud", not an Apple process, so nothing is injec
 - Latency: ring wake-up and cache flushes between kernel and daemon (the GPU is not coherent; SUBMIT already cleans/invalidates) must not add to the 61 ms frame time. Measure in milestone 2.
 
 Next action when the user says go: milestone 1.
+
+## Correction (same day, after reading userland/s8mali/s8gl_test.c)
+Milestone 1 is mostly there already: s8gl_test is a standalone program (header: no window server, "a launchd daemon gets a small fatal per-task memory limit", it raises its own memorystatus limit) that draws through Mesa/panfrost on the Mali and checks the pixels. What is NOT there is a daemon that stays up and an input from the kernel. So the first real step is milestone 2 (kernel ring + synthetic producer + daemon consumer), which is kernel work in the AGX stand-in and needs a Mac build plus a test boot, and a root image change only for the daemon plist.
