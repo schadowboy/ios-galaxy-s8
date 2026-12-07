@@ -20,7 +20,7 @@ diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFrame
  	fVsyncPeriod = SWEET_FB_TIMEBASE_HZ * SWEET_FB_VSYNC_US / 1000000ULL;
  	fNextVsync = mach_absolute_time() + fVsyncPeriod;
  	fVsync->wakeAtTime(fNextVsync);
-@@ -567,6 +572,110 @@
+@@ -567,6 +572,114 @@
  void AppleCLCD::flipHome(void) { }
  #endif
  
@@ -43,7 +43,11 @@ diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFrame
 +		fWinRegs = ml_io_map(S8_DECON_PA + 0x1000, 0x1000);
 +		fWinG0 = ml_io_map(0x128b1000ULL, 0x1000);
 +		fWinG1 = ml_io_map(0x128b2000ULL, 0x1000);
-+		fWinBuf = ml_io_map(kBufPa, (W * BH * 4 + 0xffff) & ~0xffffu);
++		{       /* an IOMemoryMap like the scan-out pool's, not ml_io_map: bd45 'kmem_alloc(2899968) failed with 3' right after a 5.5 MB ml_io_map */
++			IOMemoryDescriptor *md = IOMemoryDescriptor::withPhysicalAddress(kBufPa, W * BH * 4, kIODirectionInOut);
++			IOMemoryMap *mm = md != NULL ? md->map() : NULL;
++			fWinBuf = mm != NULL ? (vm_offset_t)mm->getVirtualAddress() : 0;
++		}
 +		if (fWinDecon == 0 || fWinRegs == 0 || fWinG0 == 0 || fWinG1 == 0 || fWinBuf == 0) {
 +			IOLog("S8WIN: map failed (decon %lx regs %lx g0 %lx g1 %lx buf %lx)\n", fWinDecon, fWinRegs, fWinG0, fWinG1, fWinBuf);
 +			fWinSecs = 0;
@@ -131,7 +135,7 @@ diff --git a/iokit/Kernel/arm/SweetFramebuffer.cpp b/iokit/Kernel/arm/SweetFrame
  void
  AppleCLCD::vsyncFired(OSObject *owner, IOTimerEventSource *sender)
  {
-@@ -615,6 +724,13 @@
+@@ -615,6 +728,13 @@
  		}
  	}
  	uint64_t count = ++fb->fVsyncCount;
