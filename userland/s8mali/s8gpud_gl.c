@@ -34,6 +34,7 @@
 
 #include "s8mali_drm.h"
 #include "../mesa/overlay/src/s8-drm/s8_drm_ops.h"
+#include "../../tools/gpu-isa/core/s8gfx_xlate.h"
 
 extern void say(const char *fmt, ...); /* s8gpud.c */
 extern int s8mali_wait_service(int seconds);
@@ -131,6 +132,121 @@ static void (*glReadPixels)(int, int, int, int, unsigned, unsigned, void *);
 
 static int ready;
 
+/*
+ * Shader self-test: translate two small AGX fragment programs (hand-assembled for this test, not Apple's) with
+ * tools/gpu-isa/core/s8gfx_xlate.h, run them on the Mali and compare one pixel. Program 1 stores constants; program 2 also
+ * reads the destination pixel (GL_EXT_shader_framebuffer_fetch), which the compositor's blend shaders need.
+ */
+static void
+shader_test(void)
+{
+	static const uint8_t constant[] = {
+		0x92, 0x00, 0x00, 0x3c,                                 /* h0 = 1.0 */
+		0x92, 0x01, 0x00, 0x38,                                 /* h1 = 0.5 */
+		0x92, 0x02, 0x00, 0x34,                                 /* h2 = 0.25 */
+		0x92, 0x03, 0x00, 0x3c,                                 /* h3 = 1.0 */
+		0x09, 0x02, 0x00, 0x00, 0x00, 0x00, 0xf0, 0xff,         /* store h0..h3 */
+		0x08, 0x01, 0x00, 0x00,
+	};
+	static const uint8_t halve_red[] = {
+		0x79, 0x02, 0x00, 0x00, 0x00, 0x00, 0xf8, 0xff,         /* h0..h3 = destination */
+		0x92, 0x04, 0x00, 0x38,                                 /* h4 = 0.5 */
+		0x46, 0x00, 0xc0, 0xc4, 0x00, 0x00,                     /* h0 = h0 * h4 */
+		0x09, 0x02, 0x00, 0x00, 0x00, 0x00, 0xf0, 0xff,
+		0x08, 0x01, 0x00, 0x00,
+	};
+	static const char vs_text[] =
+	    "#version 310 es\nout highp vec4 s8_v0;\nvoid main() { s8_v0 = vec4(0.0);\n"
+	    "  gl_Position = vec4(float((gl_VertexID & 1) * 4 - 1), float((gl_VertexID & 2) * 2 - 1), 0.0, 1.0); }\n";
+	static const struct { const char *name; const uint8_t *code; unsigned len; uint32_t clear, want; } t[2] = {
+		{ "constant", constant, sizeof(constant), 0xff000000u, 0xff4080ffu },
+		{ "destination read", halve_red, sizeof(halve_red), 0xff2864c8u, 0xff286464u },
+	};
+	static char glsl[16384];
+	unsigned (*glCreateShader)(unsigned);
+	void (*glShaderSource)(unsigned, int, const char *const *, const int *);
+	void (*glCompileShader)(unsigned);
+	void (*glGetShaderiv)(unsigned, unsigned, int *);
+	void (*glGetShaderInfoLog)(unsigned, int, int *, char *);
+	unsigned (*glCreateProgram)(void);
+	void (*glAttachShader)(unsigned, unsigned);
+	void (*glLinkProgram)(unsigned);
+	void (*glGetProgramiv)(unsigned, unsigned, int *);
+	void (*glUseProgram)(unsigned);
+	void (*glDrawArrays)(unsigned, int, int);
+	const char *version, *ext;
+
+#define GET(name)                                                       \
+	do {                                                            \
+		*(void **)&name = pGetProcAddress(#name);               \
+		if (name == NULL) {                                     \
+			say("S8GPUD: shader test: no %s", #name);      \
+			return;                                         \
+		}                                                       \
+	} while (0)
+	GET(glCreateShader);
+	GET(glShaderSource);
+	GET(glCompileShader);
+	GET(glGetShaderiv);
+	GET(glGetShaderInfoLog);
+	GET(glCreateProgram);
+	GET(glAttachShader);
+	GET(glLinkProgram);
+	GET(glGetProgramiv);
+	GET(glUseProgram);
+	GET(glDrawArrays);
+#undef GET
+	version = (const char *)glGetString(0x1f02);            /* GL_VERSION */
+	ext = (const char *)glGetString(0x1f03);                /* GL_EXTENSIONS */
+	say("S8GPUD: shader test: %s, framebuffer fetch EXT %s, ARM %s", version != NULL ? version : "?",
+	    ext != NULL && strstr(ext, "GL_EXT_shader_framebuffer_fetch") != NULL ? "yes" : "no",
+	    ext != NULL && strstr(ext, "GL_ARM_shader_framebuffer_fetch") != NULL ? "yes" : "no");
+	for (int i = 0; i < 2; i++) {
+		const char *vs_src = vs_text, *fs_src = glsl;
+		struct s8x_info info;
+		unsigned vs, fs, prog;
+		uint32_t px = 0;
+		char log[200] = "";
+		int vok = 0, fok = 0, linked = 0;
+
+		if (!s8x_translate(t[i].code, t[i].len, glsl, sizeof(glsl), &info)) {
+			say("S8GPUD: shader test %s: not translated, opcode %02x", t[i].name, info.fail_op);
+			continue;
+		}
+		vs = glCreateShader(0x8b31);
+		glShaderSource(vs, 1, &vs_src, NULL);
+		glCompileShader(vs);
+		glGetShaderiv(vs, 0x8b81, &vok);
+		fs = glCreateShader(0x8b30);
+		glShaderSource(fs, 1, &fs_src, NULL);
+		glCompileShader(fs);
+		glGetShaderiv(fs, 0x8b81, &fok);
+		if (!vok || !fok) {
+			glGetShaderInfoLog(vok ? fs : vs, sizeof(log) - 1, NULL, log);
+			say("S8GPUD: shader test %s: compile vertex %d fragment %d: %s", t[i].name, vok, fok, log);
+			continue;
+		}
+		prog = glCreateProgram();
+		glAttachShader(prog, vs);
+		glAttachShader(prog, fs);
+		glLinkProgram(prog);
+		glGetProgramiv(prog, 0x8b82, &linked);
+		if (!linked) {
+			say("S8GPUD: shader test %s: link failed", t[i].name);
+			continue;
+		}
+		glClearColor((float)(t[i].clear & 0xff) / 255.0f, (float)((t[i].clear >> 8) & 0xff) / 255.0f,
+		    (float)((t[i].clear >> 16) & 0xff) / 255.0f, (float)((t[i].clear >> 24) & 0xff) / 255.0f);
+		glClear(GL_COLOR_BUFFER_BIT);
+		glUseProgram(prog);
+		glDrawArrays(4, 0, 3);                                  /* GL_TRIANGLES */
+		glFinish();
+		glReadPixels(S8GL_SIZE / 2, S8GL_SIZE / 2, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, &px);
+		glUseProgram(0);
+		say("S8GPUD: shader test %s: wanted %08x got %08x, glError %#x", t[i].name, t[i].want, px, glGetError());
+	}
+}
+
 /* 1: Mesa on the Mali is up and an FBO texture is bound; 0: say why not */
 int
 s8gl_start(void)
@@ -208,6 +324,7 @@ s8gl_start(void)
 	glViewport(0, 0, S8GL_SIZE, S8GL_SIZE);
 	ready = 1;
 	say("S8GPUD: Mesa is up, %d x %d framebuffer texture", S8GL_SIZE, S8GL_SIZE);
+	shader_test();
 	return 1;
 }
 
