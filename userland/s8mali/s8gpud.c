@@ -42,6 +42,11 @@ static struct {
 } prog[NPROG];
 static int prog_count[5];                       /* match, differ, not translated, not compiled, no reference */
 
+/* render-target surfaces of the compositor's passes (kind 5), each probed once */
+#define NSURF 8
+static struct { uint32_t id, width, height; int done; } surf[NSURF];
+static int nsurf;
+
 struct mali_ring {
 	uint32_t handle, slots;
 	uint64_t head;
@@ -67,6 +72,7 @@ int s8gl_start(void);                           /* s8gpud_gl.c */
 void s8ram_start(void);                         /* s8gpud_ram.c */
 int s8gl_clear(uint32_t rgba, uint32_t *got);
 int s8gl_verify(int n, const uint8_t *code, unsigned len, unsigned lead, unsigned blk);
+void s8gl_probe_surface(uint32_t id, unsigned width, unsigned height);
 
 void
 say(const char *fmt, ...)
@@ -207,6 +213,24 @@ main(int argc, char **argv)
 				last = time(NULL);
 				continue;
 			}
+			if (e->kind == 5) {     /* patch 0325: the IOSurface behind a pass's target: w[5] id, w[6] width, w[7] height */
+				const uint32_t *w = (const uint32_t *)e;
+				int i;
+
+				for (i = 0; i < nsurf && surf[i].id != w[5]; i++) {
+				}
+				if (i == nsurf && nsurf < NSURF) {
+					surf[i].id = w[5];
+					surf[i].width = w[6];
+					surf[i].height = w[7];
+					nsurf++;
+				}
+				tail++;
+				h->tail = tail;
+				seen++;
+				last = time(NULL);
+				continue;
+			}
 			if (e->kind == 2) {     /* patch 0320: one decoded render pass of the AGX stand-in (decode only: nothing is drawn yet) */
 				const uint32_t *w = (const uint32_t *)e;        /* e[5] draws, e[6] target lo, e[7] width, e[8] height, e[9] pass, e[10] passes, e[11] vs ok, e[12] fs ok, e[13] target flags, e[14] unknown words, e[15] target hi */
 
@@ -263,6 +287,13 @@ main(int argc, char **argv)
 			h->tail = tail;
 			seen++;
 			last = time(NULL);
+		}
+		for (int i = 0; gl_ok && i < nsurf; i++) {
+			if (!surf[i].done) {
+				surf[i].done = 1;
+				s8gl_probe_surface(surf[i].id, surf[i].width, surf[i].height);
+				break;
+			}
 		}
 		/* with the ring drained: translate, compile and check at most one complete program, so the ring is looked at again soon */
 		for (int n = 0; gl_ok && n < NPROG; n++) {

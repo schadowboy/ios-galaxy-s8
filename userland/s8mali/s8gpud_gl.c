@@ -159,6 +159,7 @@ static void (*glReadPixels)(int, int, int, int, unsigned, unsigned, void *);
 #define S8GL_SIZE 256
 
 static int ready;
+static unsigned main_fbo;
 
 /*
  * Shader self-test: translate two small AGX fragment programs (hand-assembled for this test, not Apple's) with
@@ -350,6 +351,7 @@ s8gl_start(void)
 		return 0;
 	}
 	glViewport(0, 0, S8GL_SIZE, S8GL_SIZE);
+	main_fbo = framebuffer;
 	ready = 1;
 	say("S8GPUD: Mesa is up, %d x %d framebuffer texture", S8GL_SIZE, S8GL_SIZE);
 	shader_test();
@@ -389,6 +391,40 @@ s8gl_clear(uint32_t rgba, uint32_t *got)
 	}
 	*got = px;
 	return 1;
+}
+
+/*
+ * Open the IOSurface of a compositor render target as a texture (Mesa patch 0006: the "EGL image" is the surface ID), attach it to
+ * a framebuffer and read the centre pixel. Read only: nothing is drawn into it, it belongs to the live compositor.
+ */
+void
+s8gl_probe_surface(uint32_t id, unsigned width, unsigned height)
+{
+	void (*glEGLImageTargetTexture2DOES)(unsigned, void *);
+	unsigned texture = 0, fbo = 0, status, e1, e2;
+	uint32_t px = 0;
+
+	*(void **)&glEGLImageTargetTexture2DOES = pGetProcAddress("glEGLImageTargetTexture2DOES");
+	if (!ready || glEGLImageTargetTexture2DOES == NULL) {
+		say("S8GPUD: surface %u: no glEGLImageTargetTexture2DOES", id);
+		return;
+	}
+	(void)glGetError();
+	glGenTextures(1, &texture);
+	glBindTexture(GL_TEXTURE_2D, texture);
+	glEGLImageTargetTexture2DOES(GL_TEXTURE_2D, (void *)(uintptr_t)id);
+	e1 = glGetError();
+	glGenFramebuffers(1, &fbo);
+	glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+	glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, texture, 0);
+	status = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+	if (e1 == 0 && status == GL_FRAMEBUFFER_COMPLETE) {
+		glReadPixels((int)(width / 2), (int)(height / 2), 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, &px);
+	}
+	e2 = glGetError();
+	say("S8GPUD: surface %u (%ux%u): import error %#x, framebuffer %s, centre pixel %08x, read error %#x", id, width, height, e1,
+	    status == GL_FRAMEBUFFER_COMPLETE ? "complete" : "NOT complete", px, e2);
+	glBindFramebuffer(GL_FRAMEBUFFER, main_fbo);
 }
 
 static float
