@@ -112,10 +112,10 @@ index 99b9dcc..93935ae 100644
  osfmk/kern/memset_s.c		standard
 diff --git a/osfmk/kern/s8_ring.c b/osfmk/kern/s8_ring.c
 new file mode 100755
-index 0000000..7650404
+index 0000000..0c0fcb8
 --- /dev/null
 +++ b/osfmk/kern/s8_ring.c
-@@ -0,0 +1,178 @@
+@@ -0,0 +1,195 @@
 +/*
 + * s8_ring.c - work ring between the kernel and the helper daemon s8gpud (patch 0317)
 + *
@@ -129,6 +129,7 @@ index 0000000..7650404
 +#include <kern/startup.h>
 +#include <kern/thread.h>
 +#include <kern/clock.h>
++#include <kern/sched_prim.h>
 +#include <pexpert/pexpert.h>
 +
 +extern void IOSleep(unsigned milliseconds);
@@ -156,6 +157,7 @@ index 0000000..7650404
 +};
 +
 +static volatile int s8ring_lock;
++static int s8ring_ev;                           /* wait event: the address is what counts */
 +static struct s8ring_hdr *s8ring_h;             /* NULL: no ring registered */
 +static uint32_t s8ring_pushed, s8ring_full;
 +static uint32_t s8ring_test_n, s8ring_started;
@@ -194,6 +196,7 @@ index 0000000..7650404
 +			FlushPoC_DcacheRegion((vm_offset_t)h, S8RING_HDR);
 +			s8ring_pushed++;
 +			ret = 0;
++			thread_wakeup((event_t)&s8ring_ev);
 +		} else {
 +			s8ring_full++;
 +		}
@@ -273,24 +276,38 @@ index 0000000..7650404
 +	s8ring_unlk();
 +}
 +
-+/* sleep until head != tail (the caller's view) or timeout_ms; returns head. -1: no ring */
++/*
++ * sleep until head != tail (the caller's view) or timeout_ms; returns head. -1: no ring. A real sleep (assert_wait, woken by the producer's
++ * thread_wakeup in s8ring_push): the first version polled every millisecond, which put a 1 ms floor under the latency and kept a core awake.
++ * assert_wait comes before the check so a push between the check and the block is not lost.
++ */
 +int
 +s8ring_wait(uint32_t tail, uint32_t timeout_ms, uint32_t *head_out)
 +{
-+	uint32_t waited = 0;
++	uint64_t deadline;
 +
++	clock_interval_to_deadline(timeout_ms, NSEC_PER_MSEC, &deadline);
 +	for (;;) {
 +		struct s8ring_hdr *h = s8ring_h;
 +
 +		if (h == NULL) {
 +			return -1;
 +		}
++		wait_result_t wr = assert_wait_deadline((event_t)&s8ring_ev, THREAD_INTERRUPTIBLE, deadline);
++
 +		FlushPoC_DcacheRegion((vm_offset_t)h, S8RING_HDR);
-+		if (h->head != tail || waited >= timeout_ms) {
++		if (h->head != tail) {
++			clear_wait(current_thread(), THREAD_AWAKENED);
 +			*head_out = h->head;
 +			return 0;
 +		}
-+		IOSleep(1);
-+		waited++;
++		if (wr == THREAD_WAITING) {
++			wr = thread_block(THREAD_CONTINUE_NULL);
++		}
++		if (wr == THREAD_TIMED_OUT || wr == THREAD_INTERRUPTED || mach_absolute_time() >= deadline) {
++			FlushPoC_DcacheRegion((vm_offset_t)h, S8RING_HDR);
++			*head_out = h->head;
++			return 0;
++		}
 +	}
 +}

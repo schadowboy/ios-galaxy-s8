@@ -84,7 +84,7 @@ main(int argc, char **argv)
 	uint32_t tail = 0, seen = 0, bad = 0;
 	uint64_t want = 1, lat_n = 0, lat_sum = 0, lat_max = 0, lat_min = ~0ULL, lat_bin[7] = { 0, 0, 0, 0, 0, 0, 0 };
 	mach_timebase_info_data_t tb;
-	time_t last = time(NULL);
+	time_t last = time(NULL), started = time(NULL);
 
 	mach_timebase_info(&tb);
 	logf = fopen("/var/mobile/s8gpud.log", "a");
@@ -152,6 +152,10 @@ main(int argc, char **argv)
 		}
 		if (seen > 0 && idle_limit > 0 && time(NULL) - last >= idle_limit) {
 			break;
+		}
+		if (seen == 0 && time(NULL) - started >= 60) {  /* no producer (no kernel boot-arg s8ringtest): do not stay around */
+			say("S8GPUD: no entry in 60 s, leaving");
+			return 0;
 		}
 	}
 	say("S8GPUD: consumed %u entries, %u wrong, last seq %llu", seen, bad, (unsigned long long)(want - 1));
