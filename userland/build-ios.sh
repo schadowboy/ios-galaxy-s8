@@ -55,8 +55,8 @@ xcrun --sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.0 -O2 -Wall \
 "$LDID" -S"$HERE/s8mali/s8mali_test.entitlements" "$OUT/s8pm_test"
 # s8gpud: the helper daemon of the hook-free GPU path (work ring consumer, userland/s8mali/s8gpud.c)
 xcrun --sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.0 -O2 -Wall -Wextra \
-	-F"$FW" -framework IOKit \
-	-o "$OUT/s8gpud" "$HERE/s8mali/s8gpud.c" "$HERE/s8mali/s8mali_drm.c"
+	-F"$FW" -framework IOKit -Wl,-export_dynamic \
+	-o "$OUT/s8gpud" "$HERE/s8mali/s8gpud.c" "$HERE/s8mali/s8gpud_gl.c" "$HERE/s8mali/s8mali_drm.c"
 "$LDID" -S"$HERE/s8mali/s8mali_test.entitlements" "$OUT/s8gpud"
 file "$OUT/s8gpud" || true
 (cd "$OUT" && shasum -a 256 s8mali_test s8gl_test s8mtl_test s8pm_test s8gpud | tee SHA256SUMS)

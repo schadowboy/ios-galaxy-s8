@@ -53,7 +53,10 @@ struct ring_ent {
 static FILE *logf;
 static int gfd = -1;
 
-static void
+int s8gl_start(void);                           /* s8gpud_gl.c */
+int s8gl_clear(uint32_t rgba, uint32_t *got);
+
+void
 say(const char *fmt, ...)
 {
 	char line[240];
@@ -85,6 +88,8 @@ main(int argc, char **argv)
 	struct ring_hdr *h;
 	uint32_t tail = 0, seen = 0, bad = 0;
 	uint64_t want = 1, lat_n = 0, lat_sum = 0, lat_max = 0, lat_min = ~0ULL, lat_bin[7] = { 0, 0, 0, 0, 0, 0, 0 };
+	uint64_t draw_n = 0, draw_sum = 0, draw_max = 0, draw_min = ~0ULL, draw_bad = 0;
+	int gl_ok = 0;
 	mach_timebase_info_data_t tb;
 	time_t last = time(NULL), started = time(NULL);
 
@@ -124,6 +129,12 @@ main(int argc, char **argv)
 		return 1;
 	}
 	say("S8GPUD: ring registered, handle %u, magic %#x slots %u", c.handle, h->magic, h->slots);
+	{
+		const uint64_t g0 = mach_absolute_time();
+
+		gl_ok = s8gl_start();
+		say("S8GPUD: Mesa start %s after %llu ms", gl_ok ? "ok" : "FAILED", (unsigned long long)((mach_absolute_time() - g0) * tb.numer / tb.denom / 1000000));
+	}
 	for (;;) {
 		memset(&rq, 0, sizeof(rq));
 		rq.tail = tail;
@@ -148,6 +159,25 @@ main(int argc, char **argv)
 				lat_min = d < lat_min ? d : lat_min;
 				lat_bin[d < 100 ? 0 : d < 500 ? 1 : d < 1000 ? 2 : d < 2000 ? 3 : d < 5000 ? 4 : d < 20000 ? 5 : 6]++;
 			}
+			if (gl_ok && e->kind == 1) {    /* draw: clear to the colour, read a pixel back, time it */
+				const uint64_t g0 = mach_absolute_time();
+				uint32_t got = 0;
+
+				if (s8gl_clear(e->rgba, &got)) {
+					const uint64_t d = (mach_absolute_time() - g0) * tb.numer / tb.denom / 1000;
+
+					draw_n++;
+					draw_sum += d;
+					draw_max = d > draw_max ? d : draw_max;
+					draw_min = d < draw_min ? d : draw_min;
+					if (got != e->rgba) {
+						draw_bad++;
+						if (draw_bad <= 5) {
+							say("S8GPUD: entry %llu drew %08x, wanted %08x", (unsigned long long)e->seq, got, e->rgba);
+						}
+					}
+				}
+			}
 			want = e->seq + 1;
 			tail++;
 			h->tail = tail;
@@ -167,6 +197,9 @@ main(int argc, char **argv)
 	    (unsigned long long)lat_n, (unsigned long long)(lat_n ? lat_min : 0), (unsigned long long)(lat_n ? lat_sum / lat_n : 0),
 	    (unsigned long long)lat_max, (unsigned long long)lat_bin[0], (unsigned long long)lat_bin[1], (unsigned long long)lat_bin[2],
 	    (unsigned long long)lat_bin[3], (unsigned long long)lat_bin[4], (unsigned long long)lat_bin[5], (unsigned long long)lat_bin[6]);
+	say("S8GPUD: draws %llu, wrong pixel %llu: clear+finish+readback min %llu avg %llu max %llu us", (unsigned long long)draw_n, (unsigned long long)draw_bad,
+	    (unsigned long long)(draw_n ? draw_min : 0), (unsigned long long)(draw_n ? draw_sum / draw_n : 0), (unsigned long long)draw_max);
 	say(seen > 0 && bad == 0 ? "S8GPUD: ring test PASS" : "S8GPUD: ring test FAIL");
+	say(gl_ok && draw_n == seen && draw_bad == 0 ? "S8GPUD: draw test PASS" : "S8GPUD: draw test FAIL");
 	return seen > 0 && bad == 0 ? 0 : 1;
 }
