@@ -1,7 +1,7 @@
 diff --git a/iokit/Kernel/arm/S8Agx.cpp b/iokit/Kernel/arm/S8Agx.cpp
 --- a/iokit/Kernel/arm/S8Agx.cpp
 +++ b/iokit/Kernel/arm/S8Agx.cpp
-@@ -1649,6 +1649,56 @@
+@@ -1649,6 +1649,57 @@
  				vsok += resolveVa(draws[di].vs.entry, &q, &a) ? 1 : 0;
  				fsok += resolveVa(draws[di].fs.entry, &q, &a) ? 1 : 0;
  			}
@@ -50,8 +50,9 @@ diff --git a/iokit/Kernel/arm/S8Agx.cpp b/iokit/Kernel/arm/S8Agx.cpp
 +					}
 +					k[11 + w] = h;
 +				}
-+				k[13] = (draws[di].vp_valid ? 1u : 0u) | (draws[di].index_va != 0 ? 2u : 0u) | (draws[di].sampler_va != 0 ? 0x100u : 0u);
-+				k[14] = draws[di].vp[0];
++				k[13] = (draws[di].vp_valid ? 1u : 0u) | (draws[di].index_va != 0 ? 2u : 0u) | (draws[di].sampler_va != 0 ? 0x100u : 0u) |
++				    (draws[di].fs.found ? 4u : 0u) | (draws[di].fs_bind[0] != 0 ? 8u : 0u) | (draws[di].fs.npush << 16);
++				k[14] = draws[di].fs_bind[2];           /* bd53: fragment slot pointer of the bind record, 0 if no bind record was seen */
 +				k[15] = (uint32_t)draws[di].fs.entry;   /* low half of the fragment program VA, to find out where unresolved ones point */
 +				(void)s8ring_push(k);
 +			}
