@@ -71,3 +71,9 @@ Nothing here is built yet; this file is the plan.
 - The quads of the first passes use three fragment programs (hashes 165b8408, 0f9504c0, be239e26; VA low halves 0x20c80, 0x20f60, 0x21270), no-blend / blend / blend.
 - Open: 9 draws without a fragment program; vertex program unresolved for 42 draws (e.g. draw 0 of passes 1, 2, 3); the viewport is missing in passes 2 and 3 (flag bit 0 clear).
 - Next for the translator: get the bytes of these 13 programs off the phone (the ring entries only carry hashes), disassemble them with the host decoder (core/s8gfx_frag.h), and write the first GLSL translation for the three quad programs.
+
+## bd57 (out-v345, `s8agxprogs=backboardd`): live shader code captured [E]
+- No panic. The log holds 29 distinct fragment and 29 vertex program entries (768-byte windows). The raw bytes stay outside git.
+- Walking each fragment program from its entry with `s8f_len`: 17 reach the end marker `08 01`, 12 stop on an unknown form (several at offset 0, so there the entry is probably not the first instruction [I]).
+- The first quad program (VA low 0x20c80, same address as in bd56) is five instructions: `iter` (51), two `48` words, `st_tile` (09), end. It appears to write an interpolated value straight to the pixel [I].
+- The other two quad programs of bd56 (0x20f60, 0x21270) are not among bd57's entries and the bytes at those addresses do not decode: either the layout differs between boots or the two decoders pick entries differently. To resolve, log the census and the program bytes in the same boot.
