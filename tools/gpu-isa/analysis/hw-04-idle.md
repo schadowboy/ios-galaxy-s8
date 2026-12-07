@@ -196,3 +196,7 @@ XNU patch plan (0185-0189, all default off behind `s8mct=1`):
 
 ## 2026-12-07 later: idle policy against a policy-off control (bd10 vs bd11, bursty load, t = 100 s)
 - Busy phase wake latency (late by <0.2/<1/<3/<10/<30 ms/more): policy on 387/5000/7214/497/149/62 of 13309 sleeps, max 335822 us; policy off (s8coreidle=0) 456/4876/7167/560/158/69 of 13286, max 311853 us. 98.2 % within 10 ms in both; the distributions are the same. [E: S8BURST lines, sweetlog-bd10.txt / bd11.txt] The policy costs no measurable wake latency; it took 5 cores offline and back in 100 s because the iOS boot keeps the cores busy, cpu7 offline 5 s in all.
+
+## 2026-12-07 wake latency controls (kernel out-v325, bursty busy phase at t = 100 s; late <10 / <30 ms / more of ~12.5-13.3k sleeps)
+- bd12 1983 MiB, policy on: 10484 within 10 ms (84 %), 501, 131, max 354 ms. bd13 1094 MiB, policy on: 10685 (85 %), 353, 130, max 285 ms. bd14 1983 MiB, policy off: 12065 (91 %), 194, 60, max 326 ms. Earlier on out-v324: bd10 policy on 98 % (149/62 in the tails), bd11 policy off 98 %. [E]
+- So the extra RAM is NOT the cause (bd13 is as bad with 1094 MiB). With the policy on the 10-30 ms and >30 ms tails are 2-3x those with it off in three of four pairs, but bd10 (policy on) was clean, so run to run spread is large and the earlier "no measurable cost" statement is withdrawn: the policy may add late wakes, unproven. Needs repeats (3+ boots per setting) before tuning; the lever if it is real is s8coreidle (longer idle before offlining).
