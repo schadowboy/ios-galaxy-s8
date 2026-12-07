@@ -103,6 +103,7 @@ static unsigned char (*pMakeCurrent)(OSMesaContext context, void *buffer, unsign
 static void *(*pGetProcAddress)(const char *name);
 
 static const unsigned char *(*glGetString)(unsigned);
+static unsigned (*glGetError)(void);
 static void (*glGenTextures)(int, unsigned *);
 static void (*glBindTexture)(unsigned, unsigned);
 static void (*glTexImage2D)(unsigned, int, int, int, int, int, unsigned, unsigned, const void *);
@@ -173,6 +174,7 @@ s8gl_start(void)
 		return 0;
 	}
 	LOAD(glGetString);
+	LOAD(glGetError);
 	LOAD(glGenTextures);
 	LOAD(glBindTexture);
 	LOAD(glTexImage2D);
@@ -225,12 +227,20 @@ s8gl_clear(uint32_t rgba, uint32_t *got)
 	glReadPixels(S8GL_SIZE / 2, S8GL_SIZE / 2, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, &px);
 	if (px != rgba) {
 		/* bd30: the very first clear read back 0. Read again, and from a corner, to tell a lost clear from a late one */
-		uint32_t again = 0, corner = 0;
+		uint32_t again = 0, corner = 0, later = 0, retry = 0;
+		unsigned err = glGetError();
 
 		glFinish();
 		glReadPixels(S8GL_SIZE / 2, S8GL_SIZE / 2, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, &again);
 		glReadPixels(1, 1, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, &corner);
-		say("S8GPUD: wanted %08x, first read %08x, second read %08x, corner %08x", rgba, px, again, corner);
+		usleep(30000);          /* a late write (cache or job completion ahead of the memory) would show up now */
+		glReadPixels(S8GL_SIZE / 2, S8GL_SIZE / 2, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, &later);
+		/* the same clear once more: if that one lands, the first was dropped on the way (Mesa, kernel or GPU) */
+		glClear(GL_COLOR_BUFFER_BIT);
+		glFinish();
+		glReadPixels(S8GL_SIZE / 2, S8GL_SIZE / 2, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, &retry);
+		say("S8GPUD: wanted %08x, first read %08x, second %08x, corner %08x, after 30 ms %08x, after a repeated clear %08x, glError %#x",
+		    rgba, px, again, corner, later, retry, err);
 	}
 	*got = px;
 	return 1;
