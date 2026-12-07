@@ -25,3 +25,8 @@ Next action when the user says go: milestone 1.
 
 ## Correction (same day, after reading userland/s8mali/s8gl_test.c)
 Milestone 1 is mostly there already: s8gl_test is a standalone program (header: no window server, "a launchd daemon gets a small fatal per-task memory limit", it raises its own memorystatus limit) that draws through Mesa/panfrost on the Mali and checks the pixels. What is NOT there is a daemon that stays up and an input from the kernel. So the first real step is milestone 2 (kernel ring + synthetic producer + daemon consumer), which is kernel work in the AGX stand-in and needs a Mac build plus a test boot, and a root image change only for the daemon plist.
+
+## Where the ring fits (read of xnu/patches/0150-s8-agx-standin.patch)
+- AGXDeviceUserClient (Apple's client of the stand-in) already implements registerNotificationPort (line ~456), clientMemoryForType (~2072, a 64 KiB zeroed buffer) and externalMethod (~2090) for Apple's own userland. The ring for our daemon should NOT go through that class (Apple's userland talks to it and its memory types are Apple's ABI).
+- Better home: the S8Mali service (already our own user-client ABI, selectors 0x7c-0x7f reserved for extras): add a "work ring" memory type + notification port there, and let the AGX stand-in's submit path push entries into it via an in-kernel call. The daemon then opens only S8Mali, as s8gl_test does. [G, not yet checked against S8Mali's source patch]
+- Next read: the S8Mali patch (0163 and the base patch) for its clientMemoryForType/notification handling, then write the in-kernel producer for the synthetic "clear to colour" entry.
