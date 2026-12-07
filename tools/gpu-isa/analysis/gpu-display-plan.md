@@ -102,3 +102,12 @@ Nothing here is built yet; this file is the plan.
 - 18 programs arrived: 3 match with difference 0 (quad programs A, B and C), 0 differ, 0 compile failures, 15 not translated (7 stop at opcode `0e` = integer add after `a2`, 8 start on zero bytes: no real start found).
 - Compile plus link takes 28 to 40 ms per program on the Mali: programs must be compiled once and cached, never per frame.
 - Still not shown: real varyings, uniforms and textures of the draws; nothing from this path reaches the screen.
+
+## Next step, design: draw a real compositor pass on the Mali (not built yet)
+What a pass needs, and where it can come from:
+1. Target: the pass's attachment is IOSurface-backed (resource user pointer = surface id, patch 0150). The daemon can open a surface by id: `s8mali_surface()` / selector 0x7e (patch 0163). Open: how s8gpud binds that buffer as a GL texture or FBO under OSMesa (libs8gl and Mesa patch 0006 already import surfaces; reuse that path).
+2. Vertex positions and varyings: run the vertex program in the kernel with the existing soft-float interpreter (4 to 6 vertices per quad) and send the results through the ring.
+3. Fragment uniforms: the fragment slot's push records (type 03/33) give source address and size; send the words.
+4. Textures: push record type 17 gives the descriptor. IOSurface-backed textures go by surface id; others (glyph atlases) need their texels copied, or a second buffer shared with the daemon.
+5. Programs: already sent and translated (bd61); compile once, cache by hash.
+Order: first a pass with only quad program A (no textures, no uniforms: needs 1, 2, 5), compared against the interpreter's rendering of the same pass; then B (texture), then C.
