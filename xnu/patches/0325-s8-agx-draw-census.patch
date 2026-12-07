@@ -1,7 +1,7 @@
 diff --git a/iokit/Kernel/arm/S8Agx.cpp b/iokit/Kernel/arm/S8Agx.cpp
 --- a/iokit/Kernel/arm/S8Agx.cpp
 +++ b/iokit/Kernel/arm/S8Agx.cpp
-@@ -1649,6 +1649,116 @@
+@@ -1649,6 +1649,132 @@
  				vsok += resolveVa(draws[di].vs.entry, &q, &a) ? 1 : 0;
  				fsok += resolveVa(draws[di].fs.entry, &q, &a) ? 1 : 0;
  			}
@@ -85,14 +85,30 @@ diff --git a/iokit/Kernel/arm/S8Agx.cpp b/iokit/Kernel/arm/S8Agx.cpp
 +										blk -= from;
 +									}
 +								}
-+								IOLog("S8AGX: Q %c %08x h %08x lead %x blk %x\n", w == 0 ? 'f' : 'v', (uint32_t)va, h, (uint32_t)lead, (uint32_t)blk);
-+								for (uint32_t o = 0; o < lead + 768 && (uint64_t)o + 32 <= lead + have; o += 32) {
-+									char hex[65];
++								/*
++								 * Fragment programs go to the daemon (s8gpud translates them on the phone) as kind-4 entries: e[5] program
++								 * number, e[6] byte offset, e[7] total bytes, e[8] entry offset | block offset << 16 (0xffff: none),
++								 * e[9..15] 28 bytes of code. The ring is short, so a full ring is waited for (bounded).
++								 */
++								if (w == 0) {
++									const uint64_t window = lead + (have < 768 ? have : 768);
++									const uint32_t total = (uint32_t)(window > 2048 ? 2048 : window);
 +
-+									for (int b = 0; b < 32; b++) {
-+										snprintf(hex + 2 * b, 3, "%02x", wb[o + b]);
++									for (uint32_t o = 0; o < total; o += 28) {
++										uint32_t p4[16];
++
++										bzero(p4, sizeof(p4));
++										*(uint64_t *)&p4[0] = (uint64_t)(uint32_t)OSIncrementAtomic((SInt32 *)&seqno) + 1;
++										p4[4] = 4;
++										p4[5] = (uint32_t)at;
++										p4[6] = o;
++										p4[7] = total;
++										p4[8] = (uint32_t)lead | ((blk == 0xffffffffULL ? 0xffffu : (uint32_t)blk) << 16);
++										memcpy(&p4[9], wb + o, total - o < 28 ? total - o : 28);
++										for (int tries = 0; s8ring_push(p4) != 0 && tries < 20; tries++) {
++											IOSleep(1);
++										}
 +									}
-+									IOLog("S8AGX: Q %c %08x h %08x o %03x %s\n", w == 0 ? 'f' : 'v', (uint32_t)va, h, o, hex);
 +								}
 +							}
 +						}

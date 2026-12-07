@@ -27,10 +27,20 @@
 #define SEL_LOG 0x70
 #define SEL_RING_REG 0x78
 #define SEL_RING_WAIT 0x79
-#define RING_BYTES 16384u
-#define RING_SLOTS 128u
+#define RING_BYTES 131072u
+#define RING_SLOTS 1024u                        /* the kernel's limit; one shader program takes up to 74 entries (kind 4) */
 #define RING_HDR 64u
 #define RING_ENT 64u
+
+/* fragment programs of the live compositor, reassembled from kind-4 entries (patch 0325) */
+#define NPROG 64
+#define PROGMAX 2048u
+static struct {
+	uint32_t total, got, lead, blk;
+	int done;
+	uint8_t code[PROGMAX];
+} prog[NPROG];
+static int prog_count[5];                       /* match, differ, not translated, not compiled, no reference */
 
 struct mali_ring {
 	uint32_t handle, slots;
@@ -56,6 +66,7 @@ static int gfd = -1;
 int s8gl_start(void);                           /* s8gpud_gl.c */
 void s8ram_start(void);                         /* s8gpud_ram.c */
 int s8gl_clear(uint32_t rgba, uint32_t *got);
+int s8gl_verify(int n, const uint8_t *code, unsigned len, unsigned lead, unsigned blk);
 
 void
 say(const char *fmt, ...)
@@ -177,6 +188,25 @@ main(int argc, char **argv)
 				last = time(NULL);
 				continue;
 			}
+			if (e->kind == 4) {     /* patch 0325: 28 bytes of a fragment program: w[5] number, w[6] offset, w[7] total, w[8] lead | blk << 16 */
+				const uint32_t *w = (const uint32_t *)e;
+				const uint32_t n = w[5], off = w[6], total = w[7];
+
+				if (n < NPROG && total <= PROGMAX && off < total) {
+					const uint32_t len = total - off < 28 ? total - off : 28;
+
+					memcpy(prog[n].code + off, &w[9], len);
+					prog[n].total = total;
+					prog[n].lead = w[8] & 0xffff;
+					prog[n].blk = w[8] >> 16;
+					prog[n].got += len;
+				}
+				tail++;
+				h->tail = tail;
+				seen++;
+				last = time(NULL);
+				continue;
+			}
 			if (e->kind == 2) {     /* patch 0320: one decoded render pass of the AGX stand-in (decode only: nothing is drawn yet) */
 				const uint32_t *w = (const uint32_t *)e;        /* e[5] draws, e[6] target lo, e[7] width, e[8] height, e[9] pass, e[10] passes, e[11] vs ok, e[12] fs ok, e[13] target flags, e[14] unknown words, e[15] target hi */
 
@@ -233,6 +263,20 @@ main(int argc, char **argv)
 			h->tail = tail;
 			seen++;
 			last = time(NULL);
+		}
+		/* with the ring drained: translate, compile and check at most one complete program, so the ring is looked at again soon */
+		for (int n = 0; gl_ok && n < NPROG; n++) {
+			if (!prog[n].done && prog[n].total != 0 && prog[n].got >= prog[n].total) {
+				const int r = s8gl_verify(n, prog[n].code, prog[n].total, prog[n].lead, prog[n].blk);
+
+				prog[n].done = 1;
+				if (r >= 0 && r < 5) {
+					prog_count[r]++;
+				}
+				say("S8GPUD: programs so far: %d match, %d differ, %d not translated, %d not compiled, %d without reference",
+				    prog_count[0], prog_count[1], prog_count[2], prog_count[3], prog_count[4]);
+				break;
+			}
 		}
 		if (seen > 0 && idle_limit > 0 && time(NULL) - last >= idle_limit) {
 			break;

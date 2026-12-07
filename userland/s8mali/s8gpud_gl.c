@@ -34,6 +34,34 @@
 
 #include "s8mali_drm.h"
 #include "../mesa/overlay/src/s8-drm/s8_drm_ops.h"
+
+/* the interpreter is the reference for s8gl_verify(); its texture sampling is replaced by "every texture is this one texel" */
+#include "../../tools/gpu-isa/core/s8gfx_sf.h"
+#include "../../tools/gpu-isa/core/s8gfx_tex.h"
+
+static f32b verify_texel[4];
+
+static void
+verify_sample(const struct s8t_desc *d, const struct s8t_sampler *s, f32b u, f32b v, uint32_t (*rd)(void *, uint64_t), void *ctx, f32b *out)
+{
+	(void)d;
+	(void)s;
+	(void)u;
+	(void)v;
+	(void)rd;
+	(void)ctx;
+	memcpy(out, verify_texel, sizeof(verify_texel));
+}
+
+static uint32_t
+verify_rd(void *ctx, uint64_t va)
+{
+	(void)ctx;
+	(void)va;
+	return 0;
+}
+
+#define s8t_sample verify_sample
 #include "../../tools/gpu-isa/core/s8gfx_xlate.h"
 
 extern void say(const char *fmt, ...); /* s8gpud.c */
@@ -361,4 +389,199 @@ s8gl_clear(uint32_t rgba, uint32_t *got)
 	}
 	*got = px;
 	return 1;
+}
+
+static float
+unit_random(uint32_t *state)
+{
+	*state = *state * 1103515245u + 12345u;
+	return (float)((*state >> 8) % 1001u) / 1000.0f;
+}
+
+static int
+to_unorm(f32b b)
+{
+	float f;
+
+	memcpy(&f, &b, 4);
+	return !(f > 0.0f) ? 0 : f > 1.0f ? 255 : (int)(f * 255.0f + 0.5f);
+}
+
+/*
+ * One live fragment program: translate it, compile it on the Mali, draw one pixel with random inputs 16 times and compare with the
+ * interpreter. Textures are one texel, so texture coordinates and filtering are not covered. Returns 0 match (difference <= 1 of 255),
+ * 1 differ, 2 not translated, 3 not compiled, 4 the interpreter has no result.
+ */
+int
+s8gl_verify(int n, const uint8_t *code, unsigned len, unsigned lead, unsigned blk)
+{
+	static const char vs_text[] =
+	    "#version 310 es\nuniform highp vec4 var0;\nout highp vec4 s8_v0;\nvoid main() { s8_v0 = var0;\n"
+	    "  gl_Position = vec4(float((gl_VertexID & 1) * 4 - 1), float((gl_VertexID & 2) * 2 - 1), 0.0, 1.0); }\n";
+	static char glsl[65536];
+	static struct s8f_ctx c;
+	static unsigned textures[8];
+	unsigned (*glCreateShader)(unsigned);
+	void (*glShaderSource)(unsigned, int, const char *const *, const int *);
+	void (*glCompileShader)(unsigned);
+	void (*glGetShaderiv)(unsigned, unsigned, int *);
+	void (*glGetShaderInfoLog)(unsigned, int, int *, char *);
+	void (*glDeleteShader)(unsigned);
+	unsigned (*glCreateProgram)(void);
+	void (*glAttachShader)(unsigned, unsigned);
+	void (*glLinkProgram)(unsigned);
+	void (*glGetProgramiv)(unsigned, unsigned, int *);
+	void (*glDeleteProgram)(unsigned);
+	void (*glUseProgram)(unsigned);
+	void (*glDrawArrays)(unsigned, int, int);
+	int (*glGetUniformLocation)(unsigned, const char *);
+	void (*glUniform1i)(int, int);
+	void (*glUniform4fv)(int, int, const float *);
+	void (*glUniform1uiv)(int, int, const uint32_t *);
+	void (*glActiveTexture)(unsigned);
+	const char *vs_src = vs_text, *fs_src = glsl;
+	struct s8x_info info;
+	unsigned start = 0, vs, fs, program, worst = 0;
+	uint32_t state = 1u + (uint32_t)n;
+	uint64_t t0, us;
+	mach_timebase_info_data_t tb;
+	char log[160] = "";
+	int ok = 0, linked = 0, result = 0;
+
+#define GET(name)                                                       \
+	do {                                                            \
+		*(void **)&name = pGetProcAddress(#name);               \
+		if (name == NULL) {                                     \
+			say("S8GPUD: verify: no %s", #name);           \
+			return 3;                                       \
+		}                                                       \
+	} while (0)
+	GET(glCreateShader);
+	GET(glShaderSource);
+	GET(glCompileShader);
+	GET(glGetShaderiv);
+	GET(glGetShaderInfoLog);
+	GET(glDeleteShader);
+	GET(glCreateProgram);
+	GET(glAttachShader);
+	GET(glLinkProgram);
+	GET(glGetProgramiv);
+	GET(glDeleteProgram);
+	GET(glUseProgram);
+	GET(glDrawArrays);
+	GET(glGetUniformLocation);
+	GET(glUniform1i);
+	GET(glUniform4fv);
+	GET(glUniform1uiv);
+	GET(glActiveTexture);
+#undef GET
+	if (lead >= len || !s8f_start_image(code, len, blk == 0xffffu ? (unsigned)-1 : blk, lead, &start)) {
+		start = lead < len ? lead : 0;
+	}
+	if (!s8x_translate(code + start, len - start, glsl, sizeof(glsl), &info)) {
+		say("S8GPUD: program %d: not translated, opcode %02x at %#x", n, info.fail_op, info.fail_pc);
+		return 2;
+	}
+	mach_timebase_info(&tb);
+	t0 = mach_absolute_time();
+	vs = glCreateShader(0x8b31);
+	glShaderSource(vs, 1, &vs_src, NULL);
+	glCompileShader(vs);
+	fs = glCreateShader(0x8b30);
+	glShaderSource(fs, 1, &fs_src, NULL);
+	glCompileShader(fs);
+	glGetShaderiv(fs, 0x8b81, &ok);
+	program = glCreateProgram();
+	glAttachShader(program, vs);
+	glAttachShader(program, fs);
+	glLinkProgram(program);
+	glGetProgramiv(program, 0x8b82, &linked);
+	us = (mach_absolute_time() - t0) * tb.numer / tb.denom / 1000;
+	if (!ok || !linked) {
+		glGetShaderInfoLog(fs, sizeof(log) - 1, NULL, log);
+		say("S8GPUD: program %d: compile %d link %d: %s", n, ok, linked, log);
+		result = 3;
+		goto out;
+	}
+	glUseProgram(program);
+	glViewport(0, 0, 1, 1);
+	for (int round = 0; round < 16; round++) {
+		float var[4], dst[4];
+		uint8_t d8[4], t8[4], px[4];
+		uint32_t uni[S8F_NUNI];
+		char name[16];
+
+		for (int k = 0; k < 4; k++) {
+			float t;
+
+			var[k] = unit_random(&state);
+			d8[k] = (uint8_t)(unit_random(&state) * 255.0f);
+			t8[k] = (uint8_t)(unit_random(&state) * 255.0f);
+			dst[k] = (float)d8[k] / 255.0f;
+			t = (float)t8[k] / 255.0f;
+			memcpy(&verify_texel[k], &t, 4);
+		}
+		for (unsigned k = 0; k < S8F_NUNI; k++) {
+			const float a = unit_random(&state), b = unit_random(&state);
+			f32b fa, fb;
+
+			memcpy(&fa, &a, 4);
+			memcpy(&fb, &b, 4);
+			uni[k] = (uint32_t)sf_f2h(fa) | ((uint32_t)sf_f2h(fb) << 16);
+		}
+		memset(&c, 0, sizeof(c));
+		c.varying = (const f32b *)var;
+		c.tile = ((uint32_t)d8[0] << 16) | ((uint32_t)d8[1] << 8) | d8[2] | ((uint32_t)d8[3] << 24);
+		c.has_tile = 1;
+		c.ntex = 1;
+		c.trd = verify_rd;
+		memcpy(c.uni, uni, sizeof(c.uni) < sizeof(uni) ? sizeof(c.uni) : sizeof(uni));
+		if (!s8f_run(&c, code + start, len - start)) {
+			result = 4;
+			break;
+		}
+		if (info.nuni != 0) {
+			glUniform1uiv(glGetUniformLocation(program, "s8_uni[0]"), (int)info.nuni, uni);
+		}
+		glUniform4fv(glGetUniformLocation(program, "var0"), 1, var);
+		for (unsigned u = 0, slot = 0; u < 64 && slot < 8; u++) {
+			if ((info.texmask >> u) & 1) {
+				if (textures[slot] == 0) {
+					glGenTextures(1, &textures[slot]);
+				}
+				glActiveTexture(0x84c0 + 1 + slot);             /* unit 0 keeps the framebuffer's texture */
+				glBindTexture(GL_TEXTURE_2D, textures[slot]);
+				glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+				glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+				glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, t8);
+				snprintf(name, sizeof(name), "s8_t%u", u);
+				glUniform1i(glGetUniformLocation(program, name), (int)(1 + slot));
+				slot++;
+			}
+		}
+		glActiveTexture(0x84c0);
+		glClearColor(dst[0], dst[1], dst[2], dst[3]);
+		glClear(GL_COLOR_BUFFER_BIT);
+		glDrawArrays(4, 0, 3);
+		glFinish();
+		glReadPixels(0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, px);
+		for (int k = 0; k < 4; k++) {
+			const int e = to_unorm(c.out[k]) - px[k];
+			const unsigned a = (unsigned)(e < 0 ? -e : e);
+
+			worst = a > worst ? a : worst;
+		}
+	}
+	glUseProgram(0);
+	glViewport(0, 0, S8GL_SIZE, S8GL_SIZE);
+	if (result == 0 && worst > 1) {
+		result = 1;
+	}
+	say("S8GPUD: program %d: translated, compiled in %llu us, tile %d textures %llx uniforms %u, largest difference %u of 255%s", n,
+	    (unsigned long long)us, info.uses_tile, (unsigned long long)info.texmask, info.nuni, worst, result == 4 ? " (no reference)" : "");
+out:
+	glDeleteProgram(program);
+	glDeleteShader(vs);
+	glDeleteShader(fs);
+	return result;
 }
