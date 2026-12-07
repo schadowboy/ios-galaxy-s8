@@ -1,7 +1,7 @@
 diff --git a/iokit/Kernel/arm/S8Agx.cpp b/iokit/Kernel/arm/S8Agx.cpp
 --- a/iokit/Kernel/arm/S8Agx.cpp
 +++ b/iokit/Kernel/arm/S8Agx.cpp
-@@ -1649,6 +1649,96 @@
+@@ -1649,6 +1649,116 @@
  				vsok += resolveVa(draws[di].vs.entry, &q, &a) ? 1 : 0;
  				fsok += resolveVa(draws[di].fs.entry, &q, &a) ? 1 : 0;
  			}
@@ -65,12 +65,32 @@ diff --git a/iokit/Kernel/arm/S8Agx.cpp b/iokit/Kernel/arm/S8Agx.cpp
 +							const uint64_t have = findResRegion(va, &rb, &ro, &rl) && rl > ro ? rl - ro : 64;
 +
 +							if (at >= 0 && at < 64) {
++								/* the entry pointer is not always the first instruction: dump from the state record's block, or 256 bytes earlier */
++								const uint8_t * wb = code;
++								uint64_t lead = 0, blk = 0xffffffffULL;
++
 +								qseen[at] = (uint32_t)va;
-+								for (uint32_t o = 0; o < 768 && (uint64_t)o + 32 <= have; o += 32) {
++								if (findResRegion(va, &rb, &ro, &rl) && rl > ro) {
++									const uint8_t * bb;
++									uint64_t bo, bl;
++									uint64_t from = ro >= 256 ? ro - 256 : 0;
++
++									if (w == 0 && draws[di].fs.block != 0 && findResRegion(draws[di].fs.block, &bb, &bo, &bl) && bb == rb && bo <= ro && ro - bo <= 1024) {
++										blk = bo;
++										from = bo < from ? bo : from;
++									}
++									wb = rb + from;
++									lead = ro - from;
++									if (blk != 0xffffffffULL) {
++										blk -= from;
++									}
++								}
++								IOLog("S8AGX: Q %c %08x h %08x lead %x blk %x\n", w == 0 ? 'f' : 'v', (uint32_t)va, h, (uint32_t)lead, (uint32_t)blk);
++								for (uint32_t o = 0; o < lead + 768 && (uint64_t)o + 32 <= lead + have; o += 32) {
 +									char hex[65];
 +
 +									for (int b = 0; b < 32; b++) {
-+										snprintf(hex + 2 * b, 3, "%02x", code[o + b]);
++										snprintf(hex + 2 * b, 3, "%02x", wb[o + b]);
 +									}
 +									IOLog("S8AGX: Q %c %08x h %08x o %03x %s\n", w == 0 ? 'f' : 'v', (uint32_t)va, h, o, hex);
 +								}
