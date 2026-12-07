@@ -186,3 +186,7 @@ Replaces the planned 0195..0198: ranges are fixed in the kernel (osfmk/arm64/s8_
   with the test limits 45/55/65 the thermal governor holds the cluster at 1703 (step 1) and 1261 MHz (step 2). All big steps
   `stable=1`, none unstable, no panic, no GPU fault, peak 58 C. Burn: 721188 rounds, all 8 threads finished.
 - Throttle steps 0 -> 1 -> 2 and back 2 -> 1 seen again (52 C release).
+
+## 2026-12-07 bd1: three more carve-outs tested clean (kernel out-v322, patch 0312, `s8ramtest=1792`)
+- Bits 8, 9, 10 = 0xF4C00000 +144 MiB, 0xFDC00000 +32 MiB, 0xC0400000 +188 MiB (up to the boot framebuffer at 0xCC000000): 364 MiB written through write-combined mappings, verified at once and again after 45 s: 0 wrong words in both passes (verify 3 was cut off by the display dump panic below). No abort on first access, so none of these is protected by the secure world, and nothing wrote into them during the test. [E: S8RAM lines, sweetlog-bd1.txt]
+- Next bundle hands them to iOS (`s8ram2` default 1807 = bits 0-3 plus 8-10, 3142 -> about 3506 MiB usable) and tests bits 4-7 (ION 56 + 52 MiB, 20 MiB, 24 MiB) in the same boot (s8ramtest now only tests the bits that s8ram2 does not hand over). Unproven: whether the 188 MiB block holds modem shared memory that only becomes live once a modem driver runs (we have none).

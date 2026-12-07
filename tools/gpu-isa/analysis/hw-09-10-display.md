@@ -72,3 +72,9 @@ Status: nothing built, run or flashed.
 - The DECON frame-done (INTERRUPT_PENDING 0x4c bit 13) is NOT a free-running 60 Hz refresh: the panel is DSI command mode, frame-done only fires for frames that are pushed. Idle: 0 of 600 ticks saw one; while the screen was updating: 227..360 of 600. The counts and the mean offset (0.4..1.2 ms after the tick) therefore follow our own copies, not the panel.
 - Consequence: phase-locking the vsync tick to frame-done (sweetfb_vsync=2) would lock to our own presents (circular), so it is NOT used. The real panel timing source is the TE line (GPIO to the panel, Samsung decon_dsi.c decon_vsync_thread), which needs an EINT/GIC handler; the 60 Hz tick stays the vsync source for CoreAnimation. 0214 stays in the tree, default off.
 - Clean image on the phone again: gl73.
+
+## 2026-12-07 bd1: first live DPU register dump from inside iOS (patch 0313, `s8dpuprobe=70`, kernel out-v322; the dump panicked after IDMA4)
+- DECON_F: +0x0 0x133, +0x30 0x1001000, +0x40 0x303011, +0x70 0x1281, +0x200 0xb9005a0 (2960 x 1440 resolution), +0x214 0x100000. [E]
+- Window blocks at DECON+0x1000+w*0x30: windows 0-4 read 0x300 / 0x1 (idle), window 5 reads 0x102 with +0xfc 0xb8f059f (position/size 1440 x 2960) and +0x100 0xff (alpha): exactly one window is live, the one S-Boot set up. [E]
+- IDMA0 is the scanning channel: base 0xcc000000 (the boot framebuffer), source size 0xb9005a0, IN_CON +0x8 0x2000000; IDMA1-4 are idle (+0x4 0x1f6, no base), DPP0 +0x0 0x4 enabled, DPP1-5 only +0x4 0x42. [E] So a multi-window path has five unused channels for layer surfaces, and the live window's alpha/blend setup is known; still missing: the SYSMMU state (not reached) and what changes while frames go out (second pass, not reached).
+- The panic was in the probe, not the display: ml_io_map ran out of mapping space on its 14th 16 KiB map (one per register block). Fixed: seven maps made once.
