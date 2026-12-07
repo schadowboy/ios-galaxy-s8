@@ -1,0 +1,54 @@
+diff --git a/osfmk/arm/pmap/s8_ram2.h b/osfmk/arm/pmap/s8_ram2.h
+index 12474ba..08bc266 100755
+--- a/osfmk/arm/pmap/s8_ram2.h
++++ b/osfmk/arm/pmap/s8_ram2.h
+@@ -11,7 +11,7 @@
+ #include <stdbool.h>
+ #include <stdint.h>
+ 
+-#define S8R_MAX 4
++#define S8R_MAX 12
+ 
+ struct s8r_range {
+ 	uint64_t pa;
+diff --git a/osfmk/arm64/s8_ram2.c b/osfmk/arm64/s8_ram2.c
+index ea1fd7d..b99a387 100755
+--- a/osfmk/arm64/s8_ram2.c
++++ b/osfmk/arm64/s8_ram2.c
+@@ -31,6 +31,19 @@ static const struct s8r_range s8r_candidates[S8R_MAX] = {
+ 	{ 0xB1200000ULL, 0x0B600000ULL },       /* bit 1: 182 MiB, up to the secure world hole at 0xBC800000 */
+ 	{ 0xD1400000ULL, 0x12800000ULL },       /* bit 2: 296 MiB, up to ION at 0xE3C00000 */
+ 	{ 0xEAC00000ULL, 0x08800000ULL },       /* bit 3: 136 MiB, up to 0xF3400000 */
++	/*
++	 * Bits 4..10 (patch 0312): the other reserved-memory carve-outs of Samsung's device tree, listed so that s8ramtest can find out which
++	 * of them are plain RAM that nobody uses under iOS (the pattern test through uncached mappings: a region the secure world protects
++	 * aborts on first access, a region that firmware writes to shows wrong words in the later verify passes). The table is not in address
++	 * order any more; s8_ram2_early() takes the lowest start and the highest end. Not part of s8ram2=15; hand over only after a clean test.
++	 */
++	{ 0xE3C00000ULL, 0x03800000ULL },       /* bit 4: ION, 56 MiB */
++	{ 0xE7400000ULL, 0x03400000ULL },       /* bit 5: ION, 52 MiB */
++	{ 0xD0000000ULL, 0x01400000ULL },       /* bit 6: 20 MiB, in front of range bit 2 */
++	{ 0xF3400000ULL, 0x01800000ULL },       /* bit 7: 24 MiB, behind range bit 3 */
++	{ 0xF4C00000ULL, 0x09000000ULL },       /* bit 8: 144 MiB */
++	{ 0xFDC00000ULL, 0x02000000ULL },       /* bit 9: 32 MiB */
++	{ 0xC0400000ULL, 0x0BC00000ULL },       /* bit 10: 188 MiB of the 228 MiB at 0xC0400000, up to the boot framebuffer at 0xCC000000 */
+ };
+ 
+ SECURITY_READ_ONLY_LATE(struct s8r_range) s8r[S8R_MAX];
+@@ -58,12 +71,14 @@ s8_ram2_early(uint64_t main_size)
+ 		if (!(mask & (1u << i))) {
+ 			continue;
+ 		}
+-		if (s8r_count == 0) {
++		if (s8r_count == 0 || s8r_candidates[i].pa < s8r_lo) {
+ 			s8r_lo = s8r_candidates[i].pa;
+ 		}
+ 		s8r[s8r_count++] = s8r_candidates[i];
+ 		s8r_bytes += s8r_candidates[i].len;
+-		end = s8r_candidates[i].pa + s8r_candidates[i].len;
++		if (s8r_candidates[i].pa + s8r_candidates[i].len > end) {
++			end = s8r_candidates[i].pa + s8r_candidates[i].len;
++		}
+ 	}
+ 	if (s8r_count != 0) {
+ 		s8r_span = end - s8r_lo;
