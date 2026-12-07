@@ -1,0 +1,290 @@
+diff --git a/iokit/Kernel/arm/S8Mali.cpp b/iokit/Kernel/arm/S8Mali.cpp
+index 67b1971..b162faa 100755
+--- a/iokit/Kernel/arm/S8Mali.cpp
++++ b/iokit/Kernel/arm/S8Mali.cpp
+@@ -85,6 +85,10 @@ void s8mali_log_bad_pa(uint64_t pa, uint32_t bo, uint64_t off, const char * step
+ /* osfmk/arm64/caches_asm.s: FlushPoC_DcacheRegion(VIRTUAL address, byte count): dc civac per line; it takes a VA, never a PA */
+ void FlushPoC_DcacheRegion(vm_offset_t va, size_t length);
+ void S8MaliStart(void);
++/* osfmk/kern/s8_ring.c (patch 0317): the work ring between the kernel and the helper daemon s8gpud */
++int s8ring_register(vm_offset_t kva, uint64_t size, uint32_t slots);
++void s8ring_unregister(vm_offset_t kva);
++int s8ring_wait(uint32_t tail, uint32_t timeout_ms, uint32_t * head_out);
+ }
+ 
+ /* selectors: the low byte of Linux's ioctl codes (DRM_COMMAND_BASE 0x40 + panfrost's number), as the S9+ service has them */
+@@ -99,6 +103,8 @@ enum {
+ 	kPanfrostMadvise        = 0x48,
+ 	kPanfrostSetLabelBO     = 0x49,         /* accepted, ignored */
+ 	kPanfrostSyncBO         = 0x4c,         /* accepted, ignored: buffers are write-combined */
++	kS8MaliRingReg          = 0x78,         /* patch 0317: register a buffer as the work ring (struct mali_ring: handle, slots) */
++	kS8MaliRingWait         = 0x79,         /* patch 0317: sleep until the ring's head differs from `tail` (struct mali_ring: tail, timeout_ms; head comes back) */
+ 	kS8MaliWait             = 0x7d,         /* wait for a job by its number (struct mali_wait) */
+ 	kS8MaliSurface          = 0x7e,         /* an IOSurface's memory as a buffer (struct mali_surface; patch 0163) */
+ };
+@@ -108,6 +114,12 @@ struct mali_wait {
+ 	int64_t timeout_ns;
+ };
+ 
++struct mali_ring {                              /* 24 bytes */
++	uint32_t handle, slots;                 /* RING_REG */
++	uint64_t head;                          /* RING_WAIT out */
++	uint32_t tail, timeout_ms;              /* RING_WAIT in */
++};
++
+ #define MALI_SURFACE_DESCRIBE   0xffffffffu     /* mali_surface.handle: only describe, make no buffer */
+ 
+ /* userland/s8mali/s8mali_drm.h struct s8mali_surface */
+@@ -333,6 +345,7 @@ class S8MaliUserClient : public IOUserClient
+ 	struct mali_buffer *    fBuffers;               /* handle n is fBuffers[n - 1] */
+ 	uint32_t                fNextBuffer;
+ 	uint32_t                fSubmits;
++	vm_offset_t             fRingKva;               /* patch 0317: the buffer this client registered as the work ring (0: none) */
+ 	bool                    fOpen;
+ 
+ 	struct mali_buffer * buffer(uint32_t handle);
+@@ -390,6 +403,10 @@ void
+ S8MaliUserClient::freeBuffer(struct mali_buffer * b)
+ {
+ 	STEP("freeBuffer enter va=0x%llx size=0x%llx backed=0x%llx", b->address, b->size, b->backed);
++	if (fRingKva != 0 && b->kva == fRingKva) {      /* patch 0317: the work ring's buffer goes away */
++		s8ring_unregister(fRingKva);
++		fRingKva = 0;
++	}
+ 	s8mali_unmap(b->address, b->size, b->backed);
+ 	STEP("freeBuffer unmapped va=0x%llx", b->address);
+ 	/*
+@@ -869,6 +886,7 @@ S8MaliUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *
+ 		struct drm_panfrost_madvise madvise;
+ 		struct mali_wait waitseq;
+ 		struct mali_surface surface;
++		struct mali_ring ring;
+ 	} r;
+ 	size_t size = args->structureInputSize;
+ 	struct mali_buffer * b;
+@@ -897,6 +915,18 @@ S8MaliUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *
+ 	bzero(&r, sizeof(r));
+ 	memcpy(&r, args->structureInput, size);
+ 
++	if (selector == kS8MaliRingWait) {      /* patch 0317: sleeps without gLock (the daemon's other calls must go on) */
++		uint32_t head = 0;
++
++		ret = s8ring_wait(r.ring.tail, r.ring.timeout_ms > 10000 ? 10000 : r.ring.timeout_ms, &head) == 0 ? kIOReturnSuccess : kIOReturnNotFound;
++		r.ring.head = head;
++		if (args->structureOutput != NULL && args->structureOutputSize >= size) {
++			memcpy(args->structureOutput, &r, size);
++			args->structureOutputSize = (uint32_t) size;
++		}
++		return ret;
++	}
++
+ 	/* jobs end inside SUBMIT, so these never block: any job number given out is done */
+ 	if (selector == kS8MaliWait || selector == kPanfrostWaitBO) {
+ 		uint64_t seq = r.waitseq.seq;
+@@ -933,6 +963,16 @@ S8MaliUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *
+ 	case kS8MaliSurface:
+ 		ret = surfaceBO(&r.surface);
+ 		break;
++	case kS8MaliRingReg:                    /* patch 0317 */
++		b = buffer(r.ring.handle);
++		if (b == NULL) {
++			ret = kIOReturnNotFound;
++		} else if (b->surface != NULL || s8ring_register(b->kva, b->backed, r.ring.slots) != 0) {
++			ret = kIOReturnBadArgument;
++		} else {
++			fRingKva = b->kva;
++		}
++		break;
+ 	case kPanfrostMmapBO:                   /* the offset is the handle: the program maps client memory of that type */
+ 		STEP("MMAP_BO handle=%u", r.mmap.handle);
+ 		ret =buffer(r.mmap.handle) != NULL ? kIOReturnSuccess : kIOReturnNotFound;
+diff --git a/osfmk/conf/files b/osfmk/conf/files
+index 99b9dcc..93935ae 100644
+--- a/osfmk/conf/files
++++ b/osfmk/conf/files
+@@ -210,6 +210,7 @@ osfmk/kern/s8_hotplug.c	standard
+ osfmk/kern/s8_coreidle.c	standard
+ osfmk/kern/s8_dpuprobe.c	standard
+ osfmk/kern/s8_bursty.c	standard
++osfmk/kern/s8_ring.c	standard
+ osfmk/kern/hibernate.c		optional hibernation
+ osfmk/kern/remote_time.c        standard
+ osfmk/kern/memset_s.c		standard
+diff --git a/osfmk/kern/s8_ring.c b/osfmk/kern/s8_ring.c
+new file mode 100755
+index 0000000..5cde340
+--- /dev/null
++++ b/osfmk/kern/s8_ring.c
+@@ -0,0 +1,172 @@
++/*
++ * s8_ring.c - work ring between the kernel and the helper daemon s8gpud (patch 0317)
++ *
++ * The daemon creates an ordinary S8Mali buffer, maps it, and registers it with selector 0x78 (S8MaliUserClient). Layout of the buffer:
++ * a 64 byte header {magic, slots, head, tail} followed by `slots` entries of 64 bytes. The kernel is the only producer (head), the daemon
++ * the only consumer (tail). Selector 0x79 sleeps in the kernel (1 ms polls) until head differs from the caller's tail or its timeout ends.
++ * s8ring_push() is what the AGX stand-in's submit path will call later; boot-arg s8ringtest=<n> starts a test producer when the ring is
++ * registered: n synthetic "clear to colour" entries 200 ms apart, then a log line with how many the daemon consumed.
++ */
++#include <kern/misc_protos.h>
++#include <kern/startup.h>
++#include <kern/thread.h>
++#include <kern/clock.h>
++#include <pexpert/pexpert.h>
++
++extern void IOSleep(unsigned milliseconds);
++/* osfmk/arm64/caches_asm.s: dc civac per line, VIRTUAL address */
++extern void FlushPoC_DcacheRegion(vm_offset_t va, size_t length);
++
++#define S8RING_MAGIC 0x47523853u /* "S8RG" */
++#define S8RING_HDR 64u
++#define S8RING_ENT 64u
++
++struct s8ring_hdr {
++	uint32_t magic, slots;
++	volatile uint32_t head;                 /* kernel writes */
++	volatile uint32_t tail;                 /* daemon writes */
++	uint32_t pad[12];
++};
++
++struct s8ring_ent {
++	uint64_t seq;
++	uint32_t kind;                          /* 1: clear the surface to rgba */
++	uint32_t rgba;
++	uint32_t surface, width, height;
++	uint32_t pad[9];
++};
++
++static volatile int s8ring_lock;
++static struct s8ring_hdr *s8ring_h;             /* NULL: no ring registered */
++static uint32_t s8ring_pushed, s8ring_full;
++static uint32_t s8ring_test_n, s8ring_started;
++
++static void
++s8ring_lk(void)
++{
++	while (__sync_lock_test_and_set(&s8ring_lock, 1)) {
++	}
++}
++
++static void
++s8ring_unlk(void)
++{
++	__sync_lock_release(&s8ring_lock);
++}
++
++/* 0 = pushed, -1 = no ring or full */
++int
++s8ring_push(const void *entry64)
++{
++	int ret = -1;
++
++	s8ring_lk();
++	if (s8ring_h != NULL) {
++		struct s8ring_hdr *h = s8ring_h;
++
++		FlushPoC_DcacheRegion((vm_offset_t)h, S8RING_HDR);      /* the daemon's tail write may sit in the other mapping's cache line */
++		if (h->head - h->tail < h->slots) {
++			vm_offset_t slot = (vm_offset_t)h + S8RING_HDR + (vm_offset_t)(h->head & (h->slots - 1)) * S8RING_ENT;
++
++			memcpy((void *)slot, entry64, S8RING_ENT);
++			FlushPoC_DcacheRegion(slot, S8RING_ENT);
++			__atomic_thread_fence(__ATOMIC_SEQ_CST);
++			h->head = h->head + 1;
++			FlushPoC_DcacheRegion((vm_offset_t)h, S8RING_HDR);
++			s8ring_pushed++;
++			ret = 0;
++		} else {
++			s8ring_full++;
++		}
++	}
++	s8ring_unlk();
++	return ret;
++}
++
++static void
++s8ring_producer(void *arg __unused, wait_result_t wr __unused)
++{
++	static const uint32_t colours[4] = { 0xff0000ffu, 0xff00ff00u, 0xffff0000u, 0xffffffffu };
++	struct s8ring_ent e;
++	uint32_t i;
++
++	for (i = 1; i <= s8ring_test_n; i++) {
++		bzero(&e, sizeof(e));
++		e.seq = i;
++		e.kind = 1;
++		e.rgba = colours[i & 3];
++		while (s8ring_push(&e) != 0) {          /* full or not registered: wait for the daemon */
++			IOSleep(20);
++		}
++		IOSleep(200);
++	}
++	IOSleep(500);
++	s8ring_lk();
++	printf("S8RING: producer done, pushed %u, was full %u times, daemon tail %u of head %u\n", s8ring_pushed, s8ring_full,
++	    s8ring_h != NULL ? s8ring_h->tail : 0, s8ring_h != NULL ? s8ring_h->head : 0);
++	s8ring_unlk();
++	thread_terminate_self();
++}
++
++/* the daemon registered its buffer: kva = the buffer's kernel address, size in bytes. 0 or -1 */
++int
++s8ring_register(vm_offset_t kva, uint64_t size, uint32_t slots)
++{
++	struct s8ring_hdr *h = (struct s8ring_hdr *)kva;
++	uint32_t n = 0;
++
++	if (slots < 2 || slots > 1024 || (slots & (slots - 1)) != 0 || size < S8RING_HDR + (uint64_t)slots * S8RING_ENT) {
++		return -1;
++	}
++	s8ring_lk();
++	bzero(h, S8RING_HDR);
++	h->magic = S8RING_MAGIC;
++	h->slots = slots;
++	FlushPoC_DcacheRegion((vm_offset_t)h, S8RING_HDR);
++	s8ring_h = h;
++	s8ring_pushed = s8ring_full = 0;
++	s8ring_unlk();
++	printf("S8RING: registered, %u slots, %llu bytes\n", slots, (unsigned long long)size);
++	if (!s8ring_started && PE_parse_boot_argn("s8ringtest", &n, sizeof(n)) && n > 0) {
++		thread_t th;
++
++		s8ring_started = 1;
++		s8ring_test_n = n > 100000 ? 100000 : n;
++		if (kernel_thread_start(s8ring_producer, NULL, &th) == KERN_SUCCESS) {
++			thread_deallocate(th);
++		}
++	}
++	return 0;
++}
++
++void
++s8ring_unregister(vm_offset_t kva)
++{
++	s8ring_lk();
++	if ((vm_offset_t)s8ring_h == kva) {
++		s8ring_h = NULL;
++	}
++	s8ring_unlk();
++}
++
++/* sleep until head != tail (the caller's view) or timeout_ms; returns head. -1: no ring */
++int
++s8ring_wait(uint32_t tail, uint32_t timeout_ms, uint32_t *head_out)
++{
++	uint32_t waited = 0;
++
++	for (;;) {
++		struct s8ring_hdr *h = s8ring_h;
++
++		if (h == NULL) {
++			return -1;
++		}
++		FlushPoC_DcacheRegion((vm_offset_t)h, S8RING_HDR);
++		if (h->head != tail || waited >= timeout_ms) {
++			*head_out = h->head;
++			return 0;
++		}
++		IOSleep(1);
++		waited++;
++	}
++}

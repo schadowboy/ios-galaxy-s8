@@ -1,0 +1,147 @@
+/*
+ * s8gpud: the helper daemon of the hook-free GPU path (option C of analysis/hook-free-path.md, design in
+ * analysis/helper-daemon-c-design.md). Milestone 2, step 1: only the ring. It opens the S8Mali service, makes one buffer, maps it,
+ * registers it as the kernel's work ring (selector 0x78 of kernel patch 0317), then consumes entries (selector 0x79 sleeps in the
+ * kernel until the producer has pushed one). With the kernel boot-arg s8ringtest=<n> the kernel pushes n synthetic "clear to colour"
+ * entries; this program checks that they arrive in order and complete, and logs the result. Drawing into the target surface comes next.
+ *
+ *   s8gpud [IDLE_SECONDS]     leave after that many seconds without an entry once one has arrived (default 20; 0: stay forever)
+ *
+ * Log: /var/mobile/s8gpud.log (else /tmp/s8gpud.log), and the same lines into the kernel log through selector 0x70.
+ * "S8GPUD: <what>" lines; the last one is "S8GPUD: ring test PASS" or "S8GPUD: ring test FAIL ...". NOT built or run yet (2026-12-07).
+ */
+#include <errno.h>
+#include <stdarg.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
+
+#include "s8mali_drm.h"
+
+#define SEL_LOG 0x70
+#define SEL_RING_REG 0x78
+#define SEL_RING_WAIT 0x79
+#define RING_BYTES 16384u
+#define RING_SLOTS 128u
+#define RING_HDR 64u
+#define RING_ENT 64u
+
+struct mali_ring {
+	uint32_t handle, slots;
+	uint64_t head;
+	uint32_t tail, timeout_ms;
+};
+struct ring_hdr {
+	uint32_t magic, slots;
+	volatile uint32_t head;
+	volatile uint32_t tail;
+	uint32_t pad[12];
+};
+struct ring_ent {
+	uint64_t seq;
+	uint32_t kind, rgba, surface, width, height;
+	uint32_t pad[9];
+};
+
+static FILE *logf;
+static int gfd = -1;
+
+static void
+say(const char *fmt, ...)
+{
+	char line[240];
+	va_list ap;
+
+	va_start(ap, fmt);
+	vsnprintf(line, sizeof(line) - 2, fmt, ap);
+	va_end(ap);
+	strlcat(line, "\n", sizeof(line));
+	if (logf != NULL) {
+		fputs(line, logf);
+		fflush(logf);
+	}
+	if (gfd >= 0) {
+		char text[240];
+
+		memset(text, 0, sizeof(text));
+		memcpy(text, line, strlen(line) < sizeof(text) - 1 ? strlen(line) : sizeof(text) - 1);
+		drmIoctl(gfd, _IOWR('d', SEL_LOG, char[240]), text);
+	}
+}
+
+int
+main(int argc, char **argv)
+{
+	const long idle_limit = argc > 1 ? atol(argv[1]) : 20;
+	struct drm_panfrost_create_bo c;
+	struct mali_ring rq;
+	struct ring_hdr *h;
+	uint32_t tail = 0, seen = 0, bad = 0;
+	uint64_t want = 1;
+	time_t last = time(NULL);
+
+	logf = fopen("/var/mobile/s8gpud.log", "a");
+	if (logf == NULL) {
+		logf = fopen("/tmp/s8gpud.log", "a");
+	}
+	if (!s8mali_wait_service(30)) {
+		say("S8GPUD: no S8Mali service");
+		return 1;
+	}
+	gfd = drmOpenWithType("panfrost", NULL, 0);
+	if (gfd < 0) {
+		say("S8GPUD: open failed errno=%d kr=%#x", errno, (unsigned)s8mali_last_kr());
+		return 1;
+	}
+	memset(&c, 0, sizeof(c));
+	c.size = RING_BYTES;
+	c.flags = PANFROST_BO_NOEXEC;
+	if (drmIoctl(gfd, DRM_IOCTL_PANFROST_CREATE_BO, &c) != 0 || c.handle == 0) {
+		say("S8GPUD: CREATE_BO failed errno=%d", errno);
+		return 1;
+	}
+	h = hakios_drm_map(gfd, c.handle, RING_BYTES);
+	if (h == (void *)-1) {
+		say("S8GPUD: map failed kr=%#x", (unsigned)s8mali_last_kr());
+		return 1;
+	}
+	memset(&rq, 0, sizeof(rq));
+	rq.handle = c.handle;
+	rq.slots = RING_SLOTS;
+	if (drmIoctl(gfd, _IOWR('d', SEL_RING_REG, struct mali_ring), &rq) != 0) {
+		say("S8GPUD: ring register failed errno=%d", errno);
+		return 1;
+	}
+	say("S8GPUD: ring registered, handle %u, magic %#x slots %u", c.handle, h->magic, h->slots);
+	for (;;) {
+		memset(&rq, 0, sizeof(rq));
+		rq.tail = tail;
+		rq.timeout_ms = 2000;
+		if (drmIoctl(gfd, _IOWR('d', SEL_RING_WAIT, struct mali_ring), &rq) != 0) {
+			say("S8GPUD: ring wait failed errno=%d", errno);
+			return 1;
+		}
+		while (tail != h->head) {
+			const struct ring_ent *e = (const struct ring_ent *)((const char *)h + RING_HDR + (size_t)(tail & (RING_SLOTS - 1)) * RING_ENT);
+
+			if (e->seq != want || e->kind != 1) {
+				bad++;
+				say("S8GPUD: entry %u wrong: seq %llu (wanted %llu) kind %u", tail, (unsigned long long)e->seq, (unsigned long long)want, e->kind);
+			}
+			want = e->seq + 1;
+			tail++;
+			h->tail = tail;
+			seen++;
+			last = time(NULL);
+		}
+		if (seen > 0 && idle_limit > 0 && time(NULL) - last >= idle_limit) {
+			break;
+		}
+	}
+	say("S8GPUD: consumed %u entries, %u wrong, last seq %llu", seen, bad, (unsigned long long)(want - 1));
+	say(seen > 0 && bad == 0 ? "S8GPUD: ring test PASS" : "S8GPUD: ring test FAIL");
+	return seen > 0 && bad == 0 ? 0 : 1;
+}
