@@ -12,10 +12,10 @@ index 6d0d9f8..1e2badb 100644
  osfmk/kern/memset_s.c		standard
 diff --git a/osfmk/kern/s8_dpuprobe.c b/osfmk/kern/s8_dpuprobe.c
 new file mode 100755
-index 0000000..bb33ea0
+index 0000000..b1c8959
 --- /dev/null
 +++ b/osfmk/kern/s8_dpuprobe.c
-@@ -0,0 +1,140 @@
+@@ -0,0 +1,177 @@
 +/*
 + * s8_dpuprobe.c - read-only dump of the live display pipeline (patch 0313)
 + *
@@ -33,6 +33,7 @@ index 0000000..bb33ea0
 +#include <kern/misc_protos.h>
 +#include <kern/startup.h>
 +#include <kern/thread.h>
++#include <kern/clock.h>
 +#include <pexpert/pexpert.h>
 +
 +extern void IOSleep(unsigned milliseconds);
@@ -138,6 +139,42 @@ index 0000000..bb33ea0
 +				IOSleep(2);
 +			}
 +		}
++	}
++	/*
++	 * Frame rate of the panel link, read-only: DECON FRAME_ID (+0x2a0) counts frames sent to the panel (regs-decon.h of the S8 kernel source).
++	 * bd10/bd11 showed it going 0xdf6 -> 0xe78 in 2 s on a static screen, i.e. ~65 frames/s with HW_SW_TRIG_CONTROL = 0x1281 (HW_TRIG_EN set:
++	 * the panel's TE line triggers the frames), so the TE-line vsync the compositor needs can be read here. Poll every 1 ms for 3 s and print
++	 * the interval histogram between FRAME_ID changes; INTERRUPT_PENDING (+0x4c) is read, never written.
++	 */
++	{
++		volatile uint32_t *d = s8d_reg(0x12860000ULL);
++		uint32_t last = d != NULL ? d[0x2a0 / 4] : 0, n = 0, bins[5] = { 0, 0, 0, 0, 0 };
++		uint64_t t_last = mach_absolute_time(), t0 = t_last, min_us = ~0ULL, max_us = 0, sum_us = 0, ns;
++
++		for (unsigned i = 0; d != NULL && i < 3000; i++) {
++			uint32_t id = d[0x2a0 / 4];
++
++			if (id != last) {
++				uint64_t now = mach_absolute_time();
++
++				absolutetime_to_nanoseconds(now - t_last, &ns);
++				ns /= 1000;
++				if (n > 0) {
++					min_us = ns < min_us ? ns : min_us;
++					max_us = ns > max_us ? ns : max_us;
++					sum_us += ns;
++					bins[ns < 15000 ? 0 : ns < 16300 ? 1 : ns < 17300 ? 2 : ns < 20000 ? 3 : 4]++;
++				}
++				n++;
++				last = id;
++				t_last = now;
++			}
++			IOSleep(1);
++		}
++		absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
++		printf("S8DPU: vsync: %u FRAME_ID changes in %llu ms, interval min %llu avg %llu max %llu us; <15 ms %u, <16.3 %u, <17.3 %u, <20 %u, more %u; pending now 0x%x, trig 0x%x\n",
++		    n, ns / 1000000, n > 1 ? min_us : 0, n > 1 ? sum_us / (n - 1) : 0, max_us, bins[0], bins[1], bins[2], bins[3], bins[4],
++		    d != NULL ? d[0x4c / 4] : 0, d != NULL ? d[0x70 / 4] : 0);
 +	}
 +	printf("S8DPU: done\n");
 +	thread_terminate_self();
