@@ -1,0 +1,57 @@
+diff --git a/osfmk/kern/s8_coreidle.c b/osfmk/kern/s8_coreidle.c
+index 487175b..3526824 100755
+--- a/osfmk/kern/s8_coreidle.c
++++ b/osfmk/kern/s8_coreidle.c
+@@ -20,10 +20,10 @@ extern void IOSleep(unsigned milliseconds);
+ extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+ extern int s8_hotplug_allowed;                  /* osfmk/kern/s8_hotplug.c: lets ml_cpu_can_exit() / SweetCPU take the offline path */
+ 
+-#define S8CI_FIRST 5
+ #define S8CI_LAST  7
+ #define S8CI_TICK_MS 50
+ 
++static uint32_t s8ci_first = 5;         /* lowest cpu the policy may take offline: 5 (A53 only), or 1 with boot-arg s8coreidle_big=1 (Mongoose 1..3 too) */
+ static uint32_t s8ci_ms;
+ static volatile uint8_t *s8ci_pmu;
+ static uint32_t s8ci_idle_ms[8];
+@@ -114,7 +114,7 @@ s8ci_thread(void *arg __unused, wait_result_t wr __unused)
+ 	s8ci_pmu = (volatile uint8_t *)ml_io_map(0x16480000UL, 0x10000);
+ 	thread_bind(processor_array[0]);
+ 	thread_block(THREAD_CONTINUE_NULL);
+-	printf("S8IDLE: running on cpu %d, offline after %u ms idle\n", cpu_number(), s8ci_ms);
++	printf("S8IDLE: running on cpu %d, offline after %u ms idle, cpus %u..%u may go offline\n", cpu_number(), s8ci_ms, s8ci_first, S8CI_LAST);
+ 	for (;;) {
+ 		IOSleep(S8CI_TICK_MS);
+ 		ticks++;
+@@ -149,7 +149,7 @@ s8ci_thread(void *arg __unused, wait_result_t wr __unused)
+ 			pressure = 0;
+ 			s8ci_online_cpu(c, s8ci_ep_ms[c]);
+ 		} else {
+-			for (uint32_t c = S8CI_LAST; c >= S8CI_FIRST; c--) {
++			for (uint32_t c = S8CI_LAST; c >= s8ci_first; c--) {
+ 				processor_t p = processor_array[c];
+ 
+ 				if (p != PROCESSOR_NULL && s8ci_online(p) && s8ci_idle_ms[c] >= s8ci_ms) {
+@@ -159,8 +159,9 @@ s8ci_thread(void *arg __unused, wait_result_t wr __unused)
+ 			}
+ 		}
+ 		if (ticks % (10000 / S8CI_TICK_MS) == 0) {
+-			printf("S8IDLE: summary: online %u, offline mask 0x%x, exits %u, starts %u, offline seconds cpu5 %u cpu6 %u cpu7 %u\n", online,
+-			    offmask, s8ci_exits, s8ci_starts, s8ci_off_ms[5] / 1000, s8ci_off_ms[6] / 1000, s8ci_off_ms[7] / 1000);
++			printf("S8IDLE: summary: online %u, offline mask 0x%x, exits %u, starts %u, offline seconds cpu1 %u cpu2 %u cpu3 %u cpu5 %u cpu6 %u cpu7 %u\n",
++			    online, offmask, s8ci_exits, s8ci_starts, s8ci_off_ms[1] / 1000, s8ci_off_ms[2] / 1000, s8ci_off_ms[3] / 1000,
++			    s8ci_off_ms[5] / 1000, s8ci_off_ms[6] / 1000, s8ci_off_ms[7] / 1000);
+ 		}
+ 	}
+ }
+@@ -175,6 +176,10 @@ s8_coreidle_init(void)
+ 		return;
+ 	}
+ 	s8ci_ms = v;
++	v = 0;
++	if (PE_parse_boot_argn("s8coreidle_big", &v, sizeof(v)) && v != 0) {
++		s8ci_first = 1;         /* cpu 0 always stays: boot core of the kernel, the policy thread is bound to it */
++	}
+ 	s8_hotplug_allowed = 1;
+ 	if (kernel_thread_start(s8ci_thread, NULL, &th) == KERN_SUCCESS) {
+ 		thread_deallocate(th);
