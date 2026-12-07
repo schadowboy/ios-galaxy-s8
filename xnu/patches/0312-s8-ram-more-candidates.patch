@@ -12,7 +12,7 @@ index 12474ba..08bc266 100755
  struct s8r_range {
  	uint64_t pa;
 diff --git a/osfmk/arm64/s8_ram2.c b/osfmk/arm64/s8_ram2.c
-index ea1fd7d..b99a387 100755
+index ea1fd7d..1900512 100755
 --- a/osfmk/arm64/s8_ram2.c
 +++ b/osfmk/arm64/s8_ram2.c
 @@ -31,6 +31,19 @@ static const struct s8r_range s8r_candidates[S8R_MAX] = {
@@ -35,7 +35,23 @@ index ea1fd7d..b99a387 100755
  };
  
  SECURITY_READ_ONLY_LATE(struct s8r_range) s8r[S8R_MAX];
-@@ -58,12 +71,14 @@ s8_ram2_early(uint64_t main_size)
+@@ -48,22 +61,27 @@ s8_ram2_early(uint64_t main_size)
+ 	uint32_t mask = 0;
+ 	uint64_t end = 0;
+ 
+-	if (PE_parse_boot_argn("s8ramtest", &s8r_test_mask, sizeof(s8r_test_mask)) && s8r_test_mask != 0) {
+-		return;
+-	}
++	/*
++	 * 0312: s8ramtest and s8ram2 now work together: the ranges of s8ram2 are handed to iOS, the ranges that only s8ramtest names are
++	 * pattern tested (a range in both is handed over, not tested: the test would overwrite what iOS keeps there).
++	 */
++	(void)PE_parse_boot_argn("s8ramtest", &s8r_test_mask, sizeof(s8r_test_mask));
+ 	if (!PE_parse_boot_argn("s8ram2", &mask, sizeof(mask))) {
+ 		return;
+ 	}
++	s8r_test_mask &= ~mask;
+ 	for (uint32_t i = 0; i < S8R_MAX; i++) {
  		if (!(mask & (1u << i))) {
  			continue;
  		}
@@ -52,3 +68,11 @@ index ea1fd7d..b99a387 100755
  	}
  	if (s8r_count != 0) {
  		s8r_span = end - s8r_lo;
+@@ -172,7 +190,6 @@ s8_ram2_init(void)
+ 		if (kernel_thread_start(s8r_test_thread, NULL, &th) == KERN_SUCCESS) {
+ 			thread_deallocate(th);
+ 		}
+-		return;
+ 	}
+ 	for (uint32_t i = 0; i < s8r_count; i++) {
+ 		const uint64_t va = (uint64_t)phystokv((pmap_paddr_t)s8r[i].pa);

@@ -1,5 +1,5 @@
 diff --git a/osfmk/kern/s8_coreidle.c b/osfmk/kern/s8_coreidle.c
-index 487175b..3526824 100755
+index 487175b..03c25f0 100755
 --- a/osfmk/kern/s8_coreidle.c
 +++ b/osfmk/kern/s8_coreidle.c
 @@ -20,10 +20,10 @@ extern void IOSleep(unsigned milliseconds);
@@ -23,7 +23,17 @@ index 487175b..3526824 100755
  	for (;;) {
  		IOSleep(S8CI_TICK_MS);
  		ticks++;
-@@ -149,7 +149,7 @@ s8ci_thread(void *arg __unused, wait_result_t wr __unused)
+@@ -127,7 +127,8 @@ s8ci_thread(void *arg __unused, wait_result_t wr __unused)
+ 				continue;
+ 			}
+ 			if (!s8ci_online(p)) {
+-				if (p->state == PROCESSOR_OFF_LINE) {
++				/* only the cores this policy may take offline: bd1 (2026-12-07) had it start Mongoose cpu 3 that the hotplug test had taken down */
++				if (p->state == PROCESSOR_OFF_LINE && c >= s8ci_first) {
+ 					offmask |= 1u << c;
+ 					s8ci_off_ms[c] += S8CI_TICK_MS;
+ 					s8ci_ep_ms[c] += S8CI_TICK_MS;
+@@ -149,7 +150,7 @@ s8ci_thread(void *arg __unused, wait_result_t wr __unused)
  			pressure = 0;
  			s8ci_online_cpu(c, s8ci_ep_ms[c]);
  		} else {
@@ -32,7 +42,7 @@ index 487175b..3526824 100755
  				processor_t p = processor_array[c];
  
  				if (p != PROCESSOR_NULL && s8ci_online(p) && s8ci_idle_ms[c] >= s8ci_ms) {
-@@ -159,8 +159,9 @@ s8ci_thread(void *arg __unused, wait_result_t wr __unused)
+@@ -159,8 +160,9 @@ s8ci_thread(void *arg __unused, wait_result_t wr __unused)
  			}
  		}
  		if (ticks % (10000 / S8CI_TICK_MS) == 0) {
@@ -44,7 +54,7 @@ index 487175b..3526824 100755
  		}
  	}
  }
-@@ -175,6 +176,10 @@ s8_coreidle_init(void)
+@@ -175,6 +177,10 @@ s8_coreidle_init(void)
  		return;
  	}
  	s8ci_ms = v;

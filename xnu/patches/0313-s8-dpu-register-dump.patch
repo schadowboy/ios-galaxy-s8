@@ -12,10 +12,10 @@ index 6d0d9f8..1e2badb 100644
  osfmk/kern/memset_s.c		standard
 diff --git a/osfmk/kern/s8_dpuprobe.c b/osfmk/kern/s8_dpuprobe.c
 new file mode 100755
-index 0000000..940b9c0
+index 0000000..16eaa22
 --- /dev/null
 +++ b/osfmk/kern/s8_dpuprobe.c
-@@ -0,0 +1,102 @@
+@@ -0,0 +1,139 @@
 +/*
 + * s8_dpuprobe.c - read-only dump of the live display pipeline (patch 0313)
 + *
@@ -26,6 +26,9 @@ index 0000000..940b9c0
 + * six window blocks, the six DPP and six IDMA channels and the three SYSMMUs, prints every non-zero register ("S8DPU:"), then reads them
 + * again 2 s later and prints the ones that changed ("S8DPU: dyn"). Reads only, nothing is written. The SYSMMUs come last (an IOMMU whose
 + * clock is gated can stall the bus: the line before each block names it).
++ *
++ * bd1 (2026-12-07): one ml_io_map per register block ran out of mapping space after 13 maps (kmem_alloc 16384 failed, KERN_NO_SPACE). Now
++ * seven maps in all, each covering several blocks (the pages are 16 KiB), made once and used by both passes.
 + */
 +#include <kern/misc_protos.h>
 +#include <kern/startup.h>
@@ -53,8 +56,42 @@ index 0000000..940b9c0
 +#define S8D_NBLK (sizeof(s8d_blks) / sizeof(s8d_blks[0]))
 +#define S8D_WORDS 0xC0          /* 0x300 / 4 */
 +
++struct s8d_map {
++	uint64_t pa;            /* 16 KiB aligned */
++	uint32_t len;
++	volatile uint8_t *va;
++};
++
++static struct s8d_map s8d_maps[] = {
++	{ 0x12860000ULL, 0x4000, NULL },        /* DECON, DECONWIN */
++	{ 0x12850000ULL, 0x8000, NULL },        /* DPP0..4 */
++	{ 0x12890000ULL, 0x4000, NULL },        /* DPP5 */
++	{ 0x128b0000ULL, 0x8000, NULL },        /* IDMA0..5 */
++	{ 0x12900000ULL, 0x4000, NULL },        /* SYSMMU0 */
++	{ 0x12910000ULL, 0x4000, NULL },        /* SYSMMU1 */
++	{ 0x12920000ULL, 0x4000, NULL },        /* SYSMMU2 */
++};
++#define S8D_NMAP (sizeof(s8d_maps) / sizeof(s8d_maps[0]))
++
 +static uint32_t s8d_snap[2][S8D_NBLK][S8D_WORDS];
 +static uint32_t s8d_secs;
++
++/* the mapped address of a physical register address, mapping its region on first use */
++static volatile uint32_t *
++s8d_reg(uint64_t pa)
++{
++	for (unsigned m = 0; m < S8D_NMAP; m++) {
++		struct s8d_map *k = &s8d_maps[m];
++
++		if (pa >= k->pa && pa < k->pa + k->len) {
++			if (k->va == NULL) {
++				k->va = (volatile uint8_t *)ml_io_map((vm_offset_t)k->pa, k->len);
++			}
++			return k->va == NULL ? NULL : (volatile uint32_t *)(k->va + (pa - k->pa));
++		}
++	}
++	return NULL;
++}
 +
 +static void
 +s8d_read(unsigned pass, bool print_nonzero)
@@ -66,7 +103,7 @@ index 0000000..940b9c0
 +			printf("S8DPU: reading %s\n", k->name);
 +			IOSleep(20);
 +		}
-+		volatile uint32_t *r = (volatile uint32_t *)ml_io_map((vm_offset_t)k->pa, 0x1000);
++		volatile uint32_t *r = s8d_reg(k->pa);
 +
 +		if (r == NULL) {
 +			printf("S8DPU: cannot map %s\n", k->name);
