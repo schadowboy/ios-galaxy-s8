@@ -71,6 +71,27 @@ s8x_imm(char * s, size_t n, uint8_t v)
 	snprintf(s, n, "uintBitsToFloat(0x%08xu)", (unsigned)sf_minifloat(v));
 }
 
+/* integer sources (s8f_s16 / s8f_s32): register when bits 7:6 are 10 or 11, else the byte itself */
+static inline void
+s8x_s16(char * s, size_t n, uint8_t v)
+{
+	if ((v >> 6) >= 2) {
+		snprintf(s, n, "ghu(%u)", v & 0x3f);
+	} else {
+		snprintf(s, n, "%uu", v);
+	}
+}
+
+static inline void
+s8x_s32(char * s, size_t n, uint8_t v)
+{
+	if ((v >> 6) >= 2) {
+		snprintf(s, n, "r[%u]", (v & 0x3f) >> 1);
+	} else {
+		snprintf(s, n, "%uu", v);
+	}
+}
+
 /* translate one instruction; returns its length, 0 if it cannot be translated, -1 at the end marker */
 static inline int
 s8x_step(struct s8x_buf * o, struct s8x_info * info, const uint8_t * b, unsigned avail, unsigned * last_iter)
@@ -203,16 +224,95 @@ s8x_step(struct s8x_buf * o, struct s8x_info * info, const uint8_t * b, unsigned
 			return 0;
 		}
 		return (int)len;
-	case 0xa2: case 0xe2:                                   /* get_sr: only the pixel position, sr 48 / 49 (ASSUMED) */
-		if (b[2] != 48 && b[2] != 49) {
+	case 0x0e: case 0x4e:                                   /* integer add, 6 B */
+		if (len != 6) {
 			return 0;
 		}
-		if (op == 0xa2) {
-			s8x_put(o, "  shu(%u, uint(gl_FragCoord.%c) & 0xffffu);\n", b[1], b[2] == 48 ? 'x' : 'y');
+		if (b[4] & 15) {
+			s8x_s32(a, sizeof(a), b[2]);
+			s8x_s32(m, sizeof(m), b[3]);
+			s8x_put(o, "  r[%u] = %s + %s;\n", (b[1] >> 3) & 63, a, m);
 		} else {
-			s8x_put(o, "  r[%u] = uint(gl_FragCoord.%c);\n", (b[1] >> 1) & 63, b[2] == 48 ? 'x' : 'y');
+			s8x_s16(a, sizeof(a), b[2]);
+			s8x_s16(m, sizeof(m), b[3]);
+			s8x_put(o, "  shu(%u, (%s + %s) & 0xffffu);\n", b[1] >> 2, a, m);
 		}
 		return (int)len;
+	case 0x8e:                                              /* 16-bit multiply-add, 8 B */
+		if (len != 8 || (b[4] & 15)) {
+			return 0;
+		}
+		s8x_s16(a, sizeof(a), b[2]);
+		s8x_s16(m, sizeof(m), b[3]);
+		s8x_s16(c, sizeof(c), b[6]);
+		s8x_put(o, "  shu(%u, (%s * %s + %s) & 0xffffu);\n", b[1] >> 2, a, m, c);
+		return (int)len;
+	case 0x7e: {                                            /* bit operation with a truth table in b4 >> 4 */
+		const unsigned tt = b[4] >> 4;
+		const int w32 = (b[4] & 15) != 0;
+		char bb[48], expr[200];
+		size_t used = 0;
+
+		if (w32) {
+			s8x_s32(a, sizeof(a), b[2]);
+		} else {
+			s8x_s16(a, sizeof(a), b[2]);
+		}
+		if ((b[3] >> 6) >= 2) {
+			if (w32) {
+				s8x_s32(bb, sizeof(bb), b[3]);
+			} else {
+				s8x_s16(bb, sizeof(bb), b[3]);
+			}
+		} else {
+			uint32_t v = (uint32_t)b[3] | ((uint32_t)((b[5] >> 4) & 3) << 6);
+
+			if (!w32) {
+				v = (uint32_t)(uint16_t)(int16_t)(int8_t)v;     /* the 16-bit form sign-extends (ASSUMED) */
+			}
+			snprintf(bb, sizeof(bb), "0x%xu", v);
+		}
+		used += (size_t)snprintf(expr + used, sizeof(expr) - used, "0u");
+		if (tt & 1) used += (size_t)snprintf(expr + used, sizeof(expr) - used, " | (~%s & ~%s)", a, bb);
+		if (tt & 2) used += (size_t)snprintf(expr + used, sizeof(expr) - used, " | (%s & ~%s)", a, bb);
+		if (tt & 4) used += (size_t)snprintf(expr + used, sizeof(expr) - used, " | (~%s & %s)", a, bb);
+		if (tt & 8) used += (size_t)snprintf(expr + used, sizeof(expr) - used, " | (%s & %s)", a, bb);
+		if (w32) {
+			s8x_put(o, "  r[%u] = %s;\n", (b[1] >> 3) & 63, expr);
+		} else {
+			s8x_put(o, "  shu(%u, (%s) & 0xffffu);\n", b[1] >> 2, expr);
+		}
+		return (int)len;
+	}
+	case 0xa2: case 0xe2: {                                 /* get_sr (ASSUMED): 0x10 / 0x11 pixel x / y, 0x30 / 0x31 position in the 32x32 tile */
+		const char axis = (b[2] & 1) ? 'y' : 'x';
+		char v[48];
+
+		if (b[2] == 0x10 || b[2] == 0x11) {
+			snprintf(v, sizeof(v), "uint(gl_FragCoord.%c)", axis);
+		} else if (b[2] == 0x30 || b[2] == 0x31) {
+			snprintf(v, sizeof(v), "(uint(gl_FragCoord.%c) & 31u)", axis);
+		} else {
+			return 0;                                       /* sr 0, 1, 6, 8: meaning unknown */
+		}
+		if (op == 0xa2) {
+			s8x_put(o, "  shu(%u, %s & 0xffffu);\n", b[1], v);
+		} else {
+			s8x_put(o, "  r[%u] = %s;\n", (b[1] >> 1) & 63, v);
+		}
+		return (int)len;
+	}
+	case 0xbe: {                                            /* conversions between integers and floats (32-bit modes only) */
+		s8x_s32(a, sizeof(a), b[3]);
+		switch (b[2] & 0x3f) {
+		case 8:  s8x_put(o, "  r[%u] = uint(max(uintBitsToFloat(%s), 0.0));\n", (b[1] >> 3) & 63, a); break;
+		case 9:  s8x_put(o, "  r[%u] = uint(int(uintBitsToFloat(%s)));\n", (b[1] >> 3) & 63, a); break;
+		case 10: s8x_put(o, "  r[%u] = floatBitsToUint(float(%s));\n", (b[1] >> 3) & 63, a); break;
+		case 11: s8x_put(o, "  r[%u] = floatBitsToUint(float(int(%s)));\n", (b[1] >> 3) & 63, a); break;
+		default: return 0;
+		}
+		return (int)len;
+	}
 	case 0x4a: case 0x8a: {
 		const unsigned d = ((b[1] - 1) / 8) & 63;
 
