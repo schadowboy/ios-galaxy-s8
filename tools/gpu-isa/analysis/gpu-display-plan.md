@@ -65,3 +65,9 @@ Nothing here is built yet; this file is the plan.
 ## bd53 (kernel out-v342 = 3ceea2d): the quad draws have no fragment program in the decoder [E]
 - 262 draws, still 7 / 5 distinct hashes. For every quad draw (kind 1, 6 vertices) the last ring word, the low half of `fs.entry`, is 0: `s8s_scan` never found a fragment program for this draw form, so it is a decoder gap and not an address-mapping problem. The 25-vertex draws have fragment entries (low halves 0x2e7f0, 0x2ea70, 0x2ec30).
 - Next: find how the kind-1 draws bind their fragment state (the LOAD5 `c0` record the decoder expects is apparently absent or has another form) from a stream dump of one of these passes.
+
+## bd56 (kernel out-v345 = 5096928, patch 0326): the live compositor's fragment programs are found [E]
+- The state record of the indexed quad draws starts 0x0009051f / 0x0009851f (bd55); the decoder only accepted upper halves 0x0001 and 0x0011. With 0x0009 added: fragment program mapped for 207 of 216 draws (bd53: 117 of 262), 13 distinct fragment hashes, 5 vertex hashes (hash 0 included in both counts), no panic.
+- The quads of the first passes use three fragment programs (hashes 165b8408, 0f9504c0, be239e26; VA low halves 0x20c80, 0x20f60, 0x21270), no-blend / blend / blend.
+- Open: 9 draws without a fragment program; vertex program unresolved for 42 draws (e.g. draw 0 of passes 1, 2, 3); the viewport is missing in passes 2 and 3 (flag bit 0 clear).
+- Next for the translator: get the bytes of these 13 programs off the phone (the ring entries only carry hashes), disassemble them with the host decoder (core/s8gfx_frag.h), and write the first GLSL translation for the three quad programs.
