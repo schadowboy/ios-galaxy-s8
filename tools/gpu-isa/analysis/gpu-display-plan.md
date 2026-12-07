@@ -84,3 +84,9 @@ Nothing here is built yet; this file is the plan.
 - Quad program B (0x20f60, 16 instructions): `iter`, `texture_sample`, `ld_tile`, four `c6` arithmetic, `st_tile`: a texture blended over the destination inside the shader [I].
 - Quad program C (0x21270, 22 instructions): `ld_tile`, float immediates, arithmetic, `texture_sample`, `st_tile` [E for the list]; probably a colour/dither step [I]. Its start comes from the unverified fallback (how 3).
 - For the translator this means the GPU side needs, in order: varyings (A), 2D sampling plus destination read = framebuffer fetch (B), then C.
+
+## G3 started: AGX fragment -> GLSL ES translator (core/s8gfx_xlate.h, tests/xlate_test.c) [E, host]
+- Of the 42 fragment programs captured in bd59, 16 translate, compile on Mesa llvmpipe and give the interpreter's pixel (difference 0 of 255 over 64 random inputs each), including quad programs A, B and C. 0 differ. 25 are not translated (no start found, or opcodes `0e`, `0a` functions other than rcp/sqrt, `de`, `e2` of other registers), 1 stops in the interpreter.
+- Limits: this proves translator = interpreter, not interpreter = A11 hardware. Textures are 1x1 (coordinate units and filtering untested), one varying only, not yet run on the Mali.
+- Interpreter fix: `09 .. f0 ff` (live compositor) stores the f16 halves; only `09 .. f2 ff` stores f32 r0..r3. The kernel's copy of the header still has the old behaviour (its executor is off: `s8agxexec=none`).
+- Next: run these three in s8gpud on the Mali with the real varyings, uniforms and textures of their draws (the ring entries need to carry vertex output and texture addresses).

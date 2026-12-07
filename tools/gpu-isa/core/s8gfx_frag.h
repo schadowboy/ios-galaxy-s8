@@ -938,11 +938,20 @@ s8f_run(struct s8f_ctx * c, const uint8_t * p, unsigned len)
 			pc += 4;
 		} else if (op == 0x38) {
 			pc += 2;
-		} else if (op == 0x09 || op == 0x89) {                  /* st_tile: r0..r3 */
-			c->out[0] = c->r[0];
-			c->out[1] = c->r[1];
-			c->out[2] = c->r[2];
-			c->out[3] = c->r[3];
+		} else if (op == 0x09 || op == 0x89) {                  /* st_tile: r0..r3, or the f16 halves h0.. when b6 bit 1 is clear */
+			if (op == 0x09 && c->rd == 0 && c->fetch == 0 && !(b[6] & 0x02)) {
+				/* live compositor `09 02 .. f0 ff` (bd59) stores halves; the test scenes' `09 02 .. f2 ff` stores f32 */
+				unsigned mask = b[6] >> 4, k, j = 0;
+
+				for (k = 0; k < 4; k++) {
+					c->out[k] = ((mask >> k) & 1) ? sf_h2f(s8f_gh(c, j++)) : (k == 3) ? SF_ONE : SF_ZERO;
+				}
+			} else {
+				c->out[0] = c->r[0];
+				c->out[1] = c->r[1];
+				c->out[2] = c->r[2];
+				c->out[3] = c->r[3];
+			}
 			c->stored = 1;
 			pc += 8;
 		} else if (op == 0x45 && pc + 8 <= len) {
