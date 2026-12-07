@@ -90,3 +90,9 @@ Nothing here is built yet; this file is the plan.
 - Limits: this proves translator = interpreter, not interpreter = A11 hardware. Textures are 1x1 (coordinate units and filtering untested), one varying only, not yet run on the Mali.
 - Interpreter fix: `09 .. f0 ff` (live compositor) stores the f16 halves; only `09 .. f2 ff` stores f32 r0..r3. The kernel's copy of the header still has the old behaviour (its executor is off: `s8agxexec=none`).
 - Next: run these three in s8gpud on the Mali with the real varyings, uniforms and textures of their draws (the ring entries need to carry vertex output and texture addresses).
+
+## bd60 (out-v347, root v66): translated AGX shaders run on the Mali [E, device]
+- No panic. Renderer "Mali-G71 (Panfrost)", OpenGL ES 3.1 (Mesa 25.0.7), GL_EXT_shader_framebuffer_fetch present.
+- s8gpud's two self-test programs (hand-assembled AGX encodings, translated by core/s8gfx_xlate.h on the phone) both give the expected pixel: constant store ff4080ff, destination read plus multiply ff286464. glError 0.
+- Not yet shown: Apple's compositor programs on the Mali with their real varyings, uniforms and textures; nothing from this path reaches the screen.
+- Next: the draw data. The ring entries must carry the draw's vertex output (or the vertex program and its buffers), the fragment uniforms and the texture descriptors and addresses, and the daemon needs the texel memory.
