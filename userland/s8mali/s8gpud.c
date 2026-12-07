@@ -89,6 +89,7 @@ main(int argc, char **argv)
 	uint32_t tail = 0, seen = 0, bad = 0;
 	uint64_t want = 1, lat_n = 0, lat_sum = 0, lat_max = 0, lat_min = ~0ULL, lat_bin[7] = { 0, 0, 0, 0, 0, 0, 0 };
 	uint64_t draw_n = 0, draw_sum = 0, draw_max = 0, draw_min = ~0ULL, draw_bad = 0;
+	uint64_t pass_n = 0, pass_draws = 0, pass_vs = 0, pass_fs = 0, pass_unk = 0, pass_max = 0;
 	int gl_ok = 0;
 	mach_timebase_info_data_t tb;
 	time_t last = time(NULL), started = time(NULL);
@@ -146,6 +147,25 @@ main(int argc, char **argv)
 		while (tail != h->head) {
 			const struct ring_ent *e = (const struct ring_ent *)((const char *)h + RING_HDR + (size_t)(tail & (RING_SLOTS - 1)) * RING_ENT);
 
+			if (e->kind == 2) {     /* patch 0320: one decoded render pass of the AGX stand-in (decode only: nothing is drawn yet) */
+				const uint32_t *w = (const uint32_t *)e;        /* e[5] draws, e[6] target lo, e[7] width, e[8] height, e[9] pass, e[10] passes, e[11] vs ok, e[12] fs ok, e[13] target flags, e[14] unknown words, e[15] target hi */
+
+				pass_n++;
+				pass_draws += w[5];
+				pass_vs += w[11];
+				pass_fs += w[12];
+				pass_unk += w[14];
+				pass_max = w[5] > pass_max ? w[5] : pass_max;
+				if (pass_n <= 24) {
+					say("S8GPUD: pass %llu: %ux%u target %08x%08x flags %u, pass %u of %u, draws %u (vs bytes %u, fs bytes %u), unknown words %u",
+					    (unsigned long long)e->seq, w[7], w[8], w[15], w[6], w[13], w[9], w[10], w[5], w[11], w[12], w[14]);
+				}
+				tail++;
+				h->tail = tail;
+				seen++;
+				last = time(NULL);
+				continue;
+			}
 			if (e->seq != want || e->kind != 1) {
 				bad++;
 				say("S8GPUD: entry %u wrong: seq %llu (wanted %llu) kind %u", tail, (unsigned long long)e->seq, (unsigned long long)want, e->kind);
@@ -197,6 +217,9 @@ main(int argc, char **argv)
 	    (unsigned long long)lat_n, (unsigned long long)(lat_n ? lat_min : 0), (unsigned long long)(lat_n ? lat_sum / lat_n : 0),
 	    (unsigned long long)lat_max, (unsigned long long)lat_bin[0], (unsigned long long)lat_bin[1], (unsigned long long)lat_bin[2],
 	    (unsigned long long)lat_bin[3], (unsigned long long)lat_bin[4], (unsigned long long)lat_bin[5], (unsigned long long)lat_bin[6]);
+	say("S8GPUD: decoded passes %llu: %llu draws (most in one pass %llu), vertex program bytes mapped for %llu, fragment for %llu, unknown stream words %llu",
+	    (unsigned long long)pass_n, (unsigned long long)pass_draws, (unsigned long long)pass_max, (unsigned long long)pass_vs,
+	    (unsigned long long)pass_fs, (unsigned long long)pass_unk);
 	say("S8GPUD: draws %llu, wrong pixel %llu: clear+finish+readback min %llu avg %llu max %llu us", (unsigned long long)draw_n, (unsigned long long)draw_bad,
 	    (unsigned long long)(draw_n ? draw_min : 0), (unsigned long long)(draw_n ? draw_sum / draw_n : 0), (unsigned long long)draw_max);
 	say(seen > 0 && bad == 0 ? "S8GPUD: ring test PASS" : "S8GPUD: ring test FAIL");

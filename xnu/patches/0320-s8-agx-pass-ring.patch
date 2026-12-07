@@ -1,0 +1,118 @@
+diff --git a/iokit/Kernel/arm/S8Agx.cpp b/iokit/Kernel/arm/S8Agx.cpp
+--- a/iokit/Kernel/arm/S8Agx.cpp
++++ b/iokit/Kernel/arm/S8Agx.cpp
+@@ -214,6 +214,7 @@
+ 	bool resolveVa(uint64_t va, uint8_t ** mem, uint64_t * avail);
+ 	static int streamRd(void * ctx, uint64_t va, uint32_t * out);
+ 	void logCompositor(void);
++	void pushPasses(void);
+ 	void execComposite(void);
+ 	bool compVertex(struct s8f_ctx & c, uint32_t vid, const uint8_t * code, unsigned codelen, const uint32_t * uni, const uint32_t * vp, struct s8r_vtx * out, uint32_t * nvar);
+ 	void bindUniforms(const struct s8s_prog * pg, uint32_t * uni);
+@@ -528,6 +529,7 @@
+  */
+ static char gExecName[32] = "s8mtl_test";
+ static char gExecName2[32] = "";                /* boot-arg s8agxexec2=<process prefix>: a second process whose submits are executed (SpringBoard) */
++static char gCompName[32] = "";                /* patch 0320, boot-arg s8agxcomp=<process prefix>: every submit of that process is decoded (passes and draws) and handed to the work ring as kind 2 entries */
+ static char gProgName[32] = "";                 /* boot-arg s8agxprogs=<process prefix>: log the bytes of every new shader that process submits */
+ 
+ /* float bits -> 8-bit unorm, round half up, integer arithmetic only */
+@@ -1600,6 +1602,81 @@
+ }
+ 
+ /*
++ * Patch 0320: the decode-only half of the hook-free GPU path. Same walk as logCompositor (kernel command list -> passes -> draws), but nothing is
++ * logged per draw and nothing is executed: every pass becomes one 64-byte work ring entry for the helper daemon (kind 2), see
++ * analysis/gpu-display-plan.md stage G2. Entry: seq, ts, kind 2, rgba = number of draws, surface = target VA low 32 bits, width, height,
++ * pad[0] = pass index, pad[1] = passes in this command list, pad[2] = draws whose vertex program bytes are mapped, pad[3] = same for fragment,
++ * pad[4] = bit 0 target known, bit 1 target mapped, pad[5] = unknown stream words, pad[6] = target VA high 32 bits.
++ */
++extern "C" int s8ring_push(const void * entry64);
++
++void
++AGXDeviceUserClient::pushPasses(void)
++{
++	static const int kMaxPass = 24, kMaxDraw = 48;
++	static volatile SInt32 seqno;
++	struct s8s_pass * passes;
++	struct s8s_draw * draws;
++
++	passes = (struct s8s_pass *)IOMallocZero(sizeof(*passes) * kMaxPass);
++	draws = (struct s8s_draw *)IOMallocZero(sizeof(*draws) * kMaxDraw);
++	if (passes == NULL || draws == NULL) {
++		goto out;
++	}
++	for (uint32_t r = 0; r < fShmemCount && r < kShmemMax; r++) {
++		if (fShmemBuf[r] == NULL || fShmemType == NULL || fShmemType[r] != 1) {
++			continue;
++		}
++		const uint32_t * cl = (const uint32_t *)fShmemBuf[r]->getBytesNoCopy();
++		int np = s8s_find_passes(cl, (uint32_t)(fShmemBuf[r]->getLength() / 4), passes, kMaxPass);
++
++		for (int pi = 0; pi < np; pi++) {
++			struct s8s_pass * p = &passes[pi];
++			struct s8s_stats st;
++			uint8_t * tp;
++			uint64_t ta = 0;
++			uint32_t e[16];
++
++			s8s_pass_target(streamRd, this, p);
++			bool tok = p->has_target && resolveVa(p->target_va, &tp, &ta);
++			int nd = s8s_scan(streamRd, this, p->stream, (uint32_t)pi, draws, kMaxDraw, &st);
++			uint32_t vsok = 0, fsok = 0;
++
++			for (int di = 0; di < nd; di++) {
++				uint8_t * q;
++				uint64_t a;
++
++				vsok += resolveVa(draws[di].vs.entry, &q, &a) ? 1 : 0;
++				fsok += resolveVa(draws[di].fs.entry, &q, &a) ? 1 : 0;
++			}
++			bzero(e, sizeof(e));
++			*(uint64_t *)&e[0] = (uint64_t)(uint32_t)OSIncrementAtomic((SInt32 *)&seqno) + 1;
++			*(uint64_t *)&e[2] = mach_absolute_time();
++			e[4] = 2;
++			e[5] = (uint32_t)nd;
++			e[6] = (uint32_t)p->target_va;
++			e[7] = (uint32_t)p->width;
++			e[8] = (uint32_t)p->height;
++			e[9] = (uint32_t)pi;
++			e[10] = (uint32_t)np;
++			e[11] = vsok;
++			e[12] = fsok;
++			e[13] = (p->has_target ? 1u : 0u) | (tok ? 2u : 0u);
++			e[14] = (uint32_t)st.unknown_words;
++			e[15] = (uint32_t)(p->target_va >> 32);
++			(void)s8ring_push(e);
++		}
++	}
++out:
++	if (passes != NULL) {
++		IOFree(passes, sizeof(*passes) * kMaxPass);
++	}
++	if (draws != NULL) {
++		IOFree(draws, sizeof(*draws) * kMaxDraw);
++	}
++}
++
++/*
+  * Shader corpus: every vertex (0x0001001f/2f) and fragment (0x0009051f/851f/011f) state record that points at a program not logged yet gets its first
+  * 0x100 bytes printed ("S8AGX: P <v|f> <va> +<start> <hex 32 B>", 8 lines per program), so the instruction forms of real clients can be decoded offline.
+  */
+@@ -2286,6 +2363,8 @@
+ 			proc_selfname(xname, sizeof(xname));
+ 			if (strncmp(xname, gExecName, strlen(gExecName)) == 0 || (gExecName2[0] != 0 && strncmp(xname, gExecName2, strlen(gExecName2)) == 0)) {
+ 				executePasses();        /* before the completion records: the caller reads the target once it sees them */
++			} else if (gCompName[0] != 0 && strncmp(xname, gCompName, strlen(gCompName)) == 0) {
++				pushPasses();           /* patch 0320: decode only, the passes go to the work ring */
+ 			} else if (gProgName[0] != 0 && strncmp(xname, gProgName, strlen(gProgName)) == 0) {
+ 				logPrograms();          /* corpus of the shaders a real client (the compositor) submits */
+ 			}
+@@ -2403,6 +2482,7 @@
+ 	PE_parse_boot_argn("s8agxdump", gDumpName, sizeof(gDumpName));
+ 	PE_parse_boot_argn("s8agxexec", gExecName, sizeof(gExecName));
+ 	PE_parse_boot_argn("s8agxexec2", gExecName2, sizeof(gExecName2));
++	PE_parse_boot_argn("s8agxcomp", gCompName, sizeof(gCompName));
+ 	PE_parse_boot_argn("s8agxprogs", gProgName, sizeof(gProgName));
+ 	PE_parse_boot_argn("s8agxskip", &gSkip, sizeof(gSkip));
+ 	PE_parse_boot_argn("s8agxpx", &gPxBudget, sizeof(gPxBudget));
