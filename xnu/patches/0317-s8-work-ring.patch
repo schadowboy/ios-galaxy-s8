@@ -112,10 +112,10 @@ index 99b9dcc..93935ae 100644
  osfmk/kern/memset_s.c		standard
 diff --git a/osfmk/kern/s8_ring.c b/osfmk/kern/s8_ring.c
 new file mode 100755
-index 0000000..0c0fcb8
+index 0000000..ffcf74b
 --- /dev/null
 +++ b/osfmk/kern/s8_ring.c
-@@ -0,0 +1,195 @@
+@@ -0,0 +1,200 @@
 +/*
 + * s8_ring.c - work ring between the kernel and the helper daemon s8gpud (patch 0317)
 + *
@@ -210,9 +210,14 @@ index 0000000..0c0fcb8
 +{
 +	static const uint32_t colours[4] = { 0xff0000ffu, 0xff00ff00u, 0xffff0000u, 0xffffffffu };
 +	struct s8ring_ent e;
-+	uint32_t i, ms = 200;
++	uint32_t i, ms = 200, at = 0;
 +
 +	(void)PE_parse_boot_argn("s8ringms", &ms, sizeof(ms));  /* gap between entries, default 200 ms; 0: as fast as the ring takes them */
++	/* s8ringat=<seconds>: start pushing that long after the ring was registered (bd27: right at registration the daemon competes with the
++	 * iOS boot storm and half the entries took more than 20 ms) */
++	if (PE_parse_boot_argn("s8ringat", &at, sizeof(at)) && at > 0) {
++		IOSleep(at > 300 ? 300000 : at * 1000);
++	}
 +	for (i = 1; i <= s8ring_test_n; i++) {
 +		bzero(&e, sizeof(e));
 +		e.seq = i;

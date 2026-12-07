@@ -34,6 +34,7 @@ job = {
     'RunAtLoad': True,
     'KeepAlive': False,
     'UserName': 'root',
+    'ProcessType': 'Interactive',               # not throttled as a background job (bd27)
     'StandardOutPath': '/var/mobile/s8gpud.out',
     'StandardErrorPath': '/var/mobile/s8gpud.out',
 }

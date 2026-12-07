@@ -12,6 +12,8 @@
  */
 #include <errno.h>
 #include <mach/mach_time.h>
+#include <pthread.h>
+#include <pthread/qos.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -87,6 +89,8 @@ main(int argc, char **argv)
 	time_t last = time(NULL), started = time(NULL);
 
 	mach_timebase_info(&tb);
+	/* the compositor-side helper must not be throttled like a background job: bd27 showed entries waiting hundreds of ms */
+	pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
 	logf = fopen("/var/mobile/s8gpud.log", "a");
 	if (logf == NULL) {
 		logf = fopen("/tmp/s8gpud.log", "a");
@@ -153,8 +157,8 @@ main(int argc, char **argv)
 		if (seen > 0 && idle_limit > 0 && time(NULL) - last >= idle_limit) {
 			break;
 		}
-		if (seen == 0 && time(NULL) - started >= 60) {  /* no producer (no kernel boot-arg s8ringtest): do not stay around */
-			say("S8GPUD: no entry in 60 s, leaving");
+		if (seen == 0 && time(NULL) - started >= 120) { /* no producer (no kernel boot-arg s8ringtest): do not stay around */
+			say("S8GPUD: no entry in 120 s, leaving");
 			return 0;
 		}
 	}
