@@ -1,7 +1,7 @@
 diff --git a/iokit/Kernel/arm/S8Agx.cpp b/iokit/Kernel/arm/S8Agx.cpp
 --- a/iokit/Kernel/arm/S8Agx.cpp
 +++ b/iokit/Kernel/arm/S8Agx.cpp
-@@ -1649,6 +1649,242 @@
+@@ -1649,6 +1649,345 @@
  				vsok += resolveVa(draws[di].vs.entry, &q, &a) ? 1 : 0;
  				fsok += resolveVa(draws[di].fs.entry, &q, &a) ? 1 : 0;
  			}
@@ -234,6 +234,109 @@ diff --git a/iokit/Kernel/arm/S8Agx.cpp b/iokit/Kernel/arm/S8Agx.cpp
 +									t7[7] = first;
 +									t7[8] = pn;
 +									(void)s8ring_push(t7);
++								}
++							}
++							/*
++							 * Textures of the first pass's quads (at most two per draw, 512 KiB each). kind 8, two entries per texture:
++							 * e[5] draw, e[6] texture index, e[7] 0: e[9..14] the 6-word state record, e[15] byte count; e[7] 1: e[9..11] the A8
++							 * header's h, w, padded w, e[12..13] sampler words. kind 9: e[5] draw, e[6] index, e[7] byte offset, e[9..15] 28 bytes.
++							 * A ring that stays full ends the transfer (bounded wait).
++							 */
++							if (quadPasses == 1) {
++								uint32_t nt = 0, ns = 0, smp[2][2] = { { 0, 0 }, { 0, 0 } };
++
++								for (uint32_t k = 0; k < draws[di].fs.npush && ns < 2; k++) {
++									if (draws[di].fs.push[k].type == S8S_PUSH_SAMPLER) {
++										smp[ns][0] = agxRd(this, draws[di].fs.push[k].va);
++										smp[ns][1] = agxRd(this, draws[di].fs.push[k].va + 4);
++										ns++;
++									}
++								}
++								for (uint32_t k = 0; k < draws[di].fs.npush && nt < 2; k++) {
++									uint32_t w6[6], t8[16], len = 0, hw = 0, hh = 0, hW = 0;
++									struct s8t_desc td;
++									uint64_t tva = 0;
++									int ok, full = 0;
++
++									if (draws[di].fs.push[k].type != S8S_PUSH_TEXTURE) {
++										continue;
++									}
++									for (int j = 0; j < 6; j++) {
++										w6[j] = agxRd(this, draws[di].fs.push[k].va + 4 * j);
++									}
++									ok = s8t_desc_decode(&td, w6);
++									tva = td.va;
++									if ((w6[0] & 0xffff) == 0x8002 && s8s_texrec_va(w6, &tva)) {
++										hh = agxRd(this, tva - 0x40 + 4 * 5);
++										hw = agxRd(this, tva - 0x40 + 4 * 6);
++										hW = agxRd(this, tva - 0x40 + 4 * 4);
++										if (hw != 0 && hw <= 4096 && hh != 0 && hh <= 4096) {
++											uint32_t stride = ((hW >= hw && hW <= 4096 ? hW : hw) + 31) & ~31u;
++
++											if (ok == 0 && td.width > stride && td.width <= 4096) {
++												stride = td.width;
++											}
++											len = stride * hh;
++										}
++									} else if (ok == 0 && td.width <= 4096 && td.height <= 4096) {
++										if (td.layout == S8T_LAYOUT_MORTON) {
++											uint32_t pw = 1, ph = 1;
++
++											while (pw < td.width) {
++												pw <<= 1;
++											}
++											while (ph < td.height) {
++												ph <<= 1;
++											}
++											len = pw <= 1024 && ph <= 1024 ? pw * ph * s8t_bpp(td.fmt) : 0;
++										} else {
++											len = td.pitch * td.height;
++										}
++									}
++									if (len > 512u * 1024u) {
++										len = 0;
++									}
++									for (int part = 0; part < 2; part++) {
++										bzero(t8, sizeof(t8));
++										*(uint64_t *)&t8[0] = (uint64_t)(uint32_t)OSIncrementAtomic((SInt32 *)&seqno) + 1;
++										t8[4] = 8;
++										t8[5] = (uint32_t)di;
++										t8[6] = nt;
++										t8[7] = (uint32_t)part;
++										if (part == 0) {
++											memcpy(&t8[9], w6, sizeof(w6));
++											t8[15] = len;
++										} else {
++											t8[9] = hh;
++											t8[10] = hw;
++											t8[11] = hW;
++											t8[12] = smp[nt][0];
++											t8[13] = smp[nt][1];
++										}
++										(void)s8ring_push(t8);
++									}
++									for (uint32_t o = 0; o < len && !full; o += 28) {
++										uint32_t t9[16];
++										int tries = 0;
++
++										bzero(t9, sizeof(t9));
++										*(uint64_t *)&t9[0] = (uint64_t)(uint32_t)OSIncrementAtomic((SInt32 *)&seqno) + 1;
++										t9[4] = 9;
++										t9[5] = (uint32_t)di;
++										t9[6] = nt;
++										t9[7] = o;
++										for (uint32_t j = 0; j < 7 && o + 4 * j < len; j++) {
++											t9[9 + j] = agxRd(this, tva + o + 4 * j);
++										}
++										while (s8ring_push(t9) != 0) {
++											if (++tries > 200) {
++												full = 1;
++												break;
++											}
++											IOSleep(1);
++										}
++									}
++									nt++;
 +								}
 +							}
 +							IODelete(qw, struct s8_quadwork, 1);

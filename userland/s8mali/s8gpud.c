@@ -56,7 +56,94 @@ static struct {                                 /* the quads of the first pass 0
 	int locked;
 } quad[NQUAD];
 static int replayed;
-int s8gl_replay(int di, const float v[6][7], const uint32_t *uni, const uint8_t *code, unsigned len, unsigned lead, unsigned blk);
+struct s8_rtex {                                /* one decoded texture for the replay; the same declaration is in s8gpud_gl.c */
+	unsigned width, height;
+	int linear;                             /* filtering */
+	float *rgba;                            /* width * height * 4, NULL when the texture is not complete */
+};
+int s8gl_replay(int di, const float v[6][7], const uint32_t *uni, const uint8_t *code, unsigned len, unsigned lead, unsigned blk,
+    const struct s8_rtex *tex, int ntex);
+
+#include "../../tools/gpu-isa/core/s8gfx_sf.h"
+#include "../../tools/gpu-isa/core/s8gfx_tex.h"
+
+static struct {                                 /* patch 0325 kinds 8 and 9: the raw textures of the first pass's quads */
+	uint32_t w6[6], len, got, hh, hw, hW, smp[2];
+	uint8_t *data;
+} rawtex[NQUAD][2];
+
+struct texmem {
+	const uint8_t *p;
+	uint32_t len;
+};
+
+static uint32_t
+texmem_rd(void *ctx, uint64_t va)
+{
+	const struct texmem *m = ctx;
+	uint32_t w = 0;
+
+	if (va < m->len) {
+		memcpy(&w, m->p + va, m->len - va < 4 ? (size_t)(m->len - va) : 4);
+	}
+	return w;
+}
+
+/* decode one received texture to RGBA floats, with the kernel executor's rule for the A8 mask textures (their size is in a header) */
+static void
+decode_tex(int di, int i, struct s8_rtex *out)
+{
+	struct s8t_desc d;
+	struct s8t_sampler smp, nearest;
+	struct texmem m = { rawtex[di][i].data, rawtex[di][i].len };
+	const int ok = s8t_desc_decode(&d, rawtex[di][i].w6);
+
+	memset(out, 0, sizeof(*out));
+	if (m.p == NULL || m.len == 0 || rawtex[di][i].got < m.len) {
+		say("S8GPUD: replay draw %d texture %d: record %08x %08x %08x, %u of %u bytes, not usable", di, i, rawtex[di][i].w6[0],
+		    rawtex[di][i].w6[1], rawtex[di][i].w6[2], rawtex[di][i].got, m.len);
+		return;
+	}
+	if ((rawtex[di][i].w6[0] & 0xffff) == 0x8002) {
+		const uint32_t hw = rawtex[di][i].hw, hh = rawtex[di][i].hh, hW = rawtex[di][i].hW;
+		const uint32_t tw = hW >= hw && hW <= 4096 ? hW : hw;
+		uint32_t stride = (tw + 31) & ~31u;
+
+		if (ok == 0 && d.width > stride && d.width <= 4096) {
+			stride = d.width;
+		}
+		s8t_desc_make(&d, 0, tw, hh, S8T_FMT_A8, S8T_LAYOUT_LINEAR, stride);
+	} else if (ok != 0) {
+		return;
+	}
+	d.va = 0;
+	if (d.width == 0 || d.height == 0 || d.width > 4096 || d.height > 4096 || d.width * d.height > 1024u * 1024u) {
+		return;
+	}
+	out->rgba = malloc((size_t)d.width * d.height * 4 * sizeof(float));
+	if (out->rgba == NULL) {
+		return;
+	}
+	s8t_sampler_decode(&smp, rawtex[di][i].smp);
+	nearest = smp;
+	nearest.mag_linear = nearest.min_linear = 0;
+	for (uint32_t y = 0; y < d.height; y++) {
+		for (uint32_t x = 0; x < d.width; x++) {
+			const float u = ((float)x + 0.5f) / (float)d.width, v = ((float)y + 0.5f) / (float)d.height;
+			f32b ub, vb, px[4];
+
+			memcpy(&ub, &u, 4);
+			memcpy(&vb, &v, 4);
+			s8t_sample(&d, &nearest, ub, vb, texmem_rd, &m, px);
+			memcpy(out->rgba + 4 * ((size_t)y * d.width + x), px, sizeof(px));
+		}
+	}
+	out->width = d.width;
+	out->height = d.height;
+	out->linear = smp.mag_linear;
+	say("S8GPUD: replay draw %d texture %d: %ux%u format %u layout %u, %u bytes, %s", di, i, d.width, d.height, d.fmt, d.layout, m.len,
+	    smp.mag_linear ? "linear" : "nearest");
+}
 
 struct mali_ring {
 	uint32_t handle, slots;
@@ -290,6 +377,35 @@ main(int argc, char **argv)
 				last = time(NULL);
 				continue;
 			}
+			if (e->kind == 8 || e->kind == 9) {     /* patch 0325: a quad's texture: w[5] draw, w[6] index; 8: w[7] part (record / header), 9: w[7] offset */
+				const uint32_t *w = (const uint32_t *)e;
+
+				if (w[5] < NQUAD && w[6] < 2) {
+					if (e->kind == 8 && w[7] == 0) {
+						memcpy(rawtex[w[5]][w[6]].w6, &w[9], 24);
+						if (rawtex[w[5]][w[6]].data == NULL && w[15] != 0 && w[15] <= 512u * 1024u) {
+							rawtex[w[5]][w[6]].data = calloc(1, w[15]);
+							rawtex[w[5]][w[6]].len = w[15];
+						}
+					} else if (e->kind == 8) {
+						rawtex[w[5]][w[6]].hh = w[9];
+						rawtex[w[5]][w[6]].hw = w[10];
+						rawtex[w[5]][w[6]].hW = w[11];
+						rawtex[w[5]][w[6]].smp[0] = w[12];
+						rawtex[w[5]][w[6]].smp[1] = w[13];
+					} else if (rawtex[w[5]][w[6]].data != NULL && w[7] < rawtex[w[5]][w[6]].len) {
+						const uint32_t left = rawtex[w[5]][w[6]].len - w[7], n = left < 28 ? left : 28;
+
+						memcpy(rawtex[w[5]][w[6]].data + w[7], &w[9], n);
+						rawtex[w[5]][w[6]].got += n;
+					}
+				}
+				tail++;
+				h->tail = tail;
+				seen++;
+				last = time(NULL);
+				continue;
+			}
 			if (e->kind == 2) {     /* patch 0320: one decoded render pass of the AGX stand-in (decode only: nothing is drawn yet) */
 				const uint32_t *w = (const uint32_t *)e;        /* e[5] draws, e[6] target lo, e[7] width, e[8] height, e[9] pass, e[10] passes, e[11] vs ok, e[12] fs ok, e[13] target flags, e[14] unknown words, e[15] target hi */
 
@@ -378,7 +494,17 @@ main(int argc, char **argv)
 
 				if (quad[i].have == 0x3f && n >= 0 && prog[n].total != 0 && prog[n].got >= prog[n].total) {
 					total++;
-					done += (unsigned)s8gl_replay(i, quad[i].v, quad[i].uni, prog[n].code, prog[n].total, prog[n].lead, prog[n].blk);
+					struct s8_rtex tex[2];
+					int ntex = 0;
+
+					memset(tex, 0, sizeof(tex));
+					while (ntex < 2 && rawtex[i][ntex].w6[0] != 0) {
+						decode_tex(i, ntex, &tex[ntex]);
+						ntex++;
+					}
+					done += (unsigned)s8gl_replay(i, quad[i].v, quad[i].uni, prog[n].code, prog[n].total, prog[n].lead, prog[n].blk, tex, ntex);
+					free(tex[0].rgba);
+					free(tex[1].rgba);
 				}
 			}
 			say("S8GPUD: replay of the first pass: %u of %u quads drawn off screen", done, total);

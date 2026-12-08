@@ -458,11 +458,22 @@ to_unorm(f32b b)
 /*
  * Draw one captured compositor quad with its translated fragment program into an off-screen 1125x2436 RGBA8 buffer (nothing reaches the
  * screen). `v` = 6 vertices in draw order: x, y (pixels), 1/w, four varyings. Row 0 of the buffer is pixel row 0 of the compositor, so no
- * flip. The first call creates the buffer and clears it to a marker colour. Textured programs are not drawn. Returns 1 if drawn.
+ * flip. The first call creates the buffer and clears it to a marker colour. A sampled unit takes texture (unit % ntex), the same rule as
+ * the interpreter (not proven). Returns 1 if drawn.
  */
+struct s8_rtex {                                /* the same declaration is in s8gpud.c */
+	unsigned width, height;
+	int linear;
+	float *rgba;
+};
+
 int
-s8gl_replay(int di, const float v[6][7], const uint32_t *uni, const uint8_t *code, unsigned len, unsigned lead, unsigned blk)
+s8gl_replay(int di, const float v[6][7], const uint32_t *uni, const uint8_t *code, unsigned len, unsigned lead, unsigned blk,
+    const struct s8_rtex *tex, int ntex)
 {
+	static unsigned textures[16], ntextures;
+	void (*glUniform1i)(int, int);
+	void (*glActiveTexture)(unsigned);
 	static const char vs_text[] =
 	    "#version 310 es\nuniform highp vec4 pos[6];\nuniform highp vec4 var[6];\nout highp vec4 s8_v0;\nvoid main() {\n"
 	    "  vec4 p = pos[gl_VertexID]; float w = p.z != 0.0 ? 1.0 / p.z : 1.0; s8_v0 = var[gl_VertexID];\n"
@@ -520,6 +531,8 @@ s8gl_replay(int di, const float v[6][7], const uint32_t *uni, const uint8_t *cod
 	GET(glGenFramebuffers);
 	GET(glBindFramebuffer);
 	GET(glFramebufferTexture2D);
+	GET(glUniform1i);
+	GET(glActiveTexture);
 #undef GET
 	if (lead >= len || !s8f_start_image(code, len, blk == 0xffffu ? (unsigned)-1 : blk, lead, &start)) {
 		start = lead < len ? lead : 0;
@@ -528,9 +541,11 @@ s8gl_replay(int di, const float v[6][7], const uint32_t *uni, const uint8_t *cod
 		say("S8GPUD: replay draw %d: program not translated (opcode %02x)", di, info.fail_op);
 		return 0;
 	}
-	if (info.texmask != 0) {
-		say("S8GPUD: replay draw %d: needs textures %llx, skipped", di, (unsigned long long)info.texmask);
-		return 0;
+	for (unsigned u = 0; u < 64; u++) {
+		if (((info.texmask >> u) & 1) && (ntex == 0 || tex[u % (unsigned)ntex].rgba == NULL)) {
+			say("S8GPUD: replay draw %d: needs textures %llx, got %d records, skipped", di, (unsigned long long)info.texmask, ntex);
+			return 0;
+		}
 	}
 	if (target == 0) {
 		glGenTextures(1, &target);
@@ -570,6 +585,25 @@ s8gl_replay(int di, const float v[6][7], const uint32_t *uni, const uint8_t *cod
 		if (info.nuni != 0) {
 			glUniform1uiv(glGetUniformLocation(program, "s8_uni[0]"), (int)info.nuni, uni);
 		}
+		for (unsigned u = 0, slot = 0; u < 64 && slot < 4 && ntextures < 16; u++) {
+			if ((info.texmask >> u) & 1) {
+				const struct s8_rtex *t = &tex[u % (unsigned)ntex];
+				char name[16];
+
+				glGenTextures(1, &textures[ntextures]);
+				glActiveTexture(0x84c0 + 1 + slot);
+				glBindTexture(GL_TEXTURE_2D, textures[ntextures++]);
+				glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, t->linear ? 0x2601 : GL_NEAREST);
+				glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, t->linear ? 0x2601 : GL_NEAREST);
+				glTexParameteri(GL_TEXTURE_2D, 0x2802, 0x812f); /* wrap s, t: clamp to edge */
+				glTexParameteri(GL_TEXTURE_2D, 0x2803, 0x812f);
+				glTexImage2D(GL_TEXTURE_2D, 0, 0x881a, (int)t->width, (int)t->height, 0, GL_RGBA, 0x1406, t->rgba);    /* RGBA16F from floats */
+				snprintf(name, sizeof(name), "s8_t%u", u);
+				glUniform1i(glGetUniformLocation(program, name), (int)(1 + slot));
+				slot++;
+			}
+		}
+		glActiveTexture(0x84c0);
 		mach_timebase_info(&tb);
 		t0 = mach_absolute_time();
 		glDrawArrays(4, 0, 6);
