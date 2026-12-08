@@ -1,7 +1,7 @@
 diff --git a/iokit/Kernel/arm/S8Agx.cpp b/iokit/Kernel/arm/S8Agx.cpp
 --- a/iokit/Kernel/arm/S8Agx.cpp
 +++ b/iokit/Kernel/arm/S8Agx.cpp
-@@ -1649,6 +1649,345 @@
+@@ -1649,6 +1649,360 @@
  				vsok += resolveVa(draws[di].vs.entry, &q, &a) ? 1 : 0;
  				fsok += resolveVa(draws[di].fs.entry, &q, &a) ? 1 : 0;
  			}
@@ -312,6 +312,21 @@ diff --git a/iokit/Kernel/arm/S8Agx.cpp b/iokit/Kernel/arm/S8Agx.cpp
 +											t8[11] = hW;
 +											t8[12] = smp[nt][0];
 +											t8[13] = smp[nt][1];
++											/* where the texels are: e[8] address (low), e[14] 0 not resolved / 1 a resource / 2 + surface id << 8 /
++											 * 3 caller memory, e[15] bytes readable from there */
++											uint8_t * mp;
++											uint64_t avail = 0;
++
++											t8[8] = (uint32_t)tva;
++											if (resolveVa(tva, &mp, &avail)) {
++												t8[14] = 1;
++												for (uint32_t m = 0; m < fVmN && m < kVmMax; m++) {
++													if (tva >= fVm[m].va && tva < fVm[m].va + fVm[m].len) {
++														t8[14] = fVm[m].surf != 0 ? 2u | ((uint32_t)fVm[m].surf << 8) : 3u;
++													}
++												}
++												t8[15] = avail > 0xffffffffULL ? 0xffffffffu : (uint32_t)avail;
++											}
 +										}
 +										(void)s8ring_push(t8);
 +									}

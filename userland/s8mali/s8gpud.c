@@ -413,6 +413,8 @@ main(int argc, char **argv)
 						rawtex[w[5]][w[6]].hW = w[11];
 						rawtex[w[5]][w[6]].smp[0] = w[12];
 						rawtex[w[5]][w[6]].smp[1] = w[13];
+						say("S8GPUD: texture of draw %u: address %08x, memory kind %u (surface %u), %u bytes readable", w[5], w[8], w[14] & 0xff,
+						    w[14] >> 8, w[15]);
 					} else if (rawtex[w[5]][w[6]].data != NULL && w[7] < rawtex[w[5]][w[6]].len) {
 						const uint32_t left = rawtex[w[5]][w[6]].len - w[7], n = left < 28 ? left : 28;
 

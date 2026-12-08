@@ -137,3 +137,7 @@ Order: first a pass with only quad program A (no textures, no uniforms: needs 1,
 - Kernel out-v352, root v72, no panic. Draw 1's texture arrived (194x237, RGBA8, Morton, 183912 bytes), draw 2's too (128x1 R8, linear). 3 of 3 drawn, GL error 0.
 - Not verified: the centre of draw 1 reads black. For a white logo it should not; bd68 logs the texture's content and a character picture of the drawn area.
 - Draw times 6 to 17 ms each with glFinish, first use only: no performance statement.
+
+## bd68: draw 1's texture is empty [E, device]
+- All 183912 bytes of draw 1's texture (194x237 RGBA8, LINEAR; the bd67 note saying Morton is wrong) arrived as zero, so the black quad is the input, not the replay. Draw 2's 128x1 table has content (104 non-zero bytes).
+- agxRd returns 0 for an address it cannot resolve. bd69 reports for each texture whether the address resolves and to which kind of memory.
