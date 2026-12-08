@@ -72,6 +72,8 @@ static struct {                                 /* patch 0325 kinds 8 and 9: the
 	uint8_t *data;
 } rawtex[NQUAD][2];
 
+void say(const char *fmt, ...);                 /* below */
+
 struct texmem {
 	const uint8_t *p;
 	uint32_t len;
