@@ -1,7 +1,7 @@
 diff --git a/iokit/Kernel/arm/S8Agx.cpp b/iokit/Kernel/arm/S8Agx.cpp
 --- a/iokit/Kernel/arm/S8Agx.cpp
 +++ b/iokit/Kernel/arm/S8Agx.cpp
-@@ -1649,6 +1649,149 @@
+@@ -1649,6 +1649,207 @@
  				vsok += resolveVa(draws[di].vs.entry, &q, &a) ? 1 : 0;
  				fsok += resolveVa(draws[di].fs.entry, &q, &a) ? 1 : 0;
  			}
@@ -147,6 +147,64 @@ diff --git a/iokit/Kernel/arm/S8Agx.cpp b/iokit/Kernel/arm/S8Agx.cpp
 +					}
 +				}
 +				(void)s8ring_push(k);
++				/*
++				 * kind 6, for the quad draws of the first 24 passes: run the vertex program (compVertex) and send each vertex in draw order:
++				 * e[5] pass, e[6] draw, e[7] vertex | count << 8, e[8] number of varyings | viewport valid << 8, e[9] x, e[10] y (pixels),
++				 * e[11] 1/w, e[12..15] the first four varyings. A vertex program that fails gives e[8] = 0xffff.
++				 */
++				{
++					static SInt32 quadPasses;
++					const uint8_t * vb;
++					uint64_t vo, vl;
++					struct s8_quadwork { struct s8f_ctx c; uint32_t uni[S8F_NUNI]; };
++
++					if (di == 0) {
++						(void)OSIncrementAtomic(&quadPasses);
++					}
++					if (quadPasses <= 24 && draws[di].count <= 6 && draws[di].vp_valid && findResRegion(draws[di].vs.entry, &vb, &vo, &vl) && vl > vo) {
++						struct s8_quadwork * qw = IONewZero(struct s8_quadwork, 1);
++
++						if (qw != NULL) {
++							const unsigned vlen = (unsigned)(vl > 0xffffffffULL ? 0xffffffffU : vl);
++							const unsigned vstart = s8v_find_start(vb, vlen, (unsigned)vo);
++
++							bindUniforms(&draws[di].vs, qw->uni);
++							for (uint32_t pos = 0; pos < draws[di].count && vstart < vlen; pos++) {
++								uint32_t vid = pos, nvar = 0, t6[16];
++								struct s8r_vtx out;
++								uint8_t * ip;
++								uint64_t ia;
++
++								if (draws[di].index_va != 0) {
++									if (!resolveVa(draws[di].index_va + 2ULL * pos, &ip, &ia) || ia < 2) {
++										break;
++									}
++									vid = *(const uint16_t *)ip;
++								}
++								bzero(t6, sizeof(t6));
++								bzero(&out, sizeof(out));
++								*(uint64_t *)&t6[0] = (uint64_t)(uint32_t)OSIncrementAtomic((SInt32 *)&seqno) + 1;
++								t6[4] = 6;
++								t6[5] = (uint32_t)pi;
++								t6[6] = (uint32_t)di;
++								t6[7] = pos | (draws[di].count << 8);
++								if (compVertex(qw->c, vid, vb + vstart, vlen - vstart > 0x400 ? 0x400 : vlen - vstart, qw->uni, draws[di].vp, &out, &nvar)) {
++									t6[8] = nvar | 0x100u;
++									t6[9] = out.x;
++									t6[10] = out.y;
++									t6[11] = out.iw;
++									for (int v = 0; v < 4 && v < S8R_MAXV; v++) {
++										t6[12 + v] = out.v[v];
++									}
++								} else {
++									t6[8] = 0xffffu;
++								}
++								(void)s8ring_push(t6);
++							}
++							IODelete(qw, struct s8_quadwork, 1);
++						}
++					}
++				}
 +			}
  			bzero(e, sizeof(e));
  			*(uint64_t *)&e[0] = (uint64_t)(uint32_t)OSIncrementAtomic((SInt32 *)&seqno) + 1;

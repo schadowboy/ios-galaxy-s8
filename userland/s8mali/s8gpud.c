@@ -46,6 +46,7 @@ static int prog_count[5];                       /* match, differ, not translated
 #define NSURF 8
 static struct { uint32_t id, width, height; int done; } surf[NSURF];
 static int nsurf;
+static unsigned quad_ok, quad_bad;              /* kind-6 vertices */
 
 struct mali_ring {
 	uint32_t handle, slots;
@@ -224,6 +225,26 @@ main(int argc, char **argv)
 					surf[i].width = w[6];
 					surf[i].height = w[7];
 					nsurf++;
+				}
+				tail++;
+				h->tail = tail;
+				seen++;
+				last = time(NULL);
+				continue;
+			}
+			if (e->kind == 6) {     /* patch 0325: one vertex of a quad draw after the vertex program: w[5] pass, w[6] draw, w[7] vertex | count << 8, w[8] nvar | 0x100, w[9..11] x y 1/w, w[12..15] varyings */
+				const uint32_t *w = (const uint32_t *)e;
+				float f[7];
+
+				memcpy(f, &w[9], sizeof(f));
+				if (w[8] == 0xffffu) {
+					quad_bad++;
+				} else {
+					quad_ok++;
+				}
+				if (quad_ok + quad_bad <= 36) {
+					say("S8GPUD: vertex pass %u draw %u %u/%u: nvar %u pos %.1f %.1f iw %.3f var %.3f %.3f %.3f %.3f (ok %u failed %u)", w[5], w[6],
+					    w[7] & 0xff, w[7] >> 8, w[8] == 0xffffu ? 99u : (w[8] & 0xff), f[0], f[1], f[2], f[3], f[4], f[5], f[6], quad_ok, quad_bad);
 				}
 				tail++;
 				h->tail = tail;
