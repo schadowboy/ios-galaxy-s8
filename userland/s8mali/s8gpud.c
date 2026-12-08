@@ -143,6 +143,24 @@ decode_tex(int di, int i, struct s8_rtex *out)
 	out->width = d.width;
 	out->height = d.height;
 	out->linear = smp.mag_linear;
+	{       /* what is in it: non-zero source bytes, and per channel how many texels are above zero and the largest value */
+		unsigned bytes = 0, lit[4] = { 0 };
+		float most[4] = { 0 };
+
+		for (uint32_t i2 = 0; i2 < m.len; i2++) {
+			bytes += m.p[i2] != 0;
+		}
+		for (size_t t = 0; t < (size_t)d.width * d.height; t++) {
+			for (int k = 0; k < 4; k++) {
+				const float f = out->rgba[4 * t + k];
+
+				lit[k] += f > 0.0f;
+				most[k] = f > most[k] ? f : most[k];
+			}
+		}
+		say("S8GPUD: replay draw %d texture %d content: %u non-zero bytes; texels above 0 r %u g %u b %u a %u; max %.2f %.2f %.2f %.2f", di, i,
+		    bytes, lit[0], lit[1], lit[2], lit[3], most[0], most[1], most[2], most[3]);
+	}
 	say("S8GPUD: replay draw %d texture %d: %ux%u format %u layout %u, %u bytes, %s", di, i, d.width, d.height, d.fmt, d.layout, m.len,
 	    smp.mag_linear ? "linear" : "nearest");
 }

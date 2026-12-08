@@ -617,6 +617,42 @@ s8gl_replay(int di, const float v[6][7], const uint32_t *uni, const uint8_t *cod
 		glReadPixels(10, 10, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, corner);
 		say("S8GPUD: replay draw %d: drawn in %llu us, uniforms %u, pixel (%d,%d) %02x%02x%02x%02x, pixel (10,10) %02x%02x%02x%02x, error %#x", di,
 		    (unsigned long long)us, info.nuni, mx, my, mid[0], mid[1], mid[2], mid[3], corner[0], corner[1], corner[2], corner[3], glGetError());
+		{       /* a small quad: show what was drawn as 32x24 characters (brightest of r, g, b), so the log carries the picture */
+			float x0 = v[0][0], x1 = v[0][0], y0 = v[0][1], y1 = v[0][1];
+
+			for (int i = 1; i < 6; i++) {
+				x0 = v[i][0] < x0 ? v[i][0] : x0;
+				x1 = v[i][0] > x1 ? v[i][0] : x1;
+				y0 = v[i][1] < y0 ? v[i][1] : y0;
+				y1 = v[i][1] > y1 ? v[i][1] : y1;
+			}
+			if (x0 >= 0 && y0 >= 0 && x1 <= 1125 && y1 <= 2436 && x1 - x0 >= 32 && y1 - y0 >= 24 && x1 - x0 <= 600 && y1 - y0 <= 600) {
+				const int w = (int)(x1 - x0), ht = (int)(y1 - y0);
+				uint8_t *area = malloc((size_t)w * (size_t)ht * 4);
+				unsigned lit = 0;
+
+				if (area != NULL) {
+					glReadPixels((int)x0, (int)y0, w, ht, GL_RGBA, GL_UNSIGNED_BYTE, area);
+					for (int k = 0; k < w * ht; k++) {
+						lit += (area[4 * k] | area[4 * k + 1] | area[4 * k + 2]) != 0;
+					}
+					say("S8GPUD: replay draw %d area %dx%d: %u of %d pixels not black", di, w, ht, lit, w * ht);
+					for (int row = 0; row < 24; row++) {
+						char line[33];
+
+						for (int col = 0; col < 32; col++) {
+							const uint8_t *p = area + 4 * ((size_t)(row * ht / 24 + ht / 48) * w + (size_t)(col * w / 32 + w / 64));
+							const int top = p[0] > p[1] ? (p[0] > p[2] ? p[0] : p[2]) : (p[1] > p[2] ? p[1] : p[2]);
+
+							line[col] = " .:-=+*#%@"[top * 9 / 255];
+						}
+						line[32] = 0;
+						say("S8GPUD: replay |%s|", line);
+					}
+					free(area);
+				}
+			}
+		}
 		glUseProgram(0);
 	} else {
 		say("S8GPUD: replay draw %d: link failed", di);
