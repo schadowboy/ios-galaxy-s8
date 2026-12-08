@@ -1203,6 +1203,13 @@ s8f_start_image(const uint8_t * m, unsigned len, unsigned block, unsigned entry,
 		*start = eff;
 		return 3;
 	}
+	/* last resort, no block pointer (bd59 programs): the entry can sit 4 bytes inside an instruction (an 8-byte `f9` ld_tile at entry - 4) */
+	for (q = entry >= 0x100 ? entry - 0x100 : 0; q <= entry; q++) {
+		if (s8f_walk_lands2(m, len, q, entry + 4, &eff) && eff <= entry) {
+			*start = eff;
+			return 4;
+		}
+	}
 	return 0;
 }
 

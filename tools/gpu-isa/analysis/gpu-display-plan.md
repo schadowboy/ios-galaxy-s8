@@ -117,3 +117,8 @@ Order: first a pass with only quad program A (no textures, no uniforms: needs 1,
 - Surfaces 5 and 6 (same shape) fail, in all three boots: the describe call returns kIOReturnNotFound (0xe00002f0), so the kernel's lookup by ID does not know them at probe time. Why is open (released meanwhile, or a limit of the lookup).
 - The width/height the kernel sends with a pass (776x24) is not the surface's size (1125x2436): the decoder's pass size cannot be used for the target.
 - Next kernel-side work waits for a Mac builder.
+
+## Program starts: entry 4 bytes inside an instruction (host, bd59 bytes) [E]
+- Without a block pointer, a walk may step over the entry address by 4 (an 8-byte `f9` at entry-4). `s8f_start_image` now accepts that as a last resort (return 4), after all earlier rules. Putting it earlier broke four programs that the block rule already found, quad program C among them.
+- Five more programs get a start, all at entry-48: 35 of 42 walk to the end (30 before). Translator: 18 match, 0 differ (17 before); four of the new ones stop at opcode `22` (meaning unknown). instruction test unchanged.
+- Not covered: the kernel's and the installed daemon's copies still have the old rule.
