@@ -145,3 +145,7 @@ Order: first a pass with only quad program A (no textures, no uniforms: needs 1,
 ## bd69: the empty texture is caller memory that does not map [E, device]
 - Draw 1's texture address (0x1008f0000) did not resolve; it is resource 90, 0x30000 bytes of caller memory (flags 0x80, cpu 0x104cd0000). Draw 2's table is a normal resource and resolves. No panic.
 - Hypothesis [H]: the memory is read-only (a mapped image file), so wiring it for read and write fails. Patch 0325 now retries read-only and logs which it was (bd70).
+
+## bd70: the logo texture arrives; the picture is slanted [E, device]
+- Kernel out-v354: read-only mapping works for caller memory (several allocations from 0x30000 to 0x8dc000 bytes need it). No panic.
+- Draw 1: 29364 of 45978 texels lit, centre pixel white after the draw, 29201 pixels of the quad not black. The character picture shows diagonal bands: the row length used (width * 4 = 776 bytes) is wrong. bd71 logs the texture record and measures the row length.

@@ -119,6 +119,37 @@ decode_tex(int di, int i, struct s8_rtex *out)
 		return;
 	}
 	d.va = 0;
+	/*
+	 * bd70: draw 1's picture comes out slanted, so its rows are longer than width * 4. Measure the row length: the candidate whose
+	 * neighbouring rows differ least (alpha bytes). The record words are logged to find the field that carries it.
+	 */
+	if (d.layout == S8T_LAYOUT_LINEAR && s8t_bpp(d.fmt) == 4 && d.height > 8 && d.width != 0 && d.width <= 4096) {
+		uint32_t best = d.pitch, tight_score = 0, best_score = 0xffffffffu;
+
+		for (uint32_t p = d.width * 4; p <= d.width * 4 + 256; p += 4) {
+			uint64_t sum = 0;
+			uint32_t rows = 0;
+
+			for (uint32_t y = 1; y < d.height && (uint64_t)y * p + d.width * 4 <= m.len; y++, rows++) {
+				for (uint32_t x = 0; x < d.width; x++) {
+					sum += (uint64_t)abs((int)m.p[(size_t)y * p + 4 * x + 3] - (int)m.p[(size_t)(y - 1) * p + 4 * x + 3]);
+				}
+			}
+			if (rows != 0) {
+				const uint32_t score = (uint32_t)(sum / rows);
+
+				tight_score = p == d.width * 4 ? score : tight_score;
+				if (score < best_score) {
+					best_score = score;
+					best = p;
+				}
+			}
+		}
+		say("S8GPUD: replay draw %d texture %d record %08x %08x %08x %08x %08x %08x: row bytes tight %u (difference %u), best %u (%u)", di, i,
+		    rawtex[di][i].w6[0], rawtex[di][i].w6[1], rawtex[di][i].w6[2], rawtex[di][i].w6[3], rawtex[di][i].w6[4], rawtex[di][i].w6[5],
+		    d.width * 4, tight_score, best, best_score);
+		d.pitch = best;
+	}
 	if (d.width == 0 || d.height == 0 || d.width > 4096 || d.height > 4096 || d.width * d.height > 1024u * 1024u) {
 		return;
 	}
