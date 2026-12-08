@@ -456,6 +456,146 @@ to_unorm(f32b b)
 }
 
 /*
+ * Draw one captured compositor quad with its translated fragment program into an off-screen 1125x2436 RGBA8 buffer (nothing reaches the
+ * screen). `v` = 6 vertices in draw order: x, y (pixels), 1/w, four varyings. Row 0 of the buffer is pixel row 0 of the compositor, so no
+ * flip. The first call creates the buffer and clears it to a marker colour. Textured programs are not drawn. Returns 1 if drawn.
+ */
+int
+s8gl_replay(int di, const float v[6][7], const uint32_t *uni, const uint8_t *code, unsigned len, unsigned lead, unsigned blk)
+{
+	static const char vs_text[] =
+	    "#version 310 es\nuniform highp vec4 pos[6];\nuniform highp vec4 var[6];\nout highp vec4 s8_v0;\nvoid main() {\n"
+	    "  vec4 p = pos[gl_VertexID]; float w = p.z != 0.0 ? 1.0 / p.z : 1.0; s8_v0 = var[gl_VertexID];\n"
+	    "  gl_Position = vec4((p.xy / vec2(1125.0, 2436.0) * 2.0 - 1.0) * w, 0.0, w); }\n";
+	static char glsl[65536];
+	static unsigned target, fbo;
+	unsigned (*glCreateShader)(unsigned);
+	void (*glShaderSource)(unsigned, int, const char *const *, const int *);
+	void (*glCompileShader)(unsigned);
+	unsigned (*glCreateProgram)(void);
+	void (*glAttachShader)(unsigned, unsigned);
+	void (*glLinkProgram)(unsigned);
+	void (*glGetProgramiv)(unsigned, unsigned, int *);
+	void (*glDeleteShader)(unsigned);
+	void (*glDeleteProgram)(unsigned);
+	void (*glUseProgram)(unsigned);
+	void (*glDrawArrays)(unsigned, int, int);
+	int (*glGetUniformLocation)(unsigned, const char *);
+	void (*glUniform4fv)(int, int, const float *);
+	void (*glUniform1uiv)(int, int, const uint32_t *);
+	void (*glGenFramebuffers)(int, unsigned *);
+	void (*glBindFramebuffer)(unsigned, unsigned);
+	void (*glFramebufferTexture2D)(unsigned, unsigned, unsigned, unsigned, int);
+	const char *vs_src = vs_text, *fs_src = glsl;
+	struct s8x_info info;
+	unsigned start = 0, vs, fs, program;
+	float pos[6][4], var[6][4];
+	uint8_t mid[4] = { 0 }, corner[4] = { 0 };
+	uint64_t t0, us;
+	mach_timebase_info_data_t tb;
+	int linked = 0, mx, my;
+
+#define GET(name)                                                       \
+	do {                                                            \
+		*(void **)&name = pGetProcAddress(#name);               \
+		if (name == NULL) {                                     \
+			say("S8GPUD: replay: no %s", #name);           \
+			return 0;                                       \
+		}                                                       \
+	} while (0)
+	GET(glCreateShader);
+	GET(glShaderSource);
+	GET(glCompileShader);
+	GET(glCreateProgram);
+	GET(glAttachShader);
+	GET(glLinkProgram);
+	GET(glGetProgramiv);
+	GET(glDeleteShader);
+	GET(glDeleteProgram);
+	GET(glUseProgram);
+	GET(glDrawArrays);
+	GET(glGetUniformLocation);
+	GET(glUniform4fv);
+	GET(glUniform1uiv);
+	GET(glGenFramebuffers);
+	GET(glBindFramebuffer);
+	GET(glFramebufferTexture2D);
+#undef GET
+	if (lead >= len || !s8f_start_image(code, len, blk == 0xffffu ? (unsigned)-1 : blk, lead, &start)) {
+		start = lead < len ? lead : 0;
+	}
+	if (!s8x_translate(code + start, len - start, glsl, sizeof(glsl), &info)) {
+		say("S8GPUD: replay draw %d: program not translated (opcode %02x)", di, info.fail_op);
+		return 0;
+	}
+	if (info.texmask != 0) {
+		say("S8GPUD: replay draw %d: needs textures %llx, skipped", di, (unsigned long long)info.texmask);
+		return 0;
+	}
+	if (target == 0) {
+		glGenTextures(1, &target);
+		glBindTexture(GL_TEXTURE_2D, target);
+		glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 1125, 2436, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+		glGenFramebuffers(1, &fbo);
+		glBindFramebuffer(0x8d40, fbo);
+		glFramebufferTexture2D(0x8d40, 0x8ce0, GL_TEXTURE_2D, target, 0);
+		glClearColor(1.0f, 0.0f, 1.0f, 1.0f);
+		glClear(GL_COLOR_BUFFER_BIT);
+	} else {
+		glBindFramebuffer(0x8d40, fbo);
+	}
+	for (int i = 0; i < 6; i++) {
+		pos[i][0] = v[i][0];
+		pos[i][1] = v[i][1];
+		pos[i][2] = v[i][2];
+		pos[i][3] = 0.0f;
+		memcpy(var[i], &v[i][3], sizeof(var[i]));
+	}
+	vs = glCreateShader(0x8b31);
+	glShaderSource(vs, 1, &vs_src, NULL);
+	glCompileShader(vs);
+	fs = glCreateShader(0x8b30);
+	glShaderSource(fs, 1, &fs_src, NULL);
+	glCompileShader(fs);
+	program = glCreateProgram();
+	glAttachShader(program, vs);
+	glAttachShader(program, fs);
+	glLinkProgram(program);
+	glGetProgramiv(program, 0x8b82, &linked);
+	if (linked) {
+		glUseProgram(program);
+		glViewport(0, 0, 1125, 2436);
+		glUniform4fv(glGetUniformLocation(program, "pos[0]"), 6, &pos[0][0]);
+		glUniform4fv(glGetUniformLocation(program, "var[0]"), 6, &var[0][0]);
+		if (info.nuni != 0) {
+			glUniform1uiv(glGetUniformLocation(program, "s8_uni[0]"), (int)info.nuni, uni);
+		}
+		mach_timebase_info(&tb);
+		t0 = mach_absolute_time();
+		glDrawArrays(4, 0, 6);
+		glFinish();
+		us = (mach_absolute_time() - t0) * tb.numer / tb.denom / 1000;
+		mx = (int)((v[0][0] + v[2][0]) / 2.0f);
+		my = (int)((v[0][1] + v[2][1]) / 2.0f);
+		if (mx >= 0 && mx < 1125 && my >= 0 && my < 2436) {
+			glReadPixels(mx, my, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, mid);
+		}
+		glReadPixels(10, 10, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, corner);
+		say("S8GPUD: replay draw %d: drawn in %llu us, uniforms %u, pixel (%d,%d) %02x%02x%02x%02x, pixel (10,10) %02x%02x%02x%02x, error %#x", di,
+		    (unsigned long long)us, info.nuni, mx, my, mid[0], mid[1], mid[2], mid[3], corner[0], corner[1], corner[2], corner[3], glGetError());
+		glUseProgram(0);
+	} else {
+		say("S8GPUD: replay draw %d: link failed", di);
+	}
+	glDeleteProgram(program);
+	glDeleteShader(vs);
+	glDeleteShader(fs);
+	glBindFramebuffer(0x8d40, main_fbo);
+	glViewport(0, 0, S8GL_SIZE, S8GL_SIZE);
+	return linked;
+}
+
+/*
  * One live fragment program: translate it, compile it on the Mali, draw one pixel with random inputs 16 times and compare with the
  * interpreter. Textures are one texel, so texture coordinates and filtering are not covered. Returns 0 match (difference <= 1 of 255),
  * 1 differ, 2 not translated, 3 not compiled, 4 the interpreter has no result.

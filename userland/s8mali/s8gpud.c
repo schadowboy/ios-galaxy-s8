@@ -47,6 +47,16 @@ static int prog_count[5];                       /* match, differ, not translated
 static struct { uint32_t id, width, height; int done; } surf[NSURF];
 static int nsurf;
 static unsigned quad_ok, quad_bad;              /* kind-6 vertices */
+#define NQUAD 8
+static struct {                                 /* the quads of the first pass 0, for the off-screen replay */
+	float v[6][7];                          /* x, y, 1/w, four varyings */
+	uint32_t uni[256];                      /* fragment uniform file (kind 7) */
+	unsigned have;                          /* bit per vertex received */
+	int prog;                               /* program number, -1 until the uniforms arrive */
+	int locked;
+} quad[NQUAD];
+static int replayed;
+int s8gl_replay(int di, const float v[6][7], const uint32_t *uni, const uint8_t *code, unsigned len, unsigned lead, unsigned blk);
 
 struct mali_ring {
 	uint32_t handle, slots;
@@ -159,6 +169,9 @@ main(int argc, char **argv)
 		s8ram_start();
 		say("S8GPUD: Mesa start %s after %llu ms", gl_ok ? "ok" : "FAILED", (unsigned long long)((mach_absolute_time() - g0) * tb.numer / tb.denom / 1000000));
 	}
+	for (int i = 0; i < NQUAD; i++) {
+		quad[i].prog = -1;
+	}
 	for (;;) {
 		memset(&rq, 0, sizeof(rq));
 		rq.tail = tail;
@@ -242,9 +255,34 @@ main(int argc, char **argv)
 				} else {
 					quad_ok++;
 				}
+				/* keep the first pass 0 for the replay: `locked` is set once its uniforms have started and a later pass comes along */
+				if (w[5] == 0 && w[6] < NQUAD && !quad[w[6]].locked && quad[w[6]].prog < 0 && (w[7] >> 8) == 6 && (w[7] & 0xff) < 6 && w[8] != 0xffffu) {
+					memcpy(quad[w[6]].v[w[7] & 0xff], f, sizeof(f));
+					quad[w[6]].have |= 1u << (w[7] & 0xff);
+				}
 				if (quad_ok + quad_bad <= 36) {
 					say("S8GPUD: vertex pass %u draw %u %u/%u: nvar %u pos %.1f %.1f iw %.3f var %.3f %.3f %.3f %.3f (ok %u failed %u)", w[5], w[6],
 					    w[7] & 0xff, w[7] >> 8, w[8] == 0xffffu ? 99u : (w[8] & 0xff), f[0], f[1], f[2], f[3], f[4], f[5], f[6], quad_ok, quad_bad);
+				}
+				tail++;
+				h->tail = tail;
+				seen++;
+				last = time(NULL);
+				continue;
+			}
+			if (e->kind == 7) {     /* patch 0325: fragment uniforms of a quad draw: w[5] pass, w[6] draw, w[7] first index, w[8] program number, w[9..15] words */
+				const uint32_t *w = (const uint32_t *)e;
+
+				if (w[5] == 0 && w[6] < NQUAD) {
+					if (w[7] == 0 && quad[w[6]].prog >= 0) {
+						quad[w[6]].locked = 1;
+					}
+					if (!quad[w[6]].locked && w[8] < NPROG) {
+						quad[w[6]].prog = (int)w[8];
+						for (uint32_t j = 0; j < 7 && w[7] + j < 256; j++) {
+							quad[w[6]].uni[w[7] + j] = w[9 + j];
+						}
+					}
 				}
 				tail++;
 				h->tail = tail;
@@ -329,6 +367,21 @@ main(int argc, char **argv)
 				    prog_count[0], prog_count[1], prog_count[2], prog_count[3], prog_count[4]);
 				break;
 			}
+		}
+		/* once, when the first pass's draws and their programs are complete: draw them in order into an off-screen buffer */
+		if (gl_ok && !replayed && quad[0].have == 0x3f && quad[0].prog >= 0 && prog[quad[0].prog].done && (quad[0].locked || time(NULL) - last >= 1)) {
+			unsigned done = 0, total = 0;
+
+			replayed = 1;
+			for (int i = 0; i < NQUAD; i++) {
+				const int n = quad[i].prog;
+
+				if (quad[i].have == 0x3f && n >= 0 && prog[n].total != 0 && prog[n].got >= prog[n].total) {
+					total++;
+					done += (unsigned)s8gl_replay(i, quad[i].v, quad[i].uni, prog[n].code, prog[n].total, prog[n].lead, prog[n].blk);
+				}
+			}
+			say("S8GPUD: replay of the first pass: %u of %u quads drawn off screen", done, total);
 		}
 		if (seen > 0 && idle_limit > 0 && time(NULL) - last >= idle_limit) {
 			break;

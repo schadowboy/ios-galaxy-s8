@@ -1,7 +1,7 @@
 diff --git a/iokit/Kernel/arm/S8Agx.cpp b/iokit/Kernel/arm/S8Agx.cpp
 --- a/iokit/Kernel/arm/S8Agx.cpp
 +++ b/iokit/Kernel/arm/S8Agx.cpp
-@@ -1649,6 +1649,207 @@
+@@ -1649,6 +1649,242 @@
  				vsok += resolveVa(draws[di].vs.entry, &q, &a) ? 1 : 0;
  				fsok += resolveVa(draws[di].fs.entry, &q, &a) ? 1 : 0;
  			}
@@ -29,6 +29,7 @@ diff --git a/iokit/Kernel/arm/S8Agx.cpp b/iokit/Kernel/arm/S8Agx.cpp
 +			 * e[13] bit 0 viewport valid, bit 1 indexed draw, bits 8..15 sampler words known, e[14], e[15] viewport translate x / scale x (float bits).
 +			 * The hash covers only a program's first 64 bytes (its length is not known here), good enough to count distinct programs.
 +			 */
++			static uint32_t qseen[64];      /* fragment and vertex program VAs already seen; the index is the program number sent to the daemon */
 +			for (int di = 0; di < nd && di < 32; di++) {
 +				uint32_t k[16];
 +				uint8_t * q;
@@ -71,7 +72,6 @@ diff --git a/iokit/Kernel/arm/S8Agx.cpp b/iokit/Kernel/arm/S8Agx.cpp
 +					 * draw that uses a program logs up to 768 bytes of it ("S8AGX: Q f|v <va low> h <hash> o <offset> <hex>").
 +					 */
 +					if (code != NULL) {
-+						static uint32_t qseen[64];
 +						static SInt32 qn;
 +						int q0;
 +
@@ -200,6 +200,41 @@ diff --git a/iokit/Kernel/arm/S8Agx.cpp b/iokit/Kernel/arm/S8Agx.cpp
 +									t6[8] = 0xffffu;
 +								}
 +								(void)s8ring_push(t6);
++							}
++							/*
++							 * kind 7, for the quad draws of the first 4 passes: the fragment program's uniform file, 7 words per entry (groups that
++							 * are all zero are left out, except the first): e[5] pass, e[6] draw, e[7] first index, e[8] program number, e[9..15].
++							 */
++							if (quadPasses <= 4) {
++								uint32_t pn = 0xffffffffu;
++
++								for (int q0 = 0; q0 < 64; q0++) {
++									if (qseen[q0] == (uint32_t)draws[di].fs.entry) {
++										pn = (uint32_t)q0;
++										break;
++									}
++								}
++								bzero(qw->uni, sizeof(qw->uni));
++								bindUniforms(&draws[di].fs, qw->uni);
++								for (uint32_t first = 0; first < S8F_NUNI; first += 7) {
++									uint32_t t7[16], any = 0;
++
++									bzero(t7, sizeof(t7));
++									for (uint32_t j = 0; j < 7 && first + j < S8F_NUNI; j++) {
++										t7[9 + j] = qw->uni[first + j];
++										any |= t7[9 + j];
++									}
++									if (any == 0 && first != 0) {
++										continue;
++									}
++									*(uint64_t *)&t7[0] = (uint64_t)(uint32_t)OSIncrementAtomic((SInt32 *)&seqno) + 1;
++									t7[4] = 7;
++									t7[5] = (uint32_t)pi;
++									t7[6] = (uint32_t)di;
++									t7[7] = first;
++									t7[8] = pn;
++									(void)s8ring_push(t7);
++								}
 +							}
 +							IODelete(qw, struct s8_quadwork, 1);
 +						}
