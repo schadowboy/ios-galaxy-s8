@@ -111,3 +111,9 @@ What a pass needs, and where it can come from:
 4. Textures: push record type 17 gives the descriptor. IOSurface-backed textures go by surface id; others (glyph atlases) need their texels copied, or a second buffer shared with the daemon.
 5. Programs: already sent and translated (bd61); compile once, cache by hash.
 Order: first a pass with only quad program A (no textures, no uniforms: needs 1, 2, 5), compared against the interpreter's rendering of the same pass; then B (texture), then C.
+
+## bd62 to bd64: opening compositor surfaces on the Mali [E, device]
+- Surfaces 2, 3, 4 (1125x2436 BGRA, row 4544) import under OSMesa through `glEGLImageTargetTexture2DOES` and give a complete framebuffer. Nothing was drawn into them.
+- Surfaces 5 and 6 (same shape) fail, in all three boots: the describe call returns kIOReturnNotFound (0xe00002f0), so the kernel's lookup by ID does not know them at probe time. Why is open (released meanwhile, or a limit of the lookup).
+- The width/height the kernel sends with a pass (776x24) is not the surface's size (1125x2436): the decoder's pass size cannot be used for the target.
+- Next kernel-side work waits for a Mac builder.
