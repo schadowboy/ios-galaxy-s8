@@ -127,3 +127,8 @@ Order: first a pass with only quad program A (no textures, no uniforms: needs 1,
 - The kernel ran them (compVertex) and sent positions and varyings: every logged vertex succeeded (36 of 36), no panic (kernel out-v350, root v70).
 - First pass 0: draw 0 = full screen 1125x2436 with varyings (0,0,0,1); draw 1 = 466,1043 to 660,1280 with varyings 0..1 (texture coordinates, a 194x237 picture in the middle); draw 2 = full screen, no varyings.
 - Next (bcba851, bd66): fragment uniforms per quad (ring kind 7) and an off-screen replay of the untextured ones on the Mali.
+
+## bd66: first live compositor draw replayed on the Mali [E, device]
+- Kernel out-v351, root v71, no panic. Draw 0 of the first pass (full-screen fill, its own Apple fragment program translated) was drawn into an off-screen 1125x2436 RGBA8 buffer: both sampled pixels 000000ff, GL error 0, 17 ms for draw + glFinish (first use, one sample: not a performance figure).
+- Draws 1 and 2 were skipped: their programs sample textures (translator unit mask 0x2000 and 0x100). Next: send the texture bound to each unit (surface id, or the pixels) with the quad.
+- Nothing reaches the panel yet.
