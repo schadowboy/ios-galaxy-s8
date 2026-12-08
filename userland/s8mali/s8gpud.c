@@ -538,7 +538,7 @@ main(int argc, char **argv)
 			}
 		}
 		/* once, when the first pass's draws and their programs are complete: draw them in order into an off-screen buffer */
-		if (gl_ok && !replayed && quad[0].have == 0x3f && quad[0].prog >= 0 && prog[quad[0].prog].done && (quad[0].locked || time(NULL) - last >= 1)) {
+		if (gl_ok && !replayed && quad[0].have == 0x3f && quad[0].prog >= 0 && prog[quad[0].prog].done && (quad[0].locked || time(NULL) - last >= 3)) {       /* time() counts whole seconds: bd71 drew mid-transfer with >= 1 */
 			unsigned done = 0, total = 0;
 
 			replayed = 1;
