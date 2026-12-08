@@ -1,7 +1,30 @@
 diff --git a/iokit/Kernel/arm/S8Agx.cpp b/iokit/Kernel/arm/S8Agx.cpp
 --- a/iokit/Kernel/arm/S8Agx.cpp
 +++ b/iokit/Kernel/arm/S8Agx.cpp
-@@ -1649,6 +1649,360 @@
+@@ -732,6 +732,22 @@
+ 				}
+ 				md->release();      /* the map keeps the descriptor alive */
+ 			}
++			if (v->map == NULL) {
++				/* read-only caller memory: wire it for reading only and map it read-only */
++				static SInt32 said;
++
++				md = IOMemoryDescriptor::withAddressRange(v->uptr, v->len, kIODirectionOut, fTask);
++				if (md != NULL) {
++					if (md->prepare() == kIOReturnSuccess) {
++						v->map = md->map(kIOMapAnywhere | kIOMapReadOnly);
++					}
++					md->release();
++				}
++				if (OSIncrementAtomic(&said) < 12) {
++					IOLog("S8AGX: caller memory 0x%llx len 0x%llx: no read-write mapping, read-only %s\n", (unsigned long long)v->uptr,
++					    (unsigned long long)v->len, v->map != NULL ? "works" : "fails too");
++				}
++			}
+ 		}
+ 		if (v->map == NULL) {
+ 			return false;
+@@ -1649,6 +1665,360 @@
  				vsok += resolveVa(draws[di].vs.entry, &q, &a) ? 1 : 0;
  				fsok += resolveVa(draws[di].fs.entry, &q, &a) ? 1 : 0;
  			}

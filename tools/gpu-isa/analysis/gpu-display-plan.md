@@ -141,3 +141,7 @@ Order: first a pass with only quad program A (no textures, no uniforms: needs 1,
 ## bd68: draw 1's texture is empty [E, device]
 - All 183912 bytes of draw 1's texture (194x237 RGBA8, LINEAR; the bd67 note saying Morton is wrong) arrived as zero, so the black quad is the input, not the replay. Draw 2's 128x1 table has content (104 non-zero bytes).
 - agxRd returns 0 for an address it cannot resolve. bd69 reports for each texture whether the address resolves and to which kind of memory.
+
+## bd69: the empty texture is caller memory that does not map [E, device]
+- Draw 1's texture address (0x1008f0000) did not resolve; it is resource 90, 0x30000 bytes of caller memory (flags 0x80, cpu 0x104cd0000). Draw 2's table is a normal resource and resolves. No panic.
+- Hypothesis [H]: the memory is read-only (a mapped image file), so wiring it for read and write fails. Patch 0325 now retries read-only and logs which it was (bd70).
