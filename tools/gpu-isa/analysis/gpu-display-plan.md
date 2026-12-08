@@ -122,3 +122,8 @@ Order: first a pass with only quad program A (no textures, no uniforms: needs 1,
 - Without a block pointer, a walk may step over the entry address by 4 (an 8-byte `f9` at entry-4). `s8f_start_image` now accepts that as a last resort (return 4), after all earlier rules. Putting it earlier broke four programs that the block rule already found, quad program C among them.
 - Five more programs get a start, all at entry-48: 35 of 42 walk to the end (30 before). Translator: 18 match, 0 differ (17 before); four of the new ones stop at opcode `22` (meaning unknown). instruction test unchanged.
 - Not covered: the kernel's and the installed daemon's copies still have the old rule.
+
+## bd65: vertex programs of the live quad draws [E, device]
+- The kernel ran them (compVertex) and sent positions and varyings: every logged vertex succeeded (36 of 36), no panic (kernel out-v350, root v70).
+- First pass 0: draw 0 = full screen 1125x2436 with varyings (0,0,0,1); draw 1 = 466,1043 to 660,1280 with varyings 0..1 (texture coordinates, a 194x237 picture in the middle); draw 2 = full screen, no varyings.
+- Next (bcba851, bd66): fragment uniforms per quad (ring kind 7) and an off-screen replay of the untextured ones on the Mali.
